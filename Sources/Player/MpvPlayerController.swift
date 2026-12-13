@@ -336,11 +336,23 @@ final class MpvPlayerController: ObservableObject {
 
         do {
             let t0 = ProcessInfo.processInfo.systemUptime
-            let info = try await apiClient.getPlaybackInfo(
-                userId: active.userId,
-                itemId: itemId,
-                reason: reason
-            )
+            PlaybackPrewarmer.shared.invalidateAllOnPlaybackStart(exceptItemId: itemId)
+            let info: PlaybackInfoResponse
+            if forceFresh {
+                info = try await apiClient.getPlaybackInfo(
+                    userId: active.userId,
+                    itemId: itemId,
+                    reason: reason
+                )
+            } else if let prewarmed = await PlaybackPrewarmer.shared.consumePrewarmedPlayback(itemId: itemId, serverId: active.id) {
+                info = prewarmed
+            } else {
+                info = try await apiClient.getPlaybackInfo(
+                    userId: active.userId,
+                    itemId: itemId,
+                    reason: reason
+                )
+            }
             let tInfo = ProcessInfo.processInfo.systemUptime - t0
             E2ETraceBuffer.record(String(format: "mpv.infoDone(%@,%.2fs)", itemId, tInfo))
             guard !isShuttingDown else { return }
@@ -376,6 +388,14 @@ final class MpvPlayerController: ObservableObject {
             usedResumeZeroReadahead = (initialReadahead == PlaybackReadaheadPolicy.resumeInitialReadaheadSecs)
             recentMpvErrors.removeAll()
 
+            let effectivePlayURL: String = {
+                if !resolved.isTranscoding,
+                   let cached = PlaybackPrewarmer.shared.redirectCache.get(key: resolved.url) {
+                    return cached.finalURL.absoluteString
+                }
+                return resolved.url
+            }()
+
             if let handle = mpv {
                 let authHeader = sessionStore.currentAuthHeader()
                 let mpvStartSec = resolved.isTranscoding ? 0 : startSec
@@ -387,7 +407,7 @@ final class MpvPlayerController: ObservableObject {
                     MpvHeaderPropertyHelper.setSingleHttpHeader(handle, headerLine: "X-Emby-Authorization: \(authHeader)")
                     let startStr = mpvStartSec > 0 ? String(format: "%.3f", mpvStartSec) : "none"
                     Self.setStringAsyncOnQueue(handle: handle, name: "start", value: startStr)
-                    Self.executeCommandAsyncOnQueue(handle: handle, args: ["loadfile", resolved.url, "replace"])
+                    Self.executeCommandAsyncOnQueue(handle: handle, args: ["loadfile", effectivePlayURL, "replace"])
                     E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .loadfileSent)
                 }
             }
@@ -483,8 +503,9 @@ final class MpvPlayerController: ObservableObject {
             mpv_set_option_string(handle, "cache-on-disk", "no")
             mpv_set_option_string(handle, "cache-pause-initial", "no")
             mpv_set_option_string(handle, "demuxer-readahead-secs", "5")
-            mpv_set_option_string(handle, "demuxer-lavf-probesize", "2097152")
-            mpv_set_option_string(handle, "demuxer-lavf-analyzeduration", "1.5")
+            // T9 第 1 步（Claude 12-14 证据）：缩短 lavf 探测字节与时长，减少起播前停顿
+            mpv_set_option_string(handle, "demuxer-lavf-probesize", "524288")
+            mpv_set_option_string(handle, "demuxer-lavf-analyzeduration", "0.5")
             mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
             mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
 

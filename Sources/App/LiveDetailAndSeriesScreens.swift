@@ -245,6 +245,7 @@ struct LiveDetailScreen: View {
         }
         .onDisappear {
             E2ETraceBuffer.record("detail.disappear(\(vm.itemId))")
+            PlaybackPrewarmer.shared.cancelDetailPrewarm(itemId: vm.itemId)
         }
         .task(id: vm.itemId) {
             pushTransitionSettled = false
@@ -254,6 +255,17 @@ struct LiveDetailScreen: View {
                 pushTransitionSettled = true
             }
             await loadTask
+            if !Task.isCancelled {
+                let rTicks = vm.localResumeTicksOverride ?? vm.item?.userData?.playbackPositionTicks ?? vm.preview?.playbackPositionTicks ?? 0
+                let totalTicks = vm.item?.runTimeTicks ?? vm.preview?.runTimeTicks ?? 0
+                PlaybackPrewarmer.shared.prewarmDetail(
+                    itemId: vm.itemId,
+                    apiClient: env.apiClient,
+                    sessionStore: env.sessionStore,
+                    resumeTicks: rTicks,
+                    runTimeTicks: totalTicks
+                )
+            }
         }
         .id(vm.itemId)
         .lgHideNavBarWithSwipeBack()
