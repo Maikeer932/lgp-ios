@@ -128,6 +128,8 @@ struct ServerEditSheetContent: View {
                                 Text("恢复默认")
                                     .lgTextStyle(LgType.footnote)
                                     .foregroundColor(LgColors.label2)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 5)
                                     .lgLiquidGlassButton(
@@ -143,6 +145,8 @@ struct ServerEditSheetContent: View {
                             Text("更换图标")
                                 .lgTextStyle(LgType.footnote.withWeight(.medium))
                                 .foregroundColor(LgColors.accentBlue)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
                                 .background(LgColors.accentBlue.opacity(0.18))

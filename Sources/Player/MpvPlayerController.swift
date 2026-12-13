@@ -4,7 +4,11 @@ import Libmpv
 import QuartzCore
 import UIKit
 
-/// T6 播放器核心控制器（libmpv 直连，1:1 照抄安卓 PlayerController.kt & §6.1 / §6.3 / §6.4）。
+/// T6 + 第二批 A–D 播放器核心控制器：
+/// - 问题 A：所有 `mpv_` 调用严禁在主线程执行（Debug 断言护栏），设置/命令统一走专用 `mpvCommandQueue` 异步执行，事件循环独占 `mpvQueue`。
+/// - 问题 B：只要上报过 Playing，退出必报 Stopped（不依赖 mpv 返回值，使用缓存位置）；shutdown 仅发异步 quit + 置空 handle，不阻塞 dismiss。
+/// - 问题 C：显式设置 `cache-secs=10`，初始化后读回全部缓存参数打日志，累计 `downloadedMB`。
+/// - 问题 D：真机使用 `hwdec=videotoolbox,videotoolbox-copy`，观察 `hwdec-current` / `video-codec` / 掉帧 / 缓冲领先 / 下载速度，驱动播放诊断浮层。
 @MainActor
 final class MpvPlayerController: ObservableObject {
     @Published var isLoading: Bool = true
@@ -14,6 +18,14 @@ final class MpvPlayerController: ObservableObject {
     @Published var durationSeconds: Double = 0
     @Published var videoWidth: Int = 0
     @Published var videoHeight: Int = 0
+    @Published var videoCodec: String = "-"
+    @Published var hwdecCurrent: String = "no"
+    @Published var frameDropCount: Int = 0
+    @Published var decoderFrameDropCount: Int = 0
+    @Published var bufferAheadSeconds: Double = 0
+    @Published var cacheSpeedBytesPerSec: Int64 = 0
+    @Published var downloadedMB: Double = 0
+
     @Published var audioTracks: [TrackOption] = []
     @Published var subtitleTracks: [TrackOption] = []
     @Published var playbackRestarted: Bool = false
@@ -37,7 +49,10 @@ final class MpvPlayerController: ObservableObject {
     let isJoiningWatchRoom: Bool
 
     private var mpv: OpaquePointer?
+    /// 事件循环专用队列（独占 while true mpv_wait_event）
     private let mpvQueue = DispatchQueue(label: "com.liuguang.player.mpv.events", qos: .userInitiated)
+    /// 命令与属性设置专用串行队列（与事件循环分离，彻底杜绝主线程同步调用 mpv_）
+    private let mpvCommandQueue = DispatchQueue(label: "com.liuguang.player.mpv.commands", qos: .userInitiated)
     private var isShuttingDown = false
     private var attachedLayer: CAMetalLayer?
 
@@ -49,15 +64,20 @@ final class MpvPlayerController: ObservableObject {
 
     private var startupBeginTime: TimeInterval = 0
     private var firstFrameReported: Bool = false
+    private var didReportPlaying: Bool = false
     private var usedResumeZeroReadahead: Bool = false
     private var alreadyRetried403: Bool = false
     private var lastUpstreamStatusCode: Int? = nil
     private var lastMpvErrorCode: Int32 = 0
+    private var lastMpvErrorString: String = "unknown"
     private var recentMpvErrors: [String] = []
     private var appliedDefaultSubtitle: Bool = false
 
     private var lastPositionUiPublishTime: TimeInterval = 0
     private var latestRawPositionSeconds: Double = 0
+    private var lastSpeedSampleTime: TimeInterval = 0
+    private var accumulatedDownloadedBytes: Double = 0
+    private var lastDiagUiPublishTime: TimeInterval = 0
 
     private let progressPolicy = ProgressReportPolicy()
     private var progressTimerTask: Task<Void, Never>?
@@ -97,8 +117,16 @@ final class MpvPlayerController: ObservableObject {
         }
         if let handle = mpv {
             mpv = nil
-            Self.sendQuitCommand(to: handle)
+            mpvCommandQueue.async {
+                Self.sendQuitCommand(to: handle)
+            }
         }
+    }
+
+    private nonisolated static func assertNotMainThread(_ api: String) {
+        #if DEBUG
+        assert(!Thread.isMainThread, "Forbidden mpv call on main thread: \(api)")
+        #endif
     }
 
     func attachLayerAndStart(_ layer: CAMetalLayer) {
@@ -107,7 +135,7 @@ final class MpvPlayerController: ObservableObject {
         startupBeginTime = ProcessInfo.processInfo.systemUptime
         configureAudioSession()
 
-        // 主线程仅取 CAMetalLayer 指针与轻量配置，mpv_create + 40+ 参数 + mpv_initialize 全部放后台队列，避免冻住主线程
+        // 主线程仅取 CAMetalLayer 指针与轻量配置，mpv_create + 40+ 参数 + mpv_initialize 全在后台队列执行
         let wid = Int64(Int(bitPattern: Unmanaged.passUnretained(layer).toOpaque()))
         let decodeMode = sessionStore.decodeMode
         let caPath = Bundle.main.path(forResource: "cacert", ofType: "pem")
@@ -129,22 +157,21 @@ final class MpvPlayerController: ObservableObject {
     }
 
     func setPaused(_ paused: Bool) {
-        guard let mpv else { return }
-        var flag: Int32 = paused ? 1 : 0
-        mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &flag)
+        guard let handle = mpv, !isShuttingDown else { return }
         isPaused = paused
+        setMpvFlagAsync(handle: handle, name: "pause", value: paused)
         reportProgressIfAllowed(isEvent: true)
     }
 
     func seek(toSeconds targetSec: Double) {
         let clamped = max(0, durationSeconds > 0 ? min(targetSec, durationSeconds) : targetSec)
         positionSeconds = clamped
+        latestRawPositionSeconds = clamped
         if isTranscoding, let baseUrl = baseTranscodingUrl {
-            // 转码模式下 500ms 防抖重新加载 StartTimeTicks
             transcodeSeekTask?.cancel()
             transcodeSeekTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 500_000_000)
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, !self.isShuttingDown else { return }
                 let ticks = TimeTicks.secondsToTicks(clamped)
                 self.transcodeStartOffsetSec = clamped
                 let nextUrl = PlaybackStreamResolver.applyStartTimeTicks(url: baseUrl, startTimeTicks: ticks)
@@ -152,31 +179,32 @@ final class MpvPlayerController: ObservableObject {
                 self.reportProgressIfAllowed(isEvent: true)
             }
         } else {
-            guard let mpv else { return }
+            guard let handle = mpv, !isShuttingDown else { return }
             let targetStr = String(format: "%.3f", clamped)
-            executeMpvCommand(["seek", targetStr, "absolute+keyframes"])
+            executeMpvCommandAsync(handle: handle, args: ["seek", targetStr, "absolute+keyframes"])
             reportProgressIfAllowed(isEvent: true)
         }
     }
 
     func selectSubtitleTrack(id: Int?) {
-        guard let mpv else { return }
-        if let id {
-            mpv_set_property_string(mpv, "sid", String(id))
-        } else {
-            mpv_set_property_string(mpv, "sid", "no")
-        }
-        reloadTrackList()
+        guard let handle = mpv, !isShuttingDown else { return }
+        let val = id.map(String.init) ?? "no"
+        setMpvStringAsync(handle: handle, name: "sid", value: val)
+        reloadTrackListAsync(handle: handle)
         reportProgressIfAllowed(isEvent: true)
     }
 
     func selectAudioTrack(id: Int) {
-        guard let mpv else { return }
-        mpv_set_property_string(mpv, "aid", String(id))
-        reloadTrackList()
+        guard let handle = mpv, !isShuttingDown else { return }
+        setMpvStringAsync(handle: handle, name: "aid", value: String(id))
+        reloadTrackListAsync(handle: handle)
         reportProgressIfAllowed(isEvent: true)
     }
 
+    /// 问题 A & B：shutdown 绝不在主线程调任何同步 mpv_，只做三件事：
+    /// 1. 用缓存的最后位置在后台上报 Stopped（只要上报过 Playing）；
+    /// 2. 置空 handle；
+    /// 3. 在 mpvCommandQueue 异步发送 quit 命令，主线程零阻塞立刻返回 dismiss。
     func shutdown() {
         guard !isShuttingDown else { return }
         isShuttingDown = true
@@ -185,12 +213,13 @@ final class MpvPlayerController: ObservableObject {
         transcodeSeekTask?.cancel()
         subtitleDownloadTask?.cancel()
 
+        let shouldReportStop = didReportPlaying && !activeMediaSourceId.isEmpty
         let report = currentReportRequest(paused: true)
         let wasTranscoding = isTranscoding
         let sessionId = activePlaySessionId
         let client = apiClient
 
-        if firstFrameReported && !report.mediaSourceId.isEmpty {
+        if shouldReportStop {
             Task.detached(priority: .utility) {
                 try? await client.reportPlaybackStopped(report)
                 if wasTranscoding && !sessionId.isEmpty {
@@ -205,12 +234,14 @@ final class MpvPlayerController: ObservableObject {
 
         if let handle = mpv {
             mpv = nil
-            // 发 quit 命令唤醒并终止事件循环，由事件循环线程收到 MPV_EVENT_SHUTDOWN 后自行 mpv_terminate_destroy
-            Self.sendQuitCommand(to: handle)
+            mpvCommandQueue.async {
+                Self.sendQuitCommand(to: handle)
+            }
         }
     }
 
     private nonisolated static func sendQuitCommand(to handle: OpaquePointer) {
+        assertNotMainThread("mpv_command_async(quit)")
         var cArgs: [UnsafeMutablePointer<CChar>?] = [strdup("quit"), nil]
         defer {
             if let p = cArgs[0] { free(p) }
@@ -235,6 +266,9 @@ final class MpvPlayerController: ObservableObject {
         errorMessage = nil
         firstFrameReported = false
         appliedDefaultSubtitle = false
+        lastSpeedSampleTime = ProcessInfo.processInfo.systemUptime
+        accumulatedDownloadedBytes = 0
+        downloadedMB = 0
         progressPolicy.reset()
 
         do {
@@ -272,19 +306,23 @@ final class MpvPlayerController: ObservableObject {
             baseTranscodingUrl = resolved.baseTranscodingUrl
             transcodeStartOffsetSec = resolved.isTranscoding ? startSec : 0
 
-            // 续播起播预读设为 0，首次 playback-restart 后恢复 5
             let initialReadahead = PlaybackReadaheadPolicy.initialReadaheadSecs(startPositionSec: startSec)
             usedResumeZeroReadahead = (initialReadahead == PlaybackReadaheadPolicy.resumeInitialReadaheadSecs)
             recentMpvErrors.removeAll()
-            if let mpv {
-                mpv_set_property_string(mpv, "demuxer-readahead-secs", initialReadahead)
-                let authHeader = sessionStore.currentAuthHeader()
-                // 用 MPV_FORMAT_NODE_ARRAY 原样设置单条 HTTP 头，避免 Device="iPhone17,1" 等逗号被 mpv 拆分
-                MpvHeaderPropertyHelper.setSingleHttpHeader(mpv, headerLine: "X-Emby-Authorization: \(authHeader)")
-            }
 
-            let mpvStartSec = resolved.isTranscoding ? 0 : startSec
-            loadUrlIntoMpv(url: resolved.url, startSec: mpvStartSec)
+            if let handle = mpv {
+                let authHeader = sessionStore.currentAuthHeader()
+                let mpvStartSec = resolved.isTranscoding ? 0 : startSec
+                mpvCommandQueue.async {
+                    Self.assertNotMainThread("startPlayback_configure")
+                    Self.setStringAsyncOnQueue(handle: handle, name: "demuxer-readahead-secs", value: initialReadahead)
+                    // 用 MPV_FORMAT_NODE_ARRAY 原样设置单条 HTTP 头，避免 Device="iPhone17,1" 逗号被拆分
+                    MpvHeaderPropertyHelper.setSingleHttpHeader(handle, headerLine: "X-Emby-Authorization: \(authHeader)")
+                    let startStr = mpvStartSec > 0 ? String(format: "%.3f", mpvStartSec) : "none"
+                    Self.setStringAsyncOnQueue(handle: handle, name: "start", value: startStr)
+                    Self.executeCommandAsyncOnQueue(handle: handle, args: ["loadfile", resolved.url, "replace"])
+                }
+            }
 
             // 后台下载外挂字幕并 sub-add
             let extSubs = PlaybackStreamResolver.extractExternalSubtitles(
@@ -312,14 +350,12 @@ final class MpvPlayerController: ObservableObject {
     }
 
     private func loadUrlIntoMpv(url: String, startSec: Double) {
-        guard let mpv else { return }
-        if startSec > 0 {
-            let startStr = String(format: "%.3f", startSec)
-            mpv_set_property_string(mpv, "start", startStr)
-        } else {
-            mpv_set_property_string(mpv, "start", "none")
+        guard let handle = mpv, !isShuttingDown else { return }
+        let startStr = startSec > 0 ? String(format: "%.3f", startSec) : "none"
+        mpvCommandQueue.async {
+            Self.setStringAsyncOnQueue(handle: handle, name: "start", value: startStr)
+            Self.executeCommandAsyncOnQueue(handle: handle, args: ["loadfile", url, "replace"])
         }
-        executeMpvCommand(["loadfile", url, "replace"])
     }
 
     private func startExternalSubtitleDownloads(_ specs: [ExternalSubtitleSpec]) {
@@ -330,19 +366,19 @@ final class MpvPlayerController: ObservableObject {
                 guard !Task.isCancelled, !self.isShuttingDown else { return }
                 let fileName = "\(self.itemId)_sub_\(idx).srt"
                 if let localURL = await self.apiClient.downloadExternalSubtitle(urlString: spec.url, localFileName: fileName) {
-                    guard !Task.isCancelled, !self.isShuttingDown else { return }
-                    self.executeMpvCommand(["sub-add", localURL.path, "auto", spec.title, spec.language ?? ""])
-                    self.reloadTrackList()
-                    self.applySubtitlePreferenceIfNeeded()
+                    guard !Task.isCancelled, !self.isShuttingDown, let handle = self.mpv else { return }
+                    self.executeMpvCommandAsync(handle: handle, args: ["sub-add", localURL.path, "auto", spec.title, spec.language ?? ""])
+                    self.reloadTrackListAsync(handle: handle)
                 }
             }
         }
     }
 
-    // MARK: - libmpv 后台初始化与事件循环（§6.3 & 问题 11.2）
+    // MARK: - libmpv 后台初始化与事件循环（§6.3 & 问题 A/C/D）
 
     private func initMpvAsyncAndRunLoop(wid: Int64, decodeMode: DecodeModeOption, caPath: String?) {
         mpvQueue.async { [weak self] in
+            Self.assertNotMainThread("mpv_create/initialize")
             guard let self else { return }
             guard let handle = mpv_create() else {
                 Task { @MainActor [weak self] in
@@ -353,7 +389,7 @@ final class MpvPlayerController: ObservableObject {
             }
             MpvLifecycleTracker.increment()
 
-            // §6.3 通用性能与缓存参数
+            // 先设 profile=fast，再设缓存与渲染选项，避免被 profile 覆盖
             mpv_set_option_string(handle, "profile", "fast")
             mpv_set_option_string(handle, "scale", "bilinear")
             mpv_set_option_string(handle, "dscale", "bilinear")
@@ -364,14 +400,17 @@ final class MpvPlayerController: ObservableObject {
             mpv_set_option_string(handle, "framedrop", "vo")
             mpv_set_option_string(handle, "vd-lavc-dr", "yes")
 
+            // 问题 C：显式设置 cache-secs=10，防止 cache=yes 时默认 3600s 疯狂预读爆拉流量
+            mpv_set_option_string(handle, "cache", "yes")
+            mpv_set_option_string(handle, "cache-secs", "10")
+            mpv_set_option_string(handle, "cache-on-disk", "no")
+            mpv_set_option_string(handle, "cache-pause-initial", "no")
             mpv_set_option_string(handle, "demuxer-readahead-secs", "5")
             mpv_set_option_string(handle, "demuxer-lavf-probesize", "2097152")
             mpv_set_option_string(handle, "demuxer-lavf-analyzeduration", "1.5")
-            mpv_set_option_string(handle, "cache-pause-initial", "no")
-            mpv_set_option_string(handle, "cache", "yes")
-            mpv_set_option_string(handle, "cache-on-disk", "no")
             mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
             mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
+            mpv_set_option_string(handle, "stream-buffer-size", "256KiB")
 
             mpv_set_option_string(handle, "network-timeout", "20")
             mpv_set_option_string(handle, "tls-verify", "yes")
@@ -387,7 +426,7 @@ final class MpvPlayerController: ObservableObject {
             mpv_set_option_string(handle, "keep-open", "yes")
             mpv_set_option_string(handle, "save-position-on-quit", "no")
 
-            // iOS Metal / MoltenVK；模拟器用软解 hwdec=no，真机照常用 videotoolbox
+            // 问题 D：真机优先 videotoolbox，若 MoltenVK/Vulkan 无法 zero-copy 自动回退 videotoolbox-copy 硬解（不退软解）
             var widVal = wid
             mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &widVal)
             mpv_set_option_string(handle, "vo", "gpu-next")
@@ -396,7 +435,7 @@ final class MpvPlayerController: ObservableObject {
             #if targetEnvironment(simulator)
             let hwdec = "no"
             #else
-            let hwdec = (decodeMode == .software) ? "no" : "videotoolbox"
+            let hwdec = (decodeMode == .software) ? "no" : "videotoolbox,videotoolbox-copy"
             #endif
             mpv_set_option_string(handle, "hwdec", hwdec)
             mpv_set_option_string(handle, "hwdec-codecs", "all")
@@ -414,6 +453,19 @@ final class MpvPlayerController: ObservableObject {
                 return
             }
 
+            // 问题 C：读回真正生效的缓存参数并打进日志
+            let effMaxBytes = Self.getStringOnQueue(handle: handle, name: "demuxer-max-bytes") ?? "?"
+            let effReadahead = Self.getStringOnQueue(handle: handle, name: "demuxer-readahead-secs") ?? "?"
+            let effCache = Self.getStringOnQueue(handle: handle, name: "cache") ?? "?"
+            let effCacheSecs = Self.getStringOnQueue(handle: handle, name: "cache-secs") ?? "?"
+            let effBackBytes = Self.getStringOnQueue(handle: handle, name: "demuxer-max-back-bytes") ?? "?"
+            let effStreamBuf = Self.getStringOnQueue(handle: handle, name: "stream-buffer-size") ?? "?"
+            NSLog(
+                "[Player] mpv_opts demuxer-max-bytes=%@ demuxer-readahead-secs=%@ cache=%@ cache-secs=%@ demuxer-max-back-bytes=%@ stream-buffer-size=%@",
+                effMaxBytes, effReadahead, effCache, effCacheSecs, effBackBytes, effStreamBuf
+            )
+
+            // 全部用 observe_property 异步事件推送，杜绝主线程主动同步 get_property
             mpv_observe_property(handle, 1, "time-pos", MPV_FORMAT_DOUBLE)
             mpv_observe_property(handle, 2, "duration", MPV_FORMAT_DOUBLE)
             mpv_observe_property(handle, 3, "pause", MPV_FORMAT_FLAG)
@@ -421,23 +473,30 @@ final class MpvPlayerController: ObservableObject {
             mpv_observe_property(handle, 5, "track-list/count", MPV_FORMAT_INT64)
             mpv_observe_property(handle, 6, "video-params/w", MPV_FORMAT_INT64)
             mpv_observe_property(handle, 7, "video-params/h", MPV_FORMAT_INT64)
+            mpv_observe_property(handle, 8, "hwdec-current", MPV_FORMAT_STRING)
+            mpv_observe_property(handle, 9, "frame-drop-count", MPV_FORMAT_INT64)
+            mpv_observe_property(handle, 10, "decoder-frame-drop-count", MPV_FORMAT_INT64)
+            mpv_observe_property(handle, 11, "video-codec", MPV_FORMAT_STRING)
+            mpv_observe_property(handle, 12, "demuxer-cache-duration", MPV_FORMAT_DOUBLE)
+            mpv_observe_property(handle, 13, "cache-speed", MPV_FORMAT_INT64)
+            mpv_observe_property(handle, 14, "sid", MPV_FORMAT_STRING)
 
-            // 切回主线程挂载 handle 并开始起播；若用户在初始化期间已退出则直接发 quit 销毁
             Task { @MainActor [weak self] in
                 guard let self else {
-                    Self.sendQuitCommand(to: handle)
+                    DispatchQueue.global(qos: .userInitiated).async { Self.sendQuitCommand(to: handle) }
                     return
                 }
                 if self.isShuttingDown {
-                    Self.sendQuitCommand(to: handle)
+                    self.mpvCommandQueue.async { Self.sendQuitCommand(to: handle) }
                     return
                 }
                 self.mpv = handle
                 await self.startPlayback(forceFresh: false, reason: .startPlayback)
             }
 
-            // 当前 mpvQueue 线程直接进入事件循环，收到 MPV_EVENT_SHUTDOWN 后退出并就地销毁
+            // 事件循环（独占 mpvQueue）
             var lastTimePosDispatch: TimeInterval = 0
+            var lastCacheMetricsDispatch: TimeInterval = 0
             while true {
                 guard let eventPtr = mpv_wait_event(handle, 0.25) else { continue }
                 let event = eventPtr.pointee
@@ -452,26 +511,36 @@ final class MpvPlayerController: ObservableObject {
                     if let propPtr = event.data?.assumingMemoryBound(to: mpv_event_property.self) {
                         let prop = propPtr.pointee
                         let name = prop.name.map { String(cString: $0) } ?? ""
+                        let now = ProcessInfo.processInfo.systemUptime
                         if name == "time-pos" {
-                            let now = ProcessInfo.processInfo.systemUptime
-                            if (now - lastTimePosDispatch) < 0.45 {
-                                continue
-                            }
+                            if (now - lastTimePosDispatch) < 0.45 { continue }
                             lastTimePosDispatch = now
+                        } else if name == "demuxer-cache-duration" || name == "cache-speed" {
+                            if (now - lastCacheMetricsDispatch) < 0.50 { continue }
+                            lastCacheMetricsDispatch = now
                         }
                         let fmt = prop.format
                         var doubleVal: Double? = nil
                         var flagVal: Bool? = nil
                         var intVal: Int64? = nil
+                        var stringVal: String? = nil
                         if fmt == MPV_FORMAT_DOUBLE, let d = prop.data?.assumingMemoryBound(to: Double.self) {
                             doubleVal = d.pointee
                         } else if fmt == MPV_FORMAT_FLAG, let f = prop.data?.assumingMemoryBound(to: Int32.self) {
                             flagVal = (f.pointee != 0)
                         } else if fmt == MPV_FORMAT_INT64, let i = prop.data?.assumingMemoryBound(to: Int64.self) {
                             intVal = i.pointee
+                        } else if fmt == MPV_FORMAT_STRING, let sPtr = prop.data?.assumingMemoryBound(to: UnsafePointer<CChar>?.self).pointee {
+                            stringVal = String(cString: sPtr)
                         }
                         Task { @MainActor [weak self] in
-                            self?.handlePropertyChange(name: name, doubleVal: doubleVal, flagVal: flagVal, intVal: intVal)
+                            self?.handlePropertyChange(
+                                name: name,
+                                doubleVal: doubleVal,
+                                flagVal: flagVal,
+                                intVal: intVal,
+                                stringVal: stringVal
+                            )
                         }
                     }
 
@@ -512,8 +581,10 @@ final class MpvPlayerController: ObservableObject {
                         let reason = endPtr.pointee.reason
                         let errCode = endPtr.pointee.error
                         if reason == MPV_END_FILE_REASON_ERROR {
+                            let errStr = mpv_error_string(errCode).map { String(cString: $0) } ?? "unknown"
                             Task { @MainActor [weak self] in
                                 self?.lastMpvErrorCode = errCode
+                                self?.lastMpvErrorString = errStr
                                 self?.handleEndFileError()
                             }
                         }
@@ -523,6 +594,7 @@ final class MpvPlayerController: ObservableObject {
                     break
                 }
             }
+
             // 事件循环退出后在同一线程安全销毁 mpv 实例（不与 mpv_wait_event 并发）
             mpv_terminate_destroy(handle)
             MpvLifecycleTracker.decrement()
@@ -530,7 +602,13 @@ final class MpvPlayerController: ObservableObject {
         }
     }
 
-    private func handlePropertyChange(name: String, doubleVal: Double?, flagVal: Bool?, intVal: Int64?) {
+    private func handlePropertyChange(
+        name: String,
+        doubleVal: Double?,
+        flagVal: Bool?,
+        intVal: Int64?,
+        stringVal: String?
+    ) {
         guard !isShuttingDown else { return }
         switch name {
         case "time-pos":
@@ -556,12 +634,47 @@ final class MpvPlayerController: ObservableObject {
                 isBuffering = v
             }
         case "track-list/count":
-            reloadTrackList()
-            applySubtitlePreferenceIfNeeded()
+            if let handle = mpv {
+                reloadTrackListAsync(handle: handle)
+            }
         case "video-params/w":
             if let v = intVal { videoWidth = Int(v) }
         case "video-params/h":
             if let v = intVal { videoHeight = Int(v) }
+        case "hwdec-current":
+            if let s = stringVal {
+                hwdecCurrent = s.isEmpty ? "no" : s
+            }
+        case "video-codec":
+            if let s = stringVal, !s.isEmpty {
+                videoCodec = s
+            }
+        case "frame-drop-count":
+            if let v = intVal { frameDropCount = Int(v) }
+        case "decoder-frame-drop-count":
+            if let v = intVal { decoderFrameDropCount = Int(v) }
+        case "demuxer-cache-duration":
+            if let v = doubleVal, v.isFinite {
+                bufferAheadSeconds = max(0, v)
+            }
+        case "cache-speed":
+            if let v = intVal {
+                let now = ProcessInfo.processInfo.systemUptime
+                let dt = lastSpeedSampleTime > 0 ? min(max(now - lastSpeedSampleTime, 0), 5.0) : 0
+                lastSpeedSampleTime = now
+                if cacheSpeedBytesPerSec > 0 && dt > 0 {
+                    accumulatedDownloadedBytes += Double(cacheSpeedBytesPerSec) * dt
+                }
+                cacheSpeedBytesPerSec = max(0, v)
+                if (now - lastDiagUiPublishTime) >= 0.5 {
+                    lastDiagUiPublishTime = now
+                    downloadedMB = accumulatedDownloadedBytes / (1024.0 * 1024.0)
+                }
+            }
+        case "sid":
+            if let raw = stringVal {
+                updateActiveSubtitleState(rawSid: raw)
+            }
         default:
             break
         }
@@ -572,10 +685,10 @@ final class MpvPlayerController: ObservableObject {
         isLoading = false
         isBuffering = false
 
-        if usedResumeZeroReadahead, let mpv {
+        if usedResumeZeroReadahead, let handle = mpv {
             usedResumeZeroReadahead = false
             let steady = PlaybackReadaheadPolicy.steadyStateReadaheadSecs(maxCacheEnabled: false)
-            mpv_set_property_string(mpv, "demuxer-readahead-secs", steady)
+            setMpvStringAsync(handle: handle, name: "demuxer-readahead-secs", value: steady)
         }
 
         if !firstFrameReported {
@@ -583,7 +696,10 @@ final class MpvPlayerController: ObservableObject {
             playbackRestarted = true
             let elapsed = max(0, ProcessInfo.processInfo.systemUptime - startupBeginTime)
             startupElapsedSeconds = elapsed
-            NSLog("[Player] 起播 %.2f 秒 itemId=%@ transcoding=%@", elapsed, itemId, isTranscoding ? "yes" : "no")
+            NSLog(
+                "[Player] 起播 %.2f 秒 itemId=%@ transcoding=%@ hwdec=%@ codec=%@ res=%dx%d drops=%d/%d",
+                elapsed, itemId, isTranscoding ? "yes" : "no", hwdecCurrent, videoCodec, videoWidth, videoHeight, frameDropCount, decoderFrameDropCount
+            )
             reportStartNonBlocking()
             startPeriodicProgressTimer()
         }
@@ -605,74 +721,81 @@ final class MpvPlayerController: ObservableObject {
         }
         isLoading = false
         isBuffering = false
-        let errStr = mpv_error_string(lastMpvErrorCode).map { String(cString: $0) } ?? "unknown"
         let detailJoined = recentMpvErrors.joined(separator: " | ")
         if detailJoined.isEmpty {
-            errorMessage = "mpv_error(\(lastMpvErrorCode)): \(errStr)"
+            errorMessage = "mpv_error(\(lastMpvErrorCode)): \(lastMpvErrorString)"
         } else {
-            errorMessage = "mpv_error(\(lastMpvErrorCode)): \(errStr) [\(detailJoined)]"
+            errorMessage = "mpv_error(\(lastMpvErrorCode)): \(lastMpvErrorString) [\(detailJoined)]"
         }
     }
 
-    // MARK: - 轨道与默认字幕选择
+    // MARK: - 轨道与默认字幕选择（全部在 mpvCommandQueue 后台读取，零主线程阻塞）
 
-    private func reloadTrackList() {
-        guard let mpv else { return }
-        var count: Int64 = 0
-        guard mpv_get_property(mpv, "track-list/count", MPV_FORMAT_INT64, &count) >= 0, count > 0 else {
-            return
-        }
-        var audios: [TrackOption] = []
-        var subs: [TrackOption] = []
-        for idx in 0..<Int(count) {
-            let type = getMpvString("track-list/\(idx)/type") ?? ""
-            var trackId: Int64 = 0
-            mpv_get_property(mpv, "track-list/\(idx)/id", MPV_FORMAT_INT64, &trackId)
-            let title = getMpvString("track-list/\(idx)/title") ?? ""
-            let lang = getMpvString("track-list/\(idx)/lang")
-            let codec = getMpvString("track-list/\(idx)/codec")
-            var selFlag: Int32 = 0
-            mpv_get_property(mpv, "track-list/\(idx)/selected", MPV_FORMAT_FLAG, &selFlag)
-            var extFlag: Int32 = 0
-            mpv_get_property(mpv, "track-list/\(idx)/external", MPV_FORMAT_FLAG, &extFlag)
+    private func reloadTrackListAsync(handle: OpaquePointer) {
+        mpvCommandQueue.async { [weak self] in
+            Self.assertNotMainThread("reloadTrackList")
+            var count: Int64 = 0
+            guard mpv_get_property(handle, "track-list/count", MPV_FORMAT_INT64, &count) >= 0, count > 0 else {
+                return
+            }
+            var audios: [TrackOption] = []
+            var subs: [TrackOption] = []
+            for idx in 0..<Int(count) {
+                let type = Self.getStringOnQueue(handle: handle, name: "track-list/\(idx)/type") ?? ""
+                var trackId: Int64 = 0
+                mpv_get_property(handle, "track-list/\(idx)/id", MPV_FORMAT_INT64, &trackId)
+                let title = Self.getStringOnQueue(handle: handle, name: "track-list/\(idx)/title") ?? ""
+                let lang = Self.getStringOnQueue(handle: handle, name: "track-list/\(idx)/lang")
+                let codec = Self.getStringOnQueue(handle: handle, name: "track-list/\(idx)/codec")
+                var selFlag: Int32 = 0
+                mpv_get_property(handle, "track-list/\(idx)/selected", MPV_FORMAT_FLAG, &selFlag)
+                var extFlag: Int32 = 0
+                mpv_get_property(handle, "track-list/\(idx)/external", MPV_FORMAT_FLAG, &extFlag)
 
-            let opt = TrackOption(
-                id: Int(trackId),
-                title: title.isEmpty ? "轨道 #\(trackId)" : title,
-                language: lang,
-                isExternal: extFlag != 0,
-                isSelected: selFlag != 0,
-                codec: codec
-            )
-            if type == "audio" {
-                audios.append(opt)
-            } else if type == "sub" {
-                subs.append(opt)
+                let opt = TrackOption(
+                    id: Int(trackId),
+                    title: title.isEmpty ? "轨道 #\(trackId)" : title,
+                    language: lang,
+                    isExternal: extFlag != 0,
+                    isSelected: selFlag != 0,
+                    codec: codec
+                )
+                if type == "audio" {
+                    audios.append(opt)
+                } else if type == "sub" {
+                    subs.append(opt)
+                }
+            }
+            let rawSid = Self.getStringOnQueue(handle: handle, name: "sid") ?? "no"
+            Task { @MainActor [weak self] in
+                guard let self, !self.isShuttingDown else { return }
+                self.audioTracks = audios
+                self.subtitleTracks = subs
+                self.updateActiveSubtitleState(rawSid: rawSid)
+                self.applySubtitlePreferenceIfNeeded()
             }
         }
-        audioTracks = audios
-        subtitleTracks = subs
-        syncActiveSubtitleState()
     }
 
     private func applySubtitlePreferenceIfNeeded() {
-        guard !appliedDefaultSubtitle, !subtitleTracks.isEmpty, let mpv else { return }
+        guard !appliedDefaultSubtitle, !subtitleTracks.isEmpty, let handle = mpv, !isShuttingDown else { return }
         appliedDefaultSubtitle = true
         switch sessionStore.subtitlePreference {
         case .off:
-            mpv_set_property_string(mpv, "sid", "no")
+            setMpvStringAsync(handle: handle, name: "sid", value: "no")
+            updateActiveSubtitleState(rawSid: "no")
         case .chinese:
             if let preferred = SubtitleSelector.selectDefaultChineseSubtitle(subtitleTracks) {
-                mpv_set_property_string(mpv, "sid", String(preferred.id))
+                let sidStr = String(preferred.id)
+                setMpvStringAsync(handle: handle, name: "sid", value: sidStr)
+                updateActiveSubtitleState(rawSid: sidStr)
             }
         case .original:
             break
         }
-        syncActiveSubtitleState()
     }
 
-    private func syncActiveSubtitleState() {
-        let rawSid = getMpvString("sid") ?? "no"
+    private func updateActiveSubtitleState(rawSid: String) {
         activeSubtitleId = rawSid.isEmpty ? "no" : rawSid
         if let sidInt = Int(activeSubtitleId),
            let track = subtitleTracks.first(where: { $0.id == sidInt }) {
@@ -682,7 +805,7 @@ final class MpvPlayerController: ObservableObject {
         }
     }
 
-    // MARK: - 进度上报与后台暂停（§6.4）
+    // MARK: - 进度上报与后台暂停（§6.4 & 问题 B）
 
     private func currentReportRequest(paused: Bool) -> PlaybackReportRequest {
         PlaybackReportRequest(
@@ -697,6 +820,7 @@ final class MpvPlayerController: ObservableObject {
     private func reportStartNonBlocking() {
         let report = currentReportRequest(paused: isPaused)
         guard !report.mediaSourceId.isEmpty else { return }
+        didReportPlaying = true
         let client = apiClient
         Task.detached(priority: .utility) {
             try? await client.reportPlaybackStart(report)
@@ -731,7 +855,7 @@ final class MpvPlayerController: ObservableObject {
         setPaused(true)
     }
 
-    // MARK: - Helpers
+    // MARK: - 异步 mpv 封装（严禁在主线程直接调用任何 mpv_）
 
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
@@ -739,8 +863,36 @@ final class MpvPlayerController: ObservableObject {
         try? session.setActive(true)
     }
 
-    private func executeMpvCommand(_ args: [String]) {
-        guard let mpv else { return }
+    private func setMpvFlagAsync(handle: OpaquePointer, name: String, value: Bool) {
+        mpvCommandQueue.async {
+            Self.assertNotMainThread("mpv_set_property_async(\(name))")
+            var flag: Int32 = value ? 1 : 0
+            mpv_set_property_async(handle, 0, name, MPV_FORMAT_FLAG, &flag)
+        }
+    }
+
+    private func setMpvStringAsync(handle: OpaquePointer, name: String, value: String) {
+        mpvCommandQueue.async {
+            Self.setStringAsyncOnQueue(handle: handle, name: name, value: value)
+        }
+    }
+
+    private func executeMpvCommandAsync(handle: OpaquePointer, args: [String]) {
+        mpvCommandQueue.async {
+            Self.executeCommandAsyncOnQueue(handle: handle, args: args)
+        }
+    }
+
+    private nonisolated static func setStringAsyncOnQueue(handle: OpaquePointer, name: String, value: String) {
+        assertNotMainThread("mpv_set_property_async(\(name))")
+        value.withCString { cStr in
+            var ptr: UnsafePointer<CChar>? = cStr
+            mpv_set_property_async(handle, 0, name, MPV_FORMAT_STRING, &ptr)
+        }
+    }
+
+    private nonisolated static func executeCommandAsyncOnQueue(handle: OpaquePointer, args: [String]) {
+        assertNotMainThread("mpv_command_async(\(args.first ?? ""))")
         var cArgs: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
         cArgs.append(nil)
         defer {
@@ -750,12 +902,13 @@ final class MpvPlayerController: ObservableObject {
         }
         cArgs.withUnsafeMutableBufferPointer { buf in
             let constPtr = UnsafeMutableRawPointer(buf.baseAddress)?.assumingMemoryBound(to: UnsafePointer<CChar>?.self)
-            _ = mpv_command(mpv, constPtr)
+            _ = mpv_command_async(handle, 0, constPtr)
         }
     }
 
-    private func getMpvString(_ name: String) -> String? {
-        guard let mpv, let ptr = mpv_get_property_string(mpv, name) else { return nil }
+    private nonisolated static func getStringOnQueue(handle: OpaquePointer, name: String) -> String? {
+        assertNotMainThread("mpv_get_property_string(\(name))")
+        guard let ptr = mpv_get_property_string(handle, name) else { return nil }
         defer { mpv_free(ptr) }
         return String(cString: ptr)
     }
@@ -861,14 +1014,5 @@ enum MpvHeaderPropertyHelper {
             }
         }
         return result
-    }
-
-    /// 供单元测试验证：创建真实 libmpv 实例设置单条含逗号 HTTP 头再读回数组。
-    static func testRoundTripSingleHttpHeader(_ headerLine: String) -> [String]? {
-        guard let handle = mpv_create() else { return nil }
-        defer { mpv_terminate_destroy(handle) }
-        guard mpv_initialize(handle) >= 0 else { return nil }
-        guard setSingleHttpHeader(handle, headerLine: headerLine) >= 0 else { return nil }
-        return readHttpHeaders(handle)
     }
 }

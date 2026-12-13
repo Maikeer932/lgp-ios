@@ -561,25 +561,31 @@ struct SnapshotTourRootView: View {
                     txn.animation = nil
                 }
 
-            // 极小透明切换控件，供 SnapshotTourTests 零重启切场景，不遮挡视觉内容
+            // 置顶透明切换控件（zIndex 9999 确保不被 LgBottomSheet 遮罩挡住，一次启动零重启拍完全部 29 张）
             HStack(spacing: 0) {
                 Text(scene.rawValue)
                     .font(.system(size: 1))
                     .opacity(0.01)
+                    .allowsHitTesting(false)
                     .accessibilityElement(children: .ignore)
                     .accessibilityIdentifier("lg_shot_current_scene")
                     .accessibilityValue(scene.rawValue)
+
+                Spacer()
 
                 Button(action: {
                     if currentIndex + 1 < scenes.count {
                         currentIndex += 1
                     }
                 }) {
-                    Color.clear.frame(width: 2, height: 2)
+                    Color.white.opacity(0.005)
+                        .frame(width: 44, height: 24)
+                        .contentShape(Rectangle())
                 }
-                .opacity(0.02)
+                .buttonStyle(.plain)
                 .accessibilityIdentifier("lg_shot_next_button")
             }
+            .zIndex(9999)
         }
         .preferredColorScheme(.dark)
     }

@@ -20,7 +20,7 @@ final class AppEnvironment: ObservableObject {
     @Published var scrollToTopToken: [LgBottomTab: Int] = [.home: 0, .rooms: 0, .settings: 0]
     @Published var activeServerVersion: Int = 0
 
-    private var e2ePendingDetailItemId: String? = nil
+    private var e2ePendingDetailQueue: [String] = []
 
     // 根 tab ViewModels（常驻保活）
     let homeViewModel: HomeViewModel
@@ -38,12 +38,17 @@ final class AppEnvironment: ObservableObject {
         if resetForE2E {
             store.clearAllForTesting()
             let args = CommandLine.arguments
+            let rawTarget: String?
             if let idx = args.firstIndex(of: "-e2e-open-detail"), idx + 1 < args.count {
-                let target = args[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
-                if !target.isEmpty { self.e2ePendingDetailItemId = target }
-            } else if let envTarget = ProcessInfo.processInfo.environment["LG_E2E_OPEN_DETAIL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !envTarget.isEmpty {
-                self.e2ePendingDetailItemId = envTarget
+                rawTarget = args[idx + 1]
+            } else {
+                rawTarget = ProcessInfo.processInfo.environment["LG_E2E_OPEN_DETAIL"]
+            }
+            if let rawTarget {
+                self.e2ePendingDetailQueue = rawTarget
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
             }
         }
         let counter = RequestCounter()
@@ -93,8 +98,8 @@ final class AppEnvironment: ObservableObject {
         enteredMainShell = true
         activeServerVersion += 1
 
-        if let targetItemId = e2ePendingDetailItemId {
-            e2ePendingDetailItemId = nil
+        if !e2ePendingDetailQueue.isEmpty {
+            let targetItemId = e2ePendingDetailQueue.removeFirst()
             navPath = [.detail(itemId: targetItemId, preview: nil)]
             return
         }
@@ -185,6 +190,16 @@ final class AppEnvironment: ObservableObject {
             detailVMs[key]?.updateLocalPlaybackPosition(seconds: secs)
         }
         presentedPlayback = nil
+    }
+
+    /// 仅在 -e2e-reset 下供连播 3 部用例在同一会话内切到下一部详情页。
+    func advanceE2EDetailQueue() {
+        guard !e2ePendingDetailQueue.isEmpty else { return }
+        let nextId = e2ePendingDetailQueue.removeFirst()
+        // 清理该目标的旧缓存以验证退出后主线程能立刻发出新请求
+        let key = "\(apiClient.activeServerId())::\(nextId)"
+        detailVMs.removeValue(forKey: key)
+        navPath = [.detail(itemId: nextId, preview: nil)]
     }
 
     func pop() {

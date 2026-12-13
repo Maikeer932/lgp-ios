@@ -271,25 +271,36 @@ private struct E2EDiagnosticsProbeView: View {
     }
 
     var body: some View {
-        Text(probeValue)
-            .font(.system(size: 1))
-            .opacity(0.01)
-            .allowsHitTesting(false)
-            .accessibilityElement(children: .ignore)
-            .accessibilityIdentifier("lg_e2e_diag_probe")
-            .accessibilityValue(probeValue)
-            .onAppear {
-                hitchMonitor.start()
+        HStack(spacing: 0) {
+            Text(probeValue)
+                .font(.system(size: 1))
+                .opacity(0.01)
+                .allowsHitTesting(false)
+                .accessibilityElement(children: .ignore)
+                .accessibilityIdentifier("lg_e2e_diag_probe")
+                .accessibilityValue(probeValue)
+            Spacer()
+            Button(action: {
+                env.advanceE2EDetailQueue()
+            }) {
+                Color.white.opacity(0.005)
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("lg_e2e_next_detail_button")
+        }
+        .onAppear {
+            hitchMonitor.start()
+            refreshProbe()
+        }
+        .onDisappear {
+            hitchMonitor.stop()
+        }
+        .task {
+            while !Task.isCancelled {
                 refreshProbe()
+                try? await Task.sleep(nanoseconds: 500_000_000)
             }
-            .onDisappear {
-                hitchMonitor.stop()
-            }
-            .task {
-                while !Task.isCancelled {
-                    refreshProbe()
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                }
-            }
+        }
     }
 }

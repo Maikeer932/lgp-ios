@@ -77,6 +77,7 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
         private var presentedRequestId: UUID? = nil
         private weak var presentedVC: UIViewController? = nil
         private var isDismissing: Bool = false
+        private var pendingRequest: PlaybackLaunchRequest? = nil
 
         init(env: AppEnvironment) {
             self.env = env
@@ -87,18 +88,28 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
                 if presentedRequestId == request.id, presentedVC != nil {
                     return
                 }
-                if let existing = presentedVC, !isDismissing {
+                if isDismissing {
+                    pendingRequest = request
+                    return
+                }
+                if let existing = presentedVC {
                     isDismissing = true
+                    pendingRequest = request
                     existing.dismiss(animated: false) { [weak self] in
-                        self?.isDismissing = false
-                        self?.presentedVC = nil
-                        self?.presentedRequestId = nil
-                        self?.present(request: request, from: anchor)
+                        guard let self else { return }
+                        self.isDismissing = false
+                        self.presentedVC = nil
+                        self.presentedRequestId = nil
+                        if let next = self.pendingRequest {
+                            self.pendingRequest = nil
+                            self.present(request: next, from: anchor)
+                        }
                     }
                     return
                 }
                 present(request: request, from: anchor)
             } else {
+                pendingRequest = nil
                 dismissIfNeeded(from: anchor)
             }
         }
@@ -106,7 +117,10 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
         private func present(request: PlaybackLaunchRequest, from anchor: UIViewController) {
             guard let env else { return }
             guard let host = topMostViewController(startingFrom: anchor) else { return }
-            if host.presentedViewController != nil { return }
+            if host.presentedViewController != nil {
+                pendingRequest = request
+                return
+            }
 
             presentedRequestId = request.id
             LgOrientationManager.allowedOrientations = .landscape
@@ -141,11 +155,16 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
             LgOrientationManager.allowedOrientations = .portrait
             let presenter = vc.presentingViewController ?? anchor
             vc.dismiss(animated: true) { [weak self] in
-                self?.isDismissing = false
-                self?.presentedVC = nil
-                self?.presentedRequestId = nil
+                guard let self else { return }
+                self.isDismissing = false
+                self.presentedVC = nil
+                self.presentedRequestId = nil
                 if #available(iOS 16.0, *) {
                     presenter.setNeedsUpdateOfSupportedInterfaceOrientations()
+                }
+                if let next = self.pendingRequest {
+                    self.pendingRequest = nil
+                    self.present(request: next, from: anchor)
                 }
             }
         }

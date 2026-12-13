@@ -7,6 +7,7 @@ struct PlayerCoreScreen: View {
     var onBack: (_ lastPositionSeconds: Double) -> Void
 
     @State private var showOverlay: Bool = true
+    @State private var showDiagOverlay: Bool = false
     @State private var draggingProgress: Double? = nil
 
     init(
@@ -42,6 +43,14 @@ struct PlayerCoreScreen: View {
                 withAnimation(LgMotion.fadeFast) {
                     showOverlay.toggle()
                 }
+            }
+            .overlay {
+                ThreeFingerTapOverlay {
+                    withAnimation(LgMotion.fadeFast) {
+                        showDiagOverlay.toggle()
+                    }
+                }
+                .ignoresSafeArea()
             }
 
             if controller.isLoading || controller.isBuffering {
@@ -82,6 +91,11 @@ struct PlayerCoreScreen: View {
                             .lgTextStyle(LgType.headline)
                             .foregroundColor(.white)
                             .lineLimit(1)
+                            .onLongPressGesture(minimumDuration: 2.0) {
+                                withAnimation(LgMotion.fadeFast) {
+                                    showDiagOverlay.toggle()
+                                }
+                            }
                         Spacer()
                     }
                     .padding(.horizontal, 20)
@@ -131,19 +145,56 @@ struct PlayerCoreScreen: View {
                 .transition(.opacity)
             }
 
+            // 问题 D.2：最小版播放诊断浮层（三指单击或长按左上角标题 2 秒切换；不显示 URL 和 token）
+            if showDiagOverlay {
+                VStack {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("播放诊断")
+                                .lgTextStyle(LgType.caption1.withWeight(.semibold))
+                                .foregroundColor(.white)
+                            Text("解码方式：\(controller.hwdecCurrent)")
+                            Text("编码/分辨率：\(controller.videoCodec) · \(controller.videoWidth)×\(controller.videoHeight)")
+                            Text("掉帧数：VO \(controller.frameDropCount) / 解码 \(controller.decoderFrameDropCount)")
+                            Text(String(format: "缓冲领先：%.1f 秒", controller.bufferAheadSeconds))
+                            Text("下载速度：\(Self.formatSpeed(controller.cacheSpeedBytesPerSec))")
+                        }
+                        .lgTextStyle(LgType.caption2, tabularNums: true)
+                        .foregroundColor(Color.white.opacity(0.92))
+                        .padding(12)
+                        .background(Color.black.opacity(0.72))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+                        }
+                        Spacer()
+                    }
+                    .padding(.leading, 20)
+                    .padding(.top, 64)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+
             // 仅在 -e2e-reset 模式下挂载播放器状态探针（不输出片名）
             if CommandLine.arguments.contains("-e2e-reset") {
                 let errClean = (controller.errorMessage ?? "")
                     .replacingOccurrences(of: ";", with: " ")
                     .replacingOccurrences(of: "\n", with: " ")
+                let hwClean = controller.hwdecCurrent
+                    .replacingOccurrences(of: ";", with: " ")
                 let probe = String(
-                    format: "state=%@;pos=%.2f;restart=%d;startup=%.2f;sid=%@;cnSub=%d;err=%@",
+                    format: "state=%@;pos=%.2f;restart=%d;startup=%.2f;sid=%@;cnSub=%d;dlMB=%.2f;hwdec=%@;err=%@",
                     controller.probeStateString,
                     controller.positionSeconds,
                     controller.playbackRestarted ? 1 : 0,
                     controller.startupElapsedSeconds,
                     controller.activeSubtitleId,
                     controller.isChineseSubtitleSelected ? 1 : 0,
+                    controller.downloadedMB,
+                    hwClean,
                     errClean
                 )
                 Text(probe)
@@ -165,5 +216,55 @@ struct PlayerCoreScreen: View {
         let lastPos = controller.positionSeconds
         controller.shutdown()
         onBack(lastPos)
+    }
+
+    private static func formatSpeed(_ bytesPerSec: Int64) -> String {
+        if bytesPerSec <= 0 { return "0 KB/s" }
+        let mb = Double(bytesPerSec) / (1024.0 * 1024.0)
+        if mb >= 1.0 {
+            return String(format: "%.2f MB/s", mb)
+        }
+        let kb = Double(bytesPerSec) / 1024.0
+        return String(format: "%.0f KB/s", kb)
+    }
+}
+
+/// 三指单击手势透传层（用于播放页切换诊断浮层，不拦截单指点击与双指手势）。
+private struct ThreeFingerTapOverlay: UIViewRepresentable {
+    let onThreeFingerTap: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onThreeFingerTap: onThreeFingerTap)
+    }
+
+    func makeUIView(context: Context) -> PassThroughView {
+        let view = PassThroughView()
+        view.backgroundColor = .clear
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap))
+        tap.numberOfTouchesRequired = 3
+        tap.cancelsTouchesInView = false
+        view.addGestureRecognizer(tap)
+        return view
+    }
+
+    func updateUIView(_ uiView: PassThroughView, context: Context) {
+        context.coordinator.onThreeFingerTap = onThreeFingerTap
+    }
+
+    final class PassThroughView: UIView {
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+            let count = event?.allTouches?.count ?? 0
+            return count >= 3 ? self : nil
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var onThreeFingerTap: () -> Void
+        init(onThreeFingerTap: @escaping () -> Void) {
+            self.onThreeFingerTap = onThreeFingerTap
+        }
+        @objc func handleTap() {
+            onThreeFingerTap()
+        }
     }
 }

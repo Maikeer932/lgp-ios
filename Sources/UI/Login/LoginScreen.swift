@@ -144,7 +144,6 @@ struct LoginScreen: View {
                             )
                         )
                     }
-                    _ = await apiClient.refreshGalleryLine2Entitlement()
                     await MainActor.run { onLoginSuccess() }
                 }
             } catch let err as ApiError {

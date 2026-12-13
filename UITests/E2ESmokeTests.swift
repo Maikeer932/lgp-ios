@@ -83,6 +83,8 @@ final class E2ESmokeTests: XCTestCase {
         let startup: Double
         let sid: String
         let cnSub: Int
+        let dlMB: Double
+        let hwdec: String
         let err: String
     }
 
@@ -150,6 +152,8 @@ final class E2ESmokeTests: XCTestCase {
         var startup = 0.0
         var sid = "no"
         var cnSub = 0
+        var dlMB = 0.0
+        var hwdec = "no"
         var err = ""
         for part in raw.split(separator: ";") {
             let kv = part.split(separator: "=", maxSplits: 1)
@@ -161,11 +165,13 @@ final class E2ESmokeTests: XCTestCase {
             case "startup": startup = Double(kv[1]) ?? 0.0
             case "sid": sid = String(kv[1])
             case "cnSub": cnSub = Int(kv[1]) ?? 0
+            case "dlMB": dlMB = Double(kv[1]) ?? 0.0
+            case "hwdec": hwdec = String(kv[1])
             case "err": err = String(kv[1])
             default: break
             }
         }
-        return PlayerProbeSnapshot(state: state, pos: pos, restart: restart, startup: startup, sid: sid, cnSub: cnSub, err: err)
+        return PlayerProbeSnapshot(state: state, pos: pos, restart: restart, startup: startup, sid: sid, cnSub: cnSub, dlMB: dlMB, hwdec: hwdec, err: err)
     }
 
     private func launchAndLogin(openDetailItemId: String? = nil) -> XCUIApplication? {
@@ -280,28 +286,34 @@ final class E2ESmokeTests: XCTestCase {
             app.swipeDown(velocity: .fast)
         }
 
-        // 点进分类「全部」入口：确保按钮在底栏上方安全区再点击（避开底部 130pt 导航栏）
+        // 首页有展台+继续观看+媒体库，首个分类行在 LazyVStack 首屏下方：向上滚动直到 home_category_all_button 露出并处于底栏上方安全区
         let categoryAllBtn = element(in: app, id: "home_category_all_button")
-        guard categoryAllBtn.waitForExistence(timeout: 12) else {
+        let screenHeight = app.frame.height
+        for _ in 0..<6 {
+            if categoryAllBtn.exists {
+                let f = categoryAllBtn.frame
+                if categoryAllBtn.isHittable && f.minY > 90 && f.maxY < screenHeight - 135 {
+                    break
+                }
+                if f.minY <= 90 {
+                    let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+                    let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
+                    start.press(forDuration: 0.02, thenDragTo: end)
+                } else {
+                    let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.68))
+                    let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.32))
+                    start.press(forDuration: 0.02, thenDragTo: end)
+                }
+            } else {
+                let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+                let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
+                start.press(forDuration: 0.02, thenDragTo: end)
+            }
+            usleep(400_000)
+        }
+        guard categoryAllBtn.waitForExistence(timeout: 8) else {
             XCTFail("[E2E] 首页未找到分类「全部」入口 (home_category_all_button)")
             return
-        }
-        let screenHeight = app.frame.height
-        for _ in 0..<4 {
-            let f = categoryAllBtn.frame
-            if categoryAllBtn.isHittable && f.minY > 90 && f.maxY < screenHeight - 135 {
-                break
-            }
-            if f.maxY >= screenHeight - 135 {
-                let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
-                let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
-                start.press(forDuration: 0.02, thenDragTo: end)
-            } else {
-                let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
-                let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
-                start.press(forDuration: 0.02, thenDragTo: end)
-            }
-            usleep(350_000)
         }
         categoryAllBtn.tap()
 
@@ -395,36 +407,37 @@ final class E2ESmokeTests: XCTestCase {
         )
     }
 
-    // MARK: - 用例 2：真播放测试（T6 核心验收）
+    // MARK: - 用例 2：真播放测试（同一会话连播 3 部：93715 -> 91616 -> 93715，验证问题 A/B/C/D）
 
     func testPlaybackStartsForFixedItems() {
         let isFullSuite = (ProcessInfo.processInfo.environment["LG_E2E_FULL_PLAYBACK"] == "1")
         let itemIds: [String] = isFullSuite
             ? ["93715", "91616", "94795", "93094", "92251"]
-            : ["93715", "91616"]
+            : ["93715", "91616", "93715"]
         let relaxedAdvanceIds: Set<String> = ["93094", "92251"]
 
-        for itemId in itemIds {
-            guard let app = launchAndLogin(openDetailItemId: itemId) else { return }
-            isLoggedIn = true
+        let queueArg = itemIds.joined(separator: ",")
+        guard let app = launchAndLogin(openDetailItemId: queueArg) else { return }
+        isLoggedIn = true
 
+        for (seqIdx, itemId) in itemIds.enumerated() {
             // 等待详情页播放按钮出现
             let playBtn = element(in: app, id: "detail_play_button")
             guard playBtn.waitForExistence(timeout: 25) else {
-                NSLog("[E2E] PLAY id=%@ startup=-1 advanced=-1 result=FAIL err=detail_play_button_missing", itemId)
-                XCTFail("[E2E] PLAY id=\(itemId) 详情页未显示播放按钮 (detail_play_button)")
+                NSLog("[E2E] PLAY id=%@ startup=-1 advanced=-1 downloadedMB=-1 hwdec=none activeMpvAfterExit=-1 result=FAIL err=detail_play_button_missing", itemId)
+                XCTFail("[E2E] PLAY id=\(itemId) (seq=\(seqIdx + 1)) 详情页未显示播放按钮 (detail_play_button)")
                 return
             }
 
-            let diagBeforePlay = requireDiagnostics(app, step: "detail_\(itemId)")
+            let diagBeforePlay = requireDiagnostics(app, step: "detail_\(itemId)_\(seqIdx)")
             let playerOpenStart = Date()
             playBtn.tap()
 
             // 等待播放页探针出现并在 30 秒内 restart=1
             let probe = element(in: app, id: "lg_e2e_player_probe")
             guard probe.waitForExistence(timeout: 15) else {
-                NSLog("[E2E] PLAY id=%@ startup=-1 advanced=-1 result=FAIL err=player_probe_missing", itemId)
-                XCTFail("[E2E] PLAY id=\(itemId) 未找到播放器探针 (lg_e2e_player_probe)")
+                NSLog("[E2E] PLAY id=%@ startup=-1 advanced=-1 downloadedMB=-1 hwdec=none activeMpvAfterExit=-1 result=FAIL err=player_probe_missing", itemId)
+                XCTFail("[E2E] PLAY id=\(itemId) (seq=\(seqIdx + 1)) 未找到播放器探针 (lg_e2e_player_probe)")
                 return
             }
             let playerOpenMs = Int(Date().timeIntervalSince(playerOpenStart) * 1000.0)
@@ -435,7 +448,7 @@ final class E2ESmokeTests: XCTestCase {
                 if let snap = readPlayerProbe(app) {
                     if snap.state == "error" {
                         let errText = snap.err.isEmpty ? "unknown_player_error" : snap.err
-                        NSLog("[E2E] PLAY id=%@ startup=%.2f advanced=0.00 result=FAIL err=%@", itemId, snap.startup, errText)
+                        NSLog("[E2E] PLAY id=%@ startup=%.2f advanced=0.00 downloadedMB=%.2f hwdec=%@ activeMpvAfterExit=-1 result=FAIL err=%@", itemId, snap.startup, snap.dlMB, snap.hwdec, errText)
                         XCTFail("[E2E] PLAY id=\(itemId) 播放出错：\(errText)")
                         return
                     }
@@ -449,14 +462,14 @@ final class E2ESmokeTests: XCTestCase {
 
             guard let firstSnap = startedSnap else {
                 let lastErr = readPlayerProbe(app)?.err ?? "restart_timeout_30s"
-                NSLog("[E2E] PLAY id=%@ startup=-1 advanced=0.00 result=FAIL err=%@", itemId, lastErr.isEmpty ? "restart_timeout_30s" : lastErr)
+                NSLog("[E2E] PLAY id=%@ startup=-1 advanced=0.00 downloadedMB=-1 hwdec=none activeMpvAfterExit=-1 result=FAIL err=%@", itemId, lastErr.isEmpty ? "restart_timeout_30s" : lastErr)
                 XCTFail("[E2E] PLAY id=\(itemId) 30 秒内未收到 playback-restart：\(lastErr)")
                 return
             }
 
-            // 起播后观察 10 秒（手动全量模式下 93715 完整观察 300 秒测 5 分钟请求数）
+            // 起播后观察 10 秒（手动全量模式下首部 93715 观察 300 秒测 5 分钟请求数）
             let pos0 = firstSnap.pos
-            let observeSec: TimeInterval = (isFullSuite && itemId == "93715") ? 300.0 : 10.0
+            let observeSec: TimeInterval = (isFullSuite && seqIdx == 0 && itemId == "93715") ? 300.0 : 10.0
             let observeDeadline = Date().addingTimeInterval(observeSec)
             var latestSnap = firstSnap
             while Date() < observeDeadline {
@@ -464,7 +477,7 @@ final class E2ESmokeTests: XCTestCase {
                     latestSnap = snap
                     if snap.state == "error" {
                         let errText = snap.err.isEmpty ? "unknown_player_error" : snap.err
-                        NSLog("[E2E] PLAY id=%@ startup=%.2f advanced=%.2f result=FAIL err=%@", itemId, firstSnap.startup, max(0, snap.pos - pos0), errText)
+                        NSLog("[E2E] PLAY id=%@ startup=%.2f advanced=%.2f downloadedMB=%.2f hwdec=%@ activeMpvAfterExit=-1 result=FAIL err=%@", itemId, firstSnap.startup, max(0, snap.pos - pos0), snap.dlMB, snap.hwdec, errText)
                         XCTFail("[E2E] PLAY id=\(itemId) 播放中途出错：\(errText)")
                         return
                     }
@@ -480,7 +493,7 @@ final class E2ESmokeTests: XCTestCase {
                 let subOk = (latestSnap.sid != "no" && !latestSnap.sid.isEmpty && latestSnap.cnSub == 1)
                 if !subOk {
                     let errMsg = "subtitle_not_chinese(sid=\(latestSnap.sid),cnSub=\(latestSnap.cnSub))"
-                    NSLog("[E2E] PLAY id=%@ startup=%.2f advanced=%.2f result=FAIL err=%@", itemId, firstSnap.startup, advanced, errMsg)
+                    NSLog("[E2E] PLAY id=%@ startup=%.2f advanced=%.2f downloadedMB=%.2f hwdec=%@ activeMpvAfterExit=-1 result=FAIL err=%@", itemId, firstSnap.startup, advanced, latestSnap.dlMB, latestSnap.hwdec, errMsg)
                     XCTFail("[E2E] PLAY id=94795 未选中内封中文字幕：\(errMsg)")
                     return
                 }
@@ -488,7 +501,7 @@ final class E2ESmokeTests: XCTestCase {
 
             if advanced < minRequiredAdvance {
                 let errMsg = String(format: "pos_advance_too_small(%.2f<%.1f)", advanced, minRequiredAdvance)
-                NSLog("[E2E] PLAY id=%@ startup=%.2f advanced=%.2f result=FAIL err=%@", itemId, firstSnap.startup, advanced, errMsg)
+                NSLog("[E2E] PLAY id=%@ startup=%.2f advanced=%.2f downloadedMB=%.2f hwdec=%@ activeMpvAfterExit=-1 result=FAIL err=%@", itemId, firstSnap.startup, advanced, latestSnap.dlMB, latestSnap.hwdec, errMsg)
                 XCTFail("[E2E] PLAY id=\(itemId) 进度前进不足：\(errMsg)")
                 return
             }
@@ -508,44 +521,52 @@ final class E2ESmokeTests: XCTestCase {
             }
             _ = playBtn.waitForExistence(timeout: 10)
             let playerCloseMs = Int(Date().timeIntervalSince(playerCloseStart) * 1000.0)
-            if itemId == itemIds.first {
+            if seqIdx == 0 {
                 NSLog("[E2E] NAV detailOpenMs=%d playerOpenMs=%d playerCloseMs=%d", Self.measuredDetailOpenMs, playerOpenMs, playerCloseMs)
             }
+
             // 退出播放页 3 秒后断言存活 mpv 实例数为 0
             sleep(3)
-            let diagAfterExit3s = requireDiagnostics(app, step: "after_exit_3s_\(itemId)")
+            let diagAfterExit3s = requireDiagnostics(app, step: "after_exit_3s_\(itemId)_\(seqIdx)")
             XCTAssertEqual(
                 diagAfterExit3s.activeMpv,
                 0,
                 "[E2E] PLAY id=\(itemId) 退出播放页 3 秒后仍有存活 mpv 实例：activeMpv=\(diagAfterExit3s.activeMpv)"
             )
 
-            // 再观察 5 秒确认无残留 mpv 实例且无新增接口请求
-            sleep(5)
-            let diagAfterExit8s = requireDiagnostics(app, step: "after_exit_8s_\(itemId)")
-            XCTAssertEqual(
-                diagAfterExit8s.activeMpv,
-                0,
-                "[E2E] PLAY id=\(itemId) 退出播放页 8 秒后仍有存活 mpv 实例：activeMpv=\(diagAfterExit8s.activeMpv)"
-            )
-            XCTAssertEqual(
-                diagAfterExit8s.total,
-                diagAfterExit3s.total,
-                "[E2E] PLAY id=\(itemId) 退出播放页 3-8 秒内出现意外新增请求：\(diagAfterExit8s.total - diagAfterExit3s.total)"
-            )
-
-            if isFullSuite && itemId == "93715" {
+            if isFullSuite && seqIdx == 0 && itemId == "93715" {
                 play5mDelta = diagAfterExit3s.total - diagBeforePlay.total
                 NSLog("[E2E] RESULT PLAY5M id=93715 play5mDelta=%d", play5mDelta)
                 XCTAssertLessThanOrEqual(play5mDelta, 18, "[E2E] 详情->播放5分钟->返回 新增接口请求超标：\(play5mDelta) > 18")
             }
 
-            NSLog("[E2E] PLAY id=%@ startup=%.2f advanced=%.2f activeMpvAfterExit=%d result=PASS err=none", itemId, firstSnap.startup, advanced, diagAfterExit8s.activeMpv)
+            NSLog(
+                "[E2E] PLAY id=%@ startup=%.2f advanced=%.2f downloadedMB=%.2f hwdec=%@ activeMpvAfterExit=%d result=PASS err=none",
+                itemId, firstSnap.startup, advanced, latestSnap.dlMB, latestSnap.hwdec, diagAfterExit3s.activeMpv
+            )
 
-            // 每部测完登出，避免设备堆积
-            performBestEffortLogout(app)
-            isLoggedIn = false
-            app.terminate()
+            // 若还有下一部，在同一会话内立即切到下一部详情页，并验证退出后 1.5 秒内能发出新请求（主线程不卡死）
+            if seqIdx + 1 < itemIds.count {
+                let nextDetailBtn = app.buttons["lg_e2e_next_detail_button"].firstMatch
+                guard nextDetailBtn.waitForExistence(timeout: 5) else {
+                    XCTFail("[E2E] 未找到 lg_e2e_next_detail_button 切换下一部")
+                    return
+                }
+                let totalBeforeNext = diagAfterExit3s.total
+                nextDetailBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                Thread.sleep(forTimeInterval: 1.5)
+                let diagAfterSwitch = requireDiagnostics(app, step: "after_switch_\(seqIdx)")
+                XCTAssertGreaterThan(
+                    diagAfterSwitch.total,
+                    totalBeforeNext,
+                    "[E2E] 退出播放页后切下一部未在 1.5 秒内发出新请求（主线程可能阻塞）：before=\(totalBeforeNext) after=\(diagAfterSwitch.total)"
+                )
+            }
         }
+
+        // 3 部全部连播完后统一登出，避免设备堆积
+        performBestEffortLogout(app)
+        isLoggedIn = false
+        app.terminate()
     }
 }

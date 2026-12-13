@@ -65,10 +65,20 @@ final class SnapshotTourTests: XCTestCase {
             }
 
             let label = app.descendants(matching: .any)["lg_shot_current_scene"].firstMatch
-            let ready = label.waitForExistence(timeout: 8)
-            let actualScene = (label.value as? String) ?? label.label
-            if !ready || actualScene != sceneName {
-                // 尝试重启到当前 scene 恢复
+            var matched = false
+            let deadline = Date().addingTimeInterval(4.0)
+            while Date() < deadline {
+                if label.exists {
+                    let actualScene = (label.value as? String) ?? label.label
+                    if actualScene == sceneName {
+                        matched = true
+                        break
+                    }
+                }
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            if !matched {
+                // 仅在异常时重启到当前 scene 恢复
                 app.terminate()
                 app = launchTour(startIndex: idx)
                 let retryReady = app.descendants(matching: .any)["lg_shot_current_scene"].firstMatch.waitForExistence(timeout: 8)
@@ -79,8 +89,8 @@ final class SnapshotTourTests: XCTestCase {
                 }
             }
 
-            // 固定等 1.2 秒让页面渲染稳定
-            Thread.sleep(forTimeInterval: 1.2)
+            // 等待本地图片与布局渲染稳定（一次启动连续切换）
+            Thread.sleep(forTimeInterval: 0.8)
 
             let shot = XCUIScreen.main.screenshot()
             let fileURL = dirURL.appendingPathComponent("\(sceneName).png")
@@ -92,9 +102,9 @@ final class SnapshotTourTests: XCTestCase {
                 failedScenes.append(sceneName)
             }
 
-            // 推进到下一个场景（无需重启）
+            // 推进到下一个场景（零重启）
             if idx + 1 < Self.allScenes.count {
-                let nextBtn = app.descendants(matching: .any)["lg_shot_next_button"].firstMatch
+                let nextBtn = app.buttons["lg_shot_next_button"].firstMatch
                 if nextBtn.exists {
                     nextBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
                 } else {
