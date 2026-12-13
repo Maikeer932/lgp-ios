@@ -793,6 +793,7 @@ struct SettingsPlaceholderScreen: View {
                                 showDivider: false,
                                 onClick: { env.logoutActiveServer() }
                             )
+                            .accessibilityIdentifier("settings_logout_button")
                         }
                     }
                     .padding(.horizontal, LgSpacing.pageHorizontal)

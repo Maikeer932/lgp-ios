@@ -145,8 +145,9 @@ jobs:
           xcrun simctl terminate "$SIM_UDID" com.liuguang.player 2>/dev/null || true
           ls -lh "$SHOT_DIR"
 
-      - name: Run E2E smoke tests (workflow_dispatch only)
-        if: github.event_name == 'workflow_dispatch'
+      - name: Run E2E smoke tests
+        id: e2e
+        continue-on-error: true
         env:
           LG_TEST_USER: ${{ secrets.LG_TEST_USER }}
           LG_TEST_PASS: ${{ secrets.LG_TEST_PASS }}
@@ -155,7 +156,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${LG_TEST_USER:-}" ] || [ -z "${LG_TEST_PASS:-}" ]; then
-            echo "[E2E] RESULT FAIL cold=-1 detail=-1 backCategoryDelta=-1 backHomeDelta=-1 max1m=-1 path=secrets_missing"
+            echo "[E2E] RESULT FAIL cold=-1 detail=-1 backCategoryDelta=-1 backHomeDelta=-1 max1m=-1 latestDistinct=-1 path=secrets_missing" | tee "$RUNNER_TEMP/E2E_RESULT.txt"
             echo "ERROR: LG_TEST_USER / LG_TEST_PASS secrets 未配置，E2E 失败。"
             exit 1
           fi
@@ -171,6 +172,7 @@ jobs:
           E2E_RC=$?
           set -e
           grep -E '\[E2E\]|Assertion Failure|XCTAssert' "$E2E_LOG" || true
+          grep -E '\[E2E\] RESULT ' "$E2E_LOG" | tail -n 1 > "$RUNNER_TEMP/E2E_RESULT.txt" || true
           exit "$E2E_RC"
 
       - name: Shutdown iOS Simulator
@@ -236,12 +238,16 @@ jobs:
           shasum -a 256 "$OUT_NAME" > SHA256SUMS
           mkdir -p "screenshots/${APP_VERSION}"
           cp "$RUNNER_TEMP/screenshots"/*.png "screenshots/${APP_VERSION}/"
+          if [ "${{ steps.e2e.outcome }}" = "success" ] && [ -s "$RUNNER_TEMP/E2E_RESULT.txt" ]; then
+            cp "$RUNNER_TEMP/E2E_RESULT.txt" ./E2E_RESULT.txt
+            git add E2E_RESULT.txt
+          fi
           git add "$OUT_NAME" SHA256SUMS "screenshots/${APP_VERSION}"
           git commit -m "artifact: liuguang-player iOS ${APP_VERSION} unsigned + screenshots (run_id=${GITHUB_RUN_ID}, sha=${GITHUB_SHA::12})"
           git push -f origin HEAD:refs/heads/transfer/ipa
 
       - name: Publish failure diagnostic log on error
-        if: failure()
+        if: failure() || steps.e2e.outcome == 'failure'
         run: |
           set -euo pipefail
           git config user.name 'Liuguang Build Relay'
@@ -251,14 +257,18 @@ jobs:
           git switch --orphan transfer/ci-error
           git ls-files -z | xargs -0 -r git rm --cached -q --
           {
-            echo "run_id=${GITHUB_RUN_ID} sha=${GITHUB_SHA}"
+            echo "run_id=${GITHUB_RUN_ID} sha=${GITHUB_SHA} e2e_outcome=${{ steps.e2e.outcome }}"
             if [ -f "$RUNNER_TEMP/xcodebuild_test.log" ]; then
               echo "=== UNIT TEST ERRORS ==="
               grep -nE "error:|failed|FAILED|Assertion Failure|fatal error" "$RUNNER_TEMP/xcodebuild_test.log" | tail -n 80 || true
             fi
+            if [ -s "$RUNNER_TEMP/E2E_RESULT.txt" ]; then
+              echo "=== E2E RESULT ==="
+              cat "$RUNNER_TEMP/E2E_RESULT.txt"
+            fi
             if [ -f "$RUNNER_TEMP/xcodebuild_e2e.log" ]; then
               echo "=== E2E SUMMARY ==="
-              grep -E '\[E2E\]|Assertion Failure' "$RUNNER_TEMP/xcodebuild_e2e.log" | tail -n 40 || true
+              grep -E '\[E2E\]|Assertion Failure|XCTAssert' "$RUNNER_TEMP/xcodebuild_e2e.log" | tail -n 60 || true
             fi
           } > ci_error.txt
           git add ci_error.txt

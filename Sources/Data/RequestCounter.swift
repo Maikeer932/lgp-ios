@@ -50,6 +50,7 @@ final class RequestCounter: @unchecked Sendable {
         var otherPathCounts: [String: Int] = [:]
         var playbackInfoByReason: [PlaybackInfoReason: Int] = [:]
         var pathTimestampsMs: [String: [Int64]] = [:]
+        var latestParentCounts: [String: Int] = [:]
 
         init() {
             reset()
@@ -61,6 +62,7 @@ final class RequestCounter: @unchecked Sendable {
             otherPathCounts.removeAll()
             for r in PlaybackInfoReason.allCases { playbackInfoByReason[r] = 0 }
             pathTimestampsMs.removeAll()
+            latestParentCounts.removeAll()
         }
     }
 
@@ -75,6 +77,27 @@ final class RequestCounter: @unchecked Sendable {
         return created
     }
 
+    static func extractParentId(from url: String) -> String? {
+        guard let comps = URLComponents(string: url), let items = comps.queryItems else {
+            return nil
+        }
+        guard let matched = items.first(where: { $0.name.caseInsensitiveCompare("ParentId") == .orderedSame }),
+              let val = matched.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !val.isEmpty else {
+            return nil
+        }
+        return val
+    }
+
+    /// 1 分钟限频统计键：路径模板 + ParentId（有 ParentId 时带上，其他查询参数忽略）。
+    static func rateLimitKey(for url: String) -> String {
+        let normalized = normalizePathTemplate(url)
+        if let parentId = extractParentId(from: url) {
+            return "\(normalized)?ParentId=\(parentId)"
+        }
+        return normalized
+    }
+
     func recordUrl(_ url: String, method: String = "GET", serverId: String = RequestCounter.defaultServerId) {
         lock.lock()
         defer { lock.unlock() }
@@ -85,12 +108,27 @@ final class RequestCounter: @unchecked Sendable {
         }
         let category = Self.classifyApiUrl(url, method: method)
         b.apiCounts[category, default: 0] += 1
-        let normalized = Self.normalizePathTemplate(url)
+        let rateKey = Self.rateLimitKey(for: url)
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        b.pathTimestampsMs[normalized, default: []].append(nowMs)
+        b.pathTimestampsMs[rateKey, default: []].append(nowMs)
+        if category == .latest {
+            let pid = Self.extractParentId(from: url) ?? "__none__"
+            b.latestParentCounts[pid, default: 0] += 1
+        }
         if category == .other {
+            let normalized = Self.normalizePathTemplate(url)
             b.otherPathCounts[normalized, default: 0] += 1
         }
+    }
+
+    /// 统计 Latest 接口按 ParentId 分组的去重个数及单个 ParentId 的最大请求次数。
+    func latestParentIdStats(serverId: String = RequestCounter.defaultServerId) -> (distinctCount: Int, maxPerParent: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        let counts = bucketLocked(for: serverId).latestParentCounts
+        let distinct = counts.keys.filter { $0 != "__none__" }.count
+        let maxPer = counts.values.max() ?? 0
+        return (distinct, maxPer)
     }
 
     /// 统计单个接口模板在任意 60 秒窗口内的最大请求次数（用于防死循环和 E2E 断言）。

@@ -208,9 +208,23 @@ final class DataLayerTests: XCTestCase {
             counter.recordUrl("https://emby.example.com/Users/u1/Views", serverId: "s1")
         }
         counter.recordUrl("https://emby.example.com/Users/u1/Items/Resume", serverId: "s1")
+        // 不同 ParentId 的 Latest 分别计入不同键，不累加在一起
+        for pid in ["p1", "p2", "p3", "p4", "p5", "p6"] {
+            counter.recordUrl("https://emby.example.com/Users/u1/Items/Latest?ParentId=\(pid)&Limit=16", serverId: "s1")
+        }
         let worst = counter.maxRequestsInOneMinute(serverId: "s1")
         XCTAssertEqual(worst.count, 4)
         XCTAssertTrue(worst.path.lowercased().contains("views"))
+
+        let latestStats = counter.latestParentIdStats(serverId: "s1")
+        XCTAssertEqual(latestStats.distinctCount, 6)
+        XCTAssertEqual(latestStats.maxPerParent, 1)
+
+        // 同一 ParentId 再请求一次（不同 Limit 参数忽略），maxPerParent 应变为 2
+        counter.recordUrl("https://emby.example.com/Users/u1/Items/Latest?ParentId=p1&Limit=20", serverId: "s1")
+        let latestStats2 = counter.latestParentIdStats(serverId: "s1")
+        XCTAssertEqual(latestStats2.distinctCount, 6)
+        XCTAssertEqual(latestStats2.maxPerParent, 2)
     }
 }
 

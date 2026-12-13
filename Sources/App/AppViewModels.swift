@@ -118,6 +118,13 @@ final class AppEnvironment: ObservableObject {
 
     func logoutActiveServer() {
         if let active = sessionStore.activeServer {
+            let baseUrl = active.activeUrl
+            let token = active.accessToken
+            if !baseUrl.isEmpty && !token.isEmpty {
+                Task { [apiClient] in
+                    await apiClient.logoutSession(baseUrl: baseUrl, token: token)
+                }
+            }
             sessionStore.clearSession(serverId: active.id)
         }
         clearSecondaryViewModels()

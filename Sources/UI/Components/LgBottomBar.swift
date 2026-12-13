@@ -101,6 +101,7 @@ struct LgBottomBar: View {
                     ForEach(items) { item in
                         let selected = item.id == selectedId
                         tabButton(item: item, selected: selected)
+                            .accessibilityIdentifier("bottom_tab_\(item.id)")
                     }
                 }
                 .padding(.horizontal, 6)

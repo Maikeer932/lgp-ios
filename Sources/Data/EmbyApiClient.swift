@@ -112,6 +112,17 @@ final class EmbyApiClient: HomeDataSource, @unchecked Sendable {
         }
     }
 
+    /// 退出登录并通知 Emby 注销当前设备会话（不阻塞 UI，失败静默忽略）。
+    func logoutSession(baseUrl: String, token: String) async {
+        let cleanBase = baseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !cleanBase.isEmpty, !token.isEmpty else { return }
+        guard var req = try? makeRequest(urlString: "\(cleanBase)/Sessions/Logout", method: "POST", tokenOverride: token) else {
+            return
+        }
+        req.timeoutInterval = 8
+        _ = try? await urlSession.data(for: req)
+    }
+
     // --- 首页与媒体库 ---
 
     func getViews(userId: String) async throws -> [EmbyItem] {
