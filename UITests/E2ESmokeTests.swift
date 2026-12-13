@@ -371,10 +371,32 @@ final class E2ESmokeTests: XCTestCase {
             app.swipeDown(velocity: .fast)
         }
 
+        // M1-P10：输出首页各顶层分区宽度与起点，校验无横向溢出或左偏
+        let screenWidth = app.frame.width
+        let screenHeight = app.frame.height
+        let homeBoxIds = ["home_box_showcase", "home_box_resume", "home_box_libraries", "home_box_category_0", "home_box_category_1"]
+        var homeWParts: [String] = []
+        for boxId in homeBoxIds {
+            let el = element(in: app, id: boxId)
+            if el.exists {
+                let f = el.frame
+                homeWParts.append(String(format: "%@=%.0f,%.0f", boxId, f.minX, f.width))
+                XCTAssertGreaterThanOrEqual(
+                    f.minX,
+                    -1.0,
+                    "[E2E] 首页分区左偏：\(boxId) minX=\(Int(f.minX.rounded())) < 0"
+                )
+                XCTAssertLessThanOrEqual(
+                    f.width,
+                    screenWidth + 1.0,
+                    "[E2E] 首页分区超宽：\(boxId) width=\(Int(f.width.rounded())) > screenW=\(Int(screenWidth.rounded()))"
+                )
+            }
+        }
+        NSLog("[E2E] HOMEW screenW=%.0f %@", screenWidth, homeWParts.joined(separator: " "))
+
         // 首页有展台+继续观看+媒体库，首个分类行在 LazyVStack 首屏下方：每次向上滑 0.3 屏并逐次检查 frame 与可点击性（最多 8 次）
         let categoryAllBtn = element(in: app, id: "home_category_all_button")
-        let screenHeight = app.frame.height
-        let screenWidth = app.frame.width
         for _ in 0..<8 {
             if categoryAllBtn.exists {
                 let f = categoryAllBtn.frame

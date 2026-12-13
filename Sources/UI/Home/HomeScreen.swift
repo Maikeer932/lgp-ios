@@ -128,6 +128,12 @@ struct HomeScreenContent: View {
                         // 2. 精选展台（有数据时显示）
                         if !showcaseItems.isEmpty {
                             showcaseSection
+                                .overlay {
+                                    Color.clear
+                                        .allowsHitTesting(false)
+                                        .accessibilityElement()
+                                        .accessibilityIdentifier("home_box_showcase")
+                                }
                         }
 
                         // 3. 片库数量胶囊
@@ -153,17 +159,37 @@ struct HomeScreenContent: View {
                         // 4. 继续观看
                         if !resumeItems.isEmpty {
                             resumeSection
+                                .overlay {
+                                    Color.clear
+                                        .allowsHitTesting(false)
+                                        .accessibilityElement()
+                                        .accessibilityIdentifier("home_box_resume")
+                                }
                         }
 
                         // 5. 媒体库
                         if !libraries.isEmpty {
                             librariesSection
+                                .overlay {
+                                    Color.clear
+                                        .allowsHitTesting(false)
+                                        .accessibilityElement()
+                                        .accessibilityIdentifier("home_box_libraries")
+                                }
                         }
 
                         // 6. 各分类行（滚到可见时触发懒加载）
                         LazyVStack(alignment: .leading, spacing: 18) {
                             ForEach(Array(categoryRows.enumerated()), id: \.element.id) { idx, row in
                                 categoryRowSection(row, isFirst: idx == 0)
+                                    .overlay {
+                                        if idx < 3 {
+                                            Color.clear
+                                                .allowsHitTesting(false)
+                                                .accessibilityElement()
+                                                .accessibilityIdentifier("home_box_category_\(idx)")
+                                        }
+                                    }
                                     .onAppear {
                                         onCategoryRowAppear?(row.viewId)
                                     }

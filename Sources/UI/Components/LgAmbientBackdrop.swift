@@ -125,19 +125,25 @@ struct LgAmbientBackdrop: View {
     }
 
     var body: some View {
-        ZStack {
-            presetCanvas
+        GeometryReader { geo in
+            ZStack {
+                presetCanvas
 
-            if let blurredImage {
-                Image(uiImage: blurredImage)
-                    .resizable()
-                    .scaledToFill()
-                    .opacity(0.28)
-                    .transition(.opacity)
-                    .animation(.easeInOut(duration: 0.3), value: blurredImage)
+                if let blurredImage {
+                    Image(uiImage: blurredImage)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                        .opacity(0.28)
+                        .transition(.opacity)
+                        .animation(.easeInOut(duration: 0.3), value: blurredImage)
+                }
+
+                ambientOverlayCanvas
             }
-
-            ambientOverlayCanvas
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
         }
         .ignoresSafeArea()
         .task(id: imageURL) {
