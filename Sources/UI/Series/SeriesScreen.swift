@@ -36,7 +36,6 @@ struct SeriesScreenContent: View {
     @State private var descendingOrder = false
     @State private var inspectedEpisode: SeriesEpisodeCellUi? = nil
     @State private var scrollOffsetY: CGFloat = 0
-    @State private var containerSize: CGSize = .zero
 
     init(
         title: String,
@@ -79,12 +78,11 @@ struct SeriesScreenContent: View {
     }
 
     var body: some View {
-        let containerW = containerSize.width
-        let containerH = containerSize.height
+        let screen = UIScreen.main.bounds
         let isLandscapeHero = DetailLayoutPolicy.isLandscapeHero(posterAspectRatio: posterAspectRatio)
         let heroHeight = DetailLayoutPolicy.heroHeight(
-            screenWidth: containerW,
-            screenHeight: containerH,
+            screenWidth: screen.width,
+            screenHeight: screen.height,
             posterAspectRatio: posterAspectRatio
         )
 
@@ -96,7 +94,7 @@ struct SeriesScreenContent: View {
                     posterURL: posterURL,
                     heroHeight: heroHeight,
                     isLandscapeCover: isLandscapeHero,
-                    width: containerW,
+                    width: screen.width,
                     scrollOffsetY: scrollOffsetY
                 )
             }
@@ -309,7 +307,7 @@ struct SeriesScreenContent: View {
                     }
                     .padding(.top, 24)
                 }
-                .frame(width: containerW > 0 ? containerW : nil, alignment: .leading)
+                .frame(width: screen.width, alignment: .leading)
                 .padding(.bottom, 40)
             }
             }
@@ -355,19 +353,6 @@ struct SeriesScreenContent: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 16)
                 }
-            }
-        }
-        .background {
-            GeometryReader { geo in
-                Color.clear
-                    .onAppear {
-                        if geo.size.width > 0 && geo.size.height > 0 { containerSize = geo.size }
-                    }
-                    .onChange(of: geo.size) { newSize in
-                        if newSize.width > 0 && newSize.height > 0 && newSize != containerSize {
-                            containerSize = newSize
-                        }
-                    }
             }
         }
         .coordinateSpace(name: "seriesScrollSpace")

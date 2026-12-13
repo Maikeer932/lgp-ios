@@ -67,13 +67,13 @@ struct LgCenteredFlowLayout: Layout {
     }
 
     private func computeRows(maxWidth: CGFloat, subviews: Subviews) -> [Row] {
-        let limit = maxWidth.isFinite && maxWidth > 0 ? maxWidth : 0
+        let limit = maxWidth.isFinite && maxWidth > 0 ? maxWidth : UIScreen.main.bounds.width
         var rows: [Row] = []
         var current = Row()
         for (idx, subview) in subviews.enumerated() {
-            let size = subview.sizeThatFits(ProposedViewSize(width: limit > 0 ? limit : nil, height: nil))
+            let size = subview.sizeThatFits(ProposedViewSize(width: limit, height: nil))
             let addedWidth = current.indices.isEmpty ? size.width : (horizontalSpacing + size.width)
-            if !current.indices.isEmpty && limit > 0 && current.width + addedWidth > limit {
+            if !current.indices.isEmpty && current.width + addedWidth > limit {
                 rows.append(current)
                 current = Row(indices: [idx], width: size.width, height: size.height)
             } else {
@@ -89,14 +89,13 @@ struct LgCenteredFlowLayout: Layout {
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? 0
+        let maxWidth = proposal.width ?? UIScreen.main.bounds.width
         let rows = computeRows(maxWidth: maxWidth, subviews: subviews)
         let totalHeight = rows.enumerated().reduce(CGFloat(0)) { acc, pair in
             acc + pair.element.height + (pair.offset > 0 ? verticalSpacing : 0)
         }
         let maxRowWidth = rows.map(\.width).max() ?? 0
-        let resolvedWidth = maxWidth > 0 ? min(maxWidth, maxRowWidth) : maxRowWidth
-        return CGSize(width: resolvedWidth, height: totalHeight)
+        return CGSize(width: min(maxWidth, maxRowWidth), height: totalHeight)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
@@ -112,16 +111,6 @@ struct LgCenteredFlowLayout: Layout {
                 x += size.width + horizontalSpacing
             }
             y += row.height + verticalSpacing
-        }
-    }
-}
-
-private struct LgContainerSizePreferenceKey: PreferenceKey {
-    static var defaultValue: CGSize = .zero
-    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
-        let next = nextValue()
-        if next.width > 0 && next.height > 0 {
-            value = next
         }
     }
 }
@@ -171,7 +160,6 @@ struct DetailScreenContent: View {
     @State private var scrollOffsetY: CGFloat = 0
     @State private var lastRawScrollMinY: CGFloat = 0
     @State private var scrollPrefCallbackCount: Int = 0
-    @State private var containerSize: CGSize = .zero
 
     private var metaLine2: String {
         var parts: [String] = []
@@ -182,12 +170,11 @@ struct DetailScreenContent: View {
     }
 
     var body: some View {
-        let containerW = containerSize.width
-        let containerH = containerSize.height
+        let screen = UIScreen.main.bounds
         let isLandscapeHero = DetailLayoutPolicy.isLandscapeHero(posterAspectRatio: posterAspectRatio)
         let heroHeight = DetailLayoutPolicy.heroHeight(
-            screenWidth: containerW,
-            screenHeight: containerH,
+            screenWidth: screen.width,
+            screenHeight: screen.height,
             posterAspectRatio: posterAspectRatio
         )
 
@@ -199,7 +186,7 @@ struct DetailScreenContent: View {
                     posterURL: posterURL,
                     heroHeight: heroHeight,
                     isLandscapeCover: isLandscapeHero,
-                    width: containerW,
+                    width: screen.width,
                     scrollOffsetY: scrollOffsetY,
                     rawScrollMinY: lastRawScrollMinY,
                     scrollCallbackCount: scrollPrefCallbackCount
@@ -264,7 +251,7 @@ struct DetailScreenContent: View {
                                 .id("info")
                         }
                     }
-                    .frame(width: containerW > 0 ? containerW : nil, alignment: .leading)
+                    .frame(width: screen.width, alignment: .leading)
                     .padding(.bottom, 48)
                 }
                 .onAppear {
@@ -348,16 +335,6 @@ struct DetailScreenContent: View {
                     }
                 }
                 .padding(.horizontal, 16)
-            }
-        }
-        .background {
-            GeometryReader { geo in
-                Color.clear.preference(key: LgContainerSizePreferenceKey.self, value: geo.size)
-            }
-        }
-        .onPreferenceChange(LgContainerSizePreferenceKey.self) { newSize in
-            if newSize.width > 0 && newSize.height > 0 && newSize != containerSize {
-                containerSize = newSize
             }
         }
         .coordinateSpace(name: "detailScrollSpace")
