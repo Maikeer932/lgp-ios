@@ -50,7 +50,7 @@ struct AnimatedPosterWall: View {
                     }
                 }
                 .frame(width: wallWidth, alignment: .topLeading)
-                .offset(x: -proxy.size.width * 0.36, y: -proxy.size.height * 0.08)
+                .offset(x: -geo.size.width * 0.36, y: -geo.size.height * 0.08)
                 .rotationEffect(.degrees(-9))
                 .opacity(wallOpacity)
             }

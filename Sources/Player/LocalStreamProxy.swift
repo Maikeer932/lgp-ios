@@ -1,0 +1,678 @@
+import Foundation
+import Network
+
+/// T9 第 2 步：本地 loopback HTTP 中转代理（照安卓 LocalStreamProxy.kt & §6.6）。
+/// - 使用 Network.framework `NWListener` 监听 `127.0.0.1` 随机端口 + 随机路径令牌；
+/// - 复用 URLSession HTTP/2 连接、302 最终直链缓存、ShortTermRangeCache 短期区间缓存与 ResumeByteCache 续播缓存；
+/// - 支持 HEAD 本地直回、GET Range 命中本地缓存零回源、上游 401/403/410 换新 PlaybackInfo 重试、429/5xx 重试、中途断流续传与切集 abortActiveUpstreams。
+final class LocalStreamProxy: @unchecked Sendable {
+    static let shared = LocalStreamProxy()
+
+    /// 供 T9 第 3 步注入 ResumeByteCache 读写钩子。
+    var extraCacheRead: ((_ cacheKey: String, _ offset: Int64, _ maxLength: Int) -> Data?)?
+    var extraCacheTotalLength: ((_ cacheKey: String) -> Int64?)?
+    var extraCacheWrite: ((_ cacheKey: String, _ offset: Int64, _ data: Data, _ totalLength: Int64?, _ etag: String?, _ lastModified: String?) -> Void)?
+
+    struct SessionConfig {
+        let sessionId: String
+        let itemId: String
+        let cacheKey: String
+        var upstreamURL: URL
+        let headers: [String: String]
+        let isGallery: Bool
+        let refreshCallback: (@Sendable () async -> URL?)?
+    }
+
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "com.liuguang.localstreamproxy", qos: .userInitiated, attributes: .concurrent)
+    private let authToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    private var listener: NWListener?
+    private var listenPort: UInt16 = 0
+    private var sessions: [String: SessionConfig] = [:]
+    private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
+    private var activeUpstreamTasks: [ObjectIdentifier: URLSessionTask] = [:]
+    private var prewarmTasks: [String: Task<Void, Never>] = [:]
+    private let rangeCache: ShortTermRangeCache
+
+    private lazy var upstreamSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 15.0
+        cfg.timeoutIntervalForResource = 300.0
+        cfg.httpMaximumConnectionsPerHost = 6
+        return URLSession(configuration: cfg)
+    }()
+
+    init(rangeCache: ShortTermRangeCache = .shared) {
+        self.rangeCache = rangeCache
+    }
+
+    /// 确保 127.0.0.1 随机端口监听就绪（后台切回若端口被系统收回则自动重建）。
+    @discardableResult
+    func ensureListening() -> UInt16 {
+        lock.lock()
+        if let existing = listener, existing.state == .ready, listenPort > 0 {
+            let port = listenPort
+            lock.unlock()
+            return port
+        }
+        listener?.cancel()
+        listener = nil
+        listenPort = 0
+        lock.unlock()
+
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+
+        guard let newListener = try? NWListener(using: params) else {
+            return 0
+        }
+
+        let readySem = DispatchSemaphore(value: 0)
+        var resolvedPort: UInt16 = 0
+        var signaled = false
+        let sigLock = NSLock()
+
+        newListener.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                if let p = newListener.port?.rawValue {
+                    resolvedPort = p
+                    self?.lock.lock()
+                    self?.listenPort = p
+                    self?.lock.unlock()
+                }
+                sigLock.lock()
+                if !signaled { signaled = true; readySem.signal() }
+                sigLock.unlock()
+            case .failed, .cancelled:
+                self?.lock.lock()
+                if self?.listener === newListener {
+                    self?.listener = nil
+                    self?.listenPort = 0
+                }
+                self?.lock.unlock()
+                sigLock.lock()
+                if !signaled { signaled = true; readySem.signal() }
+                sigLock.unlock()
+            default:
+                break
+            }
+        }
+
+        newListener.newConnectionHandler = { [weak self] conn in
+            self?.handleConnection(conn)
+        }
+
+        lock.lock()
+        listener = newListener
+        lock.unlock()
+        newListener.start(queue: queue)
+        _ = readySem.wait(timeout: .now() + 2.0)
+
+        lock.lock()
+        let finalPort = listenPort > 0 ? listenPort : resolvedPort
+        lock.unlock()
+        return finalPort
+    }
+
+    /// 注册一个直放代理会话，返回 `http://127.0.0.1:<port>/stream/<token>/<sessionId>`。
+    func registerSession(
+        itemId: String,
+        upstreamURL: URL,
+        headers: [String: String],
+        isGallery: Bool,
+        refreshCallback: (@Sendable () async -> URL?)? = nil
+    ) -> URL? {
+        let port = ensureListening()
+        guard port > 0 else { return nil }
+        let sessionId = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let cfg = SessionConfig(
+            sessionId: sessionId,
+            itemId: itemId,
+            cacheKey: itemId,
+            upstreamURL: upstreamURL,
+            headers: headers,
+            isGallery: isGallery,
+            refreshCallback: refreshCallback
+        )
+        lock.lock()
+        sessions[sessionId] = cfg
+        if sessions.count > 8 {
+            let excess = sessions.keys.filter { $0 != sessionId }.prefix(sessions.count - 8)
+            for k in excess { sessions.removeValue(forKey: k) }
+        }
+        lock.unlock()
+        return URL(string: "http://127.0.0.1:\(port)/stream/\(authToken)/\(sessionId)")
+    }
+
+    /// 切集/重开/退出前中止全部旧的上游连接与本地连接。
+    func abortActiveUpstreams() {
+        lock.lock()
+        let tasks = Array(activeUpstreamTasks.values)
+        activeUpstreamTasks.removeAll()
+        let conns = Array(activeConnections.values)
+        activeConnections.removeAll()
+        let pTasks = Array(prewarmTasks.values)
+        prewarmTasks.removeAll()
+        lock.unlock()
+
+        for t in tasks { t.cancel() }
+        for c in conns { c.cancel() }
+        for pt in pTasks { pt.cancel() }
+    }
+
+    /// 预读开头 2MB 与尾部 2MB 进短期区间缓存（解决 moov 在尾部文件探测慢的问题）。
+    func prewarmHeadAndTail(
+        itemId: String,
+        finalURL: URL,
+        headers: [String: String],
+        totalLength: Int64,
+        etag: String?,
+        lastModified: String?
+    ) {
+        guard totalLength > 0 else { return }
+        let headSize: Int64 = min(2 * 1024 * 1024, totalLength)
+        let tailSize: Int64 = min(2 * 1024 * 1024, totalLength)
+        let tailStart: Int64 = max(0, totalLength - tailSize)
+
+        lock.lock()
+        prewarmTasks[itemId]?.cancel()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            // 先预读尾部 2MB（moov 在尾部时起播直接命中本地缓存），再预读头部 2MB
+            if tailStart > 0 && !Task.isCancelled {
+                await self.fetchAndCacheRange(
+                    cacheKey: itemId,
+                    url: finalURL,
+                    headers: headers,
+                    start: tailStart,
+                    endInclusive: totalLength - 1,
+                    totalLength: totalLength,
+                    etag: etag,
+                    lastModified: lastModified
+                )
+            }
+            if !Task.isCancelled {
+                await self.fetchAndCacheRange(
+                    cacheKey: itemId,
+                    url: finalURL,
+                    headers: headers,
+                    start: 0,
+                    endInclusive: headSize - 1,
+                    totalLength: totalLength,
+                    etag: etag,
+                    lastModified: lastModified
+                )
+            }
+        }
+        prewarmTasks[itemId] = task
+        lock.unlock()
+    }
+
+    private func fetchAndCacheRange(
+        cacheKey: String,
+        url: URL,
+        headers: [String: String],
+        start: Int64,
+        endInclusive: Int64,
+        totalLength: Int64,
+        etag: String?,
+        lastModified: String?
+    ) async {
+        guard endInclusive >= start else { return }
+        if rangeCache.read(cacheKey: cacheKey, offset: start, maxLength: Int(endInclusive - start + 1))?.count == Int(endInclusive - start + 1) {
+            return
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 6.5
+        req.setValue("bytes=\(start)-\(endInclusive)", forHTTPHeaderField: "Range")
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        do {
+            let (data, resp) = try await upstreamSession.data(for: req)
+            guard !Task.isCancelled, let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty else {
+                return
+            }
+            rangeCache.write(cacheKey: cacheKey, offset: start, data: data, totalLength: totalLength, etag: etag, lastModified: lastModified)
+            extraCacheWrite?(cacheKey, start, data, totalLength, etag, lastModified)
+        } catch {
+            // 预读失败不影响正式播放
+        }
+    }
+
+    // MARK: - Connection & HTTP Handling
+
+    private func handleConnection(_ conn: NWConnection) {
+        let key = ObjectIdentifier(conn)
+        lock.lock()
+        activeConnections[key] = conn
+        lock.unlock()
+
+        conn.start(queue: queue)
+        receiveRequestHeaders(on: conn, buffer: Data())
+    }
+
+    private func closeConnection(_ conn: NWConnection) {
+        let key = ObjectIdentifier(conn)
+        lock.lock()
+        activeConnections.removeValue(forKey: key)
+        lock.unlock()
+        conn.cancel()
+    }
+
+    private func receiveRequestHeaders(on conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            if let error {
+                _ = error
+                self.closeConnection(conn)
+                return
+            }
+            var acc = buffer
+            if let data { acc.append(data) }
+            let delimiter = Data("\r\n\r\n".utf8)
+            if let range = acc.range(of: delimiter) {
+                let headerData = acc[..<range.lowerBound]
+                let headerStr = String(data: headerData, encoding: .utf8) ?? ""
+                self.processHttpRequest(headerStr, on: conn)
+                return
+            }
+            if isComplete || acc.count > 65_536 {
+                self.sendSimpleResponse(status: "400 Bad Request", on: conn)
+                return
+            }
+            self.receiveRequestHeaders(on: conn, buffer: acc)
+        }
+    }
+
+    private func processHttpRequest(_ rawHeader: String, on conn: NWConnection) {
+        let lines = rawHeader.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else {
+            sendSimpleResponse(status: "400 Bad Request", on: conn)
+            return
+        }
+        let parts = requestLine.split(separator: " ")
+        guard parts.count >= 2 else {
+            sendSimpleResponse(status: "400 Bad Request", on: conn)
+            return
+        }
+        let method = String(parts[0]).uppercased()
+        let path = String(parts[1])
+
+        // 校验路径格式：/stream/<authToken>/<sessionId>
+        let segs = path.split(separator: "/").map(String.init)
+        guard segs.count == 3, segs[0] == "stream" else {
+            sendSimpleResponse(status: "404 Not Found", on: conn)
+            return
+        }
+        guard segs[1] == authToken else {
+            sendSimpleResponse(status: "403 Forbidden", on: conn)
+            return
+        }
+        let sessionId = segs[2]
+        lock.lock()
+        let session = sessions[sessionId]
+        lock.unlock()
+        guard let session else {
+            sendSimpleResponse(status: "404 Not Found", on: conn)
+            return
+        }
+
+        var rangeHeader: String? = nil
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                if k == "range" {
+                    rangeHeader = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                }
+            }
+        }
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            if method == "HEAD" {
+                await self.handleHead(session: session, on: conn)
+            } else if method == "GET" {
+                await self.handleGet(session: session, rangeHeader: rangeHeader, on: conn)
+            } else {
+                self.sendSimpleResponse(status: "405 Method Not Allowed", on: conn)
+            }
+        }
+    }
+
+    private func handleHead(session: SessionConfig, on conn: NWConnection) async {
+        let knownTotal = rangeCache.totalLength(for: session.cacheKey)
+            ?? extraCacheTotalLength?(session.cacheKey)
+            ?? PlaybackPrewarmer.shared.redirectCache.get(key: session.upstreamURL.absoluteString)?.totalLength
+
+        var total = knownTotal
+        if total == nil {
+            if let entry = await PlaybackPrewarmer.shared.probeFinalRedirect(url: session.upstreamURL, headers: session.headers) {
+                PlaybackPrewarmer.shared.redirectCache.put(key: session.upstreamURL.absoluteString, entry: entry)
+                total = entry.totalLength
+            }
+        }
+
+        var resp = "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n"
+        if let total, total > 0 {
+            resp += "Content-Length: \(total)\r\n"
+        }
+        resp += "\r\n"
+        sendAndClose(Data(resp.utf8), on: conn)
+    }
+
+    private func handleGet(session: SessionConfig, rangeHeader: String?, on conn: NWConnection) async {
+        let parsedRange = Self.parseByteRange(rangeHeader)
+        let reqStart = parsedRange?.start ?? 0
+        let reqEnd = parsedRange?.end
+
+        // 1. 优先命中本地缓存（ShortTermRangeCache -> ResumeByteCache）
+        let knownTotal = rangeCache.totalLength(for: session.cacheKey)
+            ?? extraCacheTotalLength?(session.cacheKey)
+            ?? PlaybackPrewarmer.shared.redirectCache.get(key: session.upstreamURL.absoluteString)?.totalLength
+
+        let maxServe = reqEnd.map { Int(min(Int64(2 * 1024 * 1024), $0 - reqStart + 1)) } ?? (2 * 1024 * 1024)
+        if let cached = rangeCache.read(cacheKey: session.cacheKey, offset: reqStart, maxLength: maxServe)
+            ?? extraCacheRead?(session.cacheKey, reqStart, maxServe),
+           !cached.isEmpty {
+            let endByte = reqStart + Int64(cached.count) - 1
+            var header: String
+            if parsedRange != nil {
+                let totalPart = knownTotal.map(String.init) ?? "*"
+                header = "HTTP/1.1 206 Partial Content\r\n"
+                header += "Content-Range: bytes \(reqStart)-\(endByte)/\(totalPart)\r\n"
+            } else {
+                header = "HTTP/1.1 200 OK\r\n"
+            }
+            header += "Accept-Ranges: bytes\r\n"
+            header += "Content-Type: application/octet-stream\r\n"
+            header += "Content-Length: \(cached.count)\r\n"
+            header += "Connection: close\r\n\r\n"
+            var payload = Data(header.utf8)
+            payload.append(cached)
+            sendAndClose(payload, on: conn)
+            return
+        }
+
+        // 2. 缓存未命中：走上游 URLSession（带 302 缓存、401/403 刷新、429/5xx 重试、断流续传）
+        await streamFromUpstream(session: session, reqStart: reqStart, reqEnd: reqEnd, hasRangeHeader: parsedRange != nil, on: conn)
+    }
+
+    private func streamFromUpstream(
+        session: SessionConfig,
+        reqStart: Int64,
+        reqEnd: Int64?,
+        hasRangeHeader: Bool,
+        on conn: NWConnection
+    ) async {
+        var currentUpstream = session.upstreamURL
+        var didRefreshAuth = false
+        var attempt = 0
+        let maxAttempts = 2
+        let headerTimeout: TimeInterval = session.isGallery ? 6.5 : 15.0
+
+        while attempt < maxAttempts {
+            attempt += 1
+            let effectiveURL = PlaybackPrewarmer.shared.redirectCache.get(key: currentUpstream.absoluteString)?.finalURL ?? currentUpstream
+            var req = URLRequest(url: effectiveURL)
+            req.httpMethod = "GET"
+            req.timeoutInterval = headerTimeout
+            if hasRangeHeader {
+                let rangeVal = reqEnd.map { "bytes=\(reqStart)-\($0)" } ?? "bytes=\(reqStart)-"
+                req.setValue(rangeVal, forHTTPHeaderField: "Range")
+            }
+            for (k, v) in session.headers {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
+
+            do {
+                let relay = UpstreamChunkRelay()
+                let (http, chunkStream, dataTask) = try await relay.start(request: req, session: upstreamSession)
+                let taskKey = ObjectIdentifier(dataTask)
+                lock.lock()
+                activeUpstreamTasks[taskKey] = dataTask
+                lock.unlock()
+                defer {
+                    lock.lock()
+                    activeUpstreamTasks.removeValue(forKey: taskKey)
+                    lock.unlock()
+                    dataTask.cancel()
+                }
+
+                // 401/403/410：清 302 缓存并调用回调换新 PlaybackInfo
+                if [401, 403, 410].contains(http.statusCode) {
+                    dataTask.cancel()
+                    PlaybackPrewarmer.shared.redirectCache.invalidate(key: currentUpstream.absoluteString)
+                    if !didRefreshAuth, let refresh = session.refreshCallback, let newURL = await refresh() {
+                        didRefreshAuth = true
+                        currentUpstream = newURL
+                        lock.lock()
+                        sessions[session.sessionId]?.upstreamURL = newURL
+                        lock.unlock()
+                        continue
+                    }
+                    sendSimpleResponse(status: "\(http.statusCode) Upstream Error", on: conn)
+                    return
+                }
+
+                // 429/502/503/504：短暂等待后重试一次
+                if [429, 502, 503, 504].contains(http.statusCode), attempt < maxAttempts {
+                    dataTask.cancel()
+                    let retryAfterSec = min(2.0, max(0.25, Double(http.value(forHTTPHeaderField: "Retry-After") ?? "0.25") ?? 0.25))
+                    try? await Task.sleep(nanoseconds: UInt64(retryAfterSec * 1_000_000_000))
+                    continue
+                }
+
+                guard (200...299).contains(http.statusCode) else {
+                    dataTask.cancel()
+                    if http.statusCode == 404 {
+                        PlaybackPrewarmer.shared.redirectCache.invalidate(key: currentUpstream.absoluteString)
+                    }
+                    sendSimpleResponse(status: "\(http.statusCode) Upstream Error", on: conn)
+                    return
+                }
+
+                // 更新 302 最终直链缓存
+                let totalLen = PlaybackPrewarmer.parseTotalLength(from: http)
+                let etag = http.value(forHTTPHeaderField: "ETag")
+                let lastMod = http.value(forHTTPHeaderField: "Last-Modified")
+                if let finalURL = http.url {
+                    PlaybackPrewarmer.shared.redirectCache.put(
+                        key: currentUpstream.absoluteString,
+                        entry: PrewarmedRedirectEntry(
+                            finalURL: finalURL,
+                            totalLength: totalLen,
+                            etag: etag,
+                            lastModified: lastMod,
+                            cachedAt: Date()
+                        )
+                    )
+                }
+
+                // 先把 HTTP 响应头回给 mpv
+                let statusText = http.statusCode == 206 ? "206 Partial Content" : "200 OK"
+                var header = "HTTP/1.1 \(statusText)\r\nAccept-Ranges: bytes\r\n"
+                if let ct = http.value(forHTTPHeaderField: "Content-Type") {
+                    header += "Content-Type: \(ct)\r\n"
+                } else {
+                    header += "Content-Type: application/octet-stream\r\n"
+                }
+                if let cr = http.value(forHTTPHeaderField: "Content-Range") {
+                    header += "Content-Range: \(cr)\r\n"
+                }
+                if let cl = http.value(forHTTPHeaderField: "Content-Length") {
+                    header += "Content-Length: \(cl)\r\n"
+                }
+                header += "Connection: close\r\n\r\n"
+
+                guard await sendChunk(Data(header.utf8), on: conn) else {
+                    closeConnection(conn)
+                    return
+                }
+
+                // 零逐字节拷贝：直接把 CFNetwork Data 分片流式转发给 mpv，并按 1MB 批量落盘到短期缓存与续播缓存
+                var writeCursor = reqStart
+                var cacheBuf = Data()
+                cacheBuf.reserveCapacity(1_048_576)
+                var cacheStart = reqStart
+
+                for try await chunk in chunkStream {
+                    if chunk.isEmpty { continue }
+                    let ok = await sendChunk(chunk, on: conn)
+                    if !ok {
+                        closeConnection(conn)
+                        return
+                    }
+                    cacheBuf.append(chunk)
+                    writeCursor += Int64(chunk.count)
+
+                    if cacheBuf.count >= 1_048_576 {
+                        let flushData = cacheBuf
+                        let flushOffset = cacheStart
+                        rangeCache.write(cacheKey: session.cacheKey, offset: flushOffset, data: flushData, totalLength: totalLen, etag: etag, lastModified: lastMod)
+                        extraCacheWrite?(session.cacheKey, flushOffset, flushData, totalLen, etag, lastMod)
+                        cacheStart = writeCursor
+                        cacheBuf.removeAll(keepingCapacity: true)
+                    }
+                }
+
+                if !cacheBuf.isEmpty {
+                    rangeCache.write(cacheKey: session.cacheKey, offset: cacheStart, data: cacheBuf, totalLength: totalLen, etag: etag, lastModified: lastMod)
+                    extraCacheWrite?(session.cacheKey, cacheStart, cacheBuf, totalLen, etag, lastMod)
+                }
+                closeConnection(conn)
+                return
+            } catch {
+                PlaybackPrewarmer.shared.redirectCache.invalidate(key: currentUpstream.absoluteString)
+                if attempt < maxAttempts {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    continue
+                }
+                closeConnection(conn)
+                return
+            }
+        }
+        closeConnection(conn)
+    }
+
+    private func sendChunk(_ data: Data, on conn: NWConnection) async -> Bool {
+        await withCheckedContinuation { cont in
+            conn.send(content: data, completion: .contentProcessed { err in
+                cont.resume(returning: err == nil)
+            })
+        }
+    }
+
+    private func sendAndClose(_ data: Data, on conn: NWConnection) {
+        conn.send(content: data, completion: .contentProcessed { [weak self] _ in
+            self?.closeConnection(conn)
+        })
+    }
+
+    private func sendSimpleResponse(status: String, on conn: NWConnection) {
+        let resp = "HTTP/1.1 \(status)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        sendAndClose(Data(resp.utf8), on: conn)
+    }
+
+    static func parseByteRange(_ header: String?) -> (start: Int64, end: Int64?)? {
+        guard let header = header?.trimmingCharacters(in: .whitespacesAndNewlines),
+              header.lowercased().hasPrefix("bytes=") else {
+            return nil
+        }
+        let spec = String(header.dropFirst("bytes=".count)).split(separator: ",").first.map(String.init) ?? ""
+        let bounds = spec.split(separator: "-", omittingEmptySubsequences: false)
+        guard bounds.count == 2 else { return nil }
+        guard let start = Int64(bounds[0].trimmingCharacters(in: .whitespaces)), start >= 0 else {
+            return nil
+        }
+        let endPart = bounds[1].trimmingCharacters(in: .whitespaces)
+        if endPart.isEmpty {
+            return (start, nil)
+        }
+        guard let end = Int64(endPart), end >= start else { return nil }
+        return (start, end)
+    }
+}
+
+/// 基于 URLSessionDataDelegate 的零拷贝分片流式转发器（避免 AsyncBytes 逐字节开销）。
+private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var responseContinuation: CheckedContinuation<(HTTPURLResponse, AsyncThrowingStream<Data, Error>, URLSessionDataTask), Error>?
+    private var streamContinuation: AsyncThrowingStream<Data, Error>.Continuation?
+    private var stream: AsyncThrowingStream<Data, Error>?
+    private var task: URLSessionDataTask?
+    private var delegateSession: URLSession?
+
+    func start(
+        request: URLRequest,
+        session: URLSession
+    ) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Error>, URLSessionDataTask) {
+        let cfg = session.configuration
+        let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        self.delegateSession = s
+
+        var capturedCont: AsyncThrowingStream<Data, Error>.Continuation?
+        let dataStream = AsyncThrowingStream<Data, Error> { cont in
+            capturedCont = cont
+        }
+        self.stream = dataStream
+        self.streamContinuation = capturedCont
+
+        return try await withCheckedThrowingContinuation { cont in
+            lock.lock()
+            self.responseContinuation = cont
+            let t = s.dataTask(with: request)
+            self.task = t
+            lock.unlock()
+            t.resume()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        lock.lock()
+        let cont = responseContinuation
+        responseContinuation = nil
+        let s = stream
+        lock.unlock()
+
+        if let http = response as? HTTPURLResponse, let s {
+            cont?.resume(returning: (http, s, dataTask))
+            completionHandler(.allow)
+        } else {
+            cont?.resume(throwing: URLError(.badServerResponse))
+            completionHandler(.cancel)
+            session.finishTasksAndInvalidate()
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        let cont = streamContinuation
+        lock.unlock()
+        cont?.yield(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let respCont = responseContinuation
+        responseContinuation = nil
+        let stCont = streamContinuation
+        streamContinuation = nil
+        lock.unlock()
+
+        if let error {
+            respCont?.resume(throwing: error)
+            stCont?.finish(throwing: error)
+        } else {
+            respCont?.resume(throwing: URLError(.cannotParseResponse))
+            stCont?.finish()
+        }
+        session.finishTasksAndInvalidate()
+    }
+}

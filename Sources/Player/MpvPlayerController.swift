@@ -259,6 +259,7 @@ final class MpvPlayerController: ObservableObject {
     func shutdown() {
         guard !isShuttingDown else { return }
         isShuttingDown = true
+        LocalStreamProxy.shared.abortActiveUpstreams()
         E2ETraceBuffer.record("mpv.shutdownStart(\(itemId),rep=\(didReportPlaying ? 1 : 0))")
 
         progressTimerTask?.cancel()
@@ -388,7 +389,44 @@ final class MpvPlayerController: ObservableObject {
             usedResumeZeroReadahead = (initialReadahead == PlaybackReadaheadPolicy.resumeInitialReadaheadSecs)
             recentMpvErrors.removeAll()
 
+            let authHeader = sessionStore.currentAuthHeader()
+            let useLocalProxy = !resolved.isTranscoding && sessionStore.isLocalProxyEnabled
+            var usingProxy = false
             let effectivePlayURL: String = {
+                if useLocalProxy, let upstreamURL = URL(string: resolved.url) {
+                    let capturedApiClient = apiClient
+                    let capturedUserId = active.userId
+                    let capturedItemId = itemId
+                    let capturedBaseUrl = active.activeUrl
+                    let capturedToken = active.accessToken
+                    if let proxyURL = LocalStreamProxy.shared.registerSession(
+                        itemId: itemId,
+                        upstreamURL: upstreamURL,
+                        headers: ["X-Emby-Authorization": authHeader],
+                        isGallery: active.isGallery,
+                        refreshCallback: {
+                            guard let refreshed = try? await capturedApiClient.getPlaybackInfo(
+                                userId: capturedUserId,
+                                itemId: capturedItemId,
+                                reason: .retry403
+                            ), let src = refreshed.mediaSources.first else {
+                                return nil
+                            }
+                            let res = PlaybackStreamResolver.resolve(
+                                baseUrl: capturedBaseUrl,
+                                itemId: capturedItemId,
+                                mediaSource: src,
+                                playSessionId: refreshed.playSessionId,
+                                token: capturedToken,
+                                startTimeTicks: 0
+                            )
+                            return URL(string: res.url)
+                        }
+                    ) {
+                        usingProxy = true
+                        return proxyURL.absoluteString
+                    }
+                }
                 if !resolved.isTranscoding,
                    let cached = PlaybackPrewarmer.shared.redirectCache.get(key: resolved.url) {
                     return cached.finalURL.absoluteString
@@ -397,14 +435,16 @@ final class MpvPlayerController: ObservableObject {
             }()
 
             if let handle = mpv {
-                let authHeader = sessionStore.currentAuthHeader()
                 let mpvStartSec = resolved.isTranscoding ? 0 : startSec
                 let playSeq = e2ePlaySeq
+                let shouldSetMpvAuthHeader = !usingProxy
                 mpvCommandQueue.async {
                     Self.assertNotMainThread("startPlayback_configure")
                     Self.setStringAsyncOnQueue(handle: handle, name: "demuxer-readahead-secs", value: initialReadahead)
-                    // 用 MPV_FORMAT_NODE_ARRAY 原样设置单条 HTTP 头，避免 Device="iPhone17,1" 逗号被拆分
-                    MpvHeaderPropertyHelper.setSingleHttpHeader(handle, headerLine: "X-Emby-Authorization: \(authHeader)")
+                    if shouldSetMpvAuthHeader {
+                        // 不走中转时用 MPV_FORMAT_NODE_ARRAY 原样设置单条 HTTP 头，避免 Device="iPhone17,1" 逗号被拆分
+                        MpvHeaderPropertyHelper.setSingleHttpHeader(handle, headerLine: "X-Emby-Authorization: \(authHeader)")
+                    }
                     let startStr = mpvStartSec > 0 ? String(format: "%.3f", mpvStartSec) : "none"
                     Self.setStringAsyncOnQueue(handle: handle, name: "start", value: startStr)
                     Self.executeCommandAsyncOnQueue(handle: handle, args: ["loadfile", effectivePlayURL, "replace"])

@@ -84,7 +84,18 @@ final class PlaybackPrewarmer: @unchecked Sendable {
         return URLSession(configuration: cfg)
     }()
 
-    private init() {}
+    private init() {
+        onDirectStreamPrewarmed = { itemId, finalURL, headers, totalLength, etag, lastModified, _, _ in
+            LocalStreamProxy.shared.prewarmHeadAndTail(
+                itemId: itemId,
+                finalURL: finalURL,
+                headers: headers,
+                totalLength: totalLength,
+                etag: etag,
+                lastModified: lastModified
+            )
+        }
+    }
 
     /// 进入详情页调用：仅画廊服预取 PlaybackInfo 与 302 最终地址。
     func prewarmDetail(
