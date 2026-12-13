@@ -607,6 +607,12 @@ struct LiveDetailScreen: View {
                     .accessibilityValue(vm.itemId)
             }
         }
+        .onAppear {
+            E2ETraceBuffer.record("detail.appear(\(vm.itemId))")
+        }
+        .onDisappear {
+            E2ETraceBuffer.record("detail.disappear(\(vm.itemId))")
+        }
         .task(id: vm.itemId) {
             await vm.ensureLoaded()
         }

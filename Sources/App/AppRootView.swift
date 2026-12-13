@@ -563,8 +563,8 @@ enum E2ETraceBuffer {
         NSLog("[E2E] TRACE %@", line)
         lock.lock()
         entries.append(line)
-        if entries.count > 28 {
-            entries.removeFirst(entries.count - 28)
+        if entries.count > 60 {
+            entries.removeFirst(entries.count - 60)
         }
         lock.unlock()
     }

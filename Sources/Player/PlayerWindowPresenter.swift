@@ -52,6 +52,17 @@ final class LandscapePlayerHostingController<Content: View>: UIHostingController
     }
 }
 
+private final class OrientationTraceAnchorController: UIViewController {
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        let label = size.width > size.height ? "landscape" : "portrait"
+        E2ETraceBuffer.record("orient.begin(\(label))")
+        coordinator.animate(alongsideTransition: nil) { _ in
+            E2ETraceBuffer.record("orient.done(\(label))")
+        }
+    }
+}
+
 /// 通过 UIViewController.present(.fullScreen) 独立弹出横屏播放器，
 /// 底层 SwiftUI NavigationStack 始终保持竖屏不重排。
 struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
@@ -62,7 +73,7 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
     }
 
     func makeUIViewController(context: Context) -> UIViewController {
-        let anchor = UIViewController()
+        let anchor = OrientationTraceAnchorController()
         anchor.view.backgroundColor = .clear
         anchor.view.isUserInteractionEnabled = false
         context.coordinator.anchorVC = anchor
@@ -187,11 +198,15 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
         }
 
         private func requestWindowOrientation(_ mask: UIInterfaceOrientationMask, on vc: UIViewController?) {
+            let label = (mask == .portrait) ? "portrait" : "landscape"
+            E2ETraceBuffer.record("orient.req(\(label))")
             let scene = vc?.view.window?.windowScene
                 ?? (UIApplication.shared.connectedScenes.first as? UIWindowScene)
             if #available(iOS 16.0, *) {
                 vc?.setNeedsUpdateOfSupportedInterfaceOrientations()
-                scene?.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+                scene?.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { err in
+                    E2ETraceBuffer.record("orient.err(\(label),\(err.localizedDescription.prefix(32)))")
+                }
             }
         }
 

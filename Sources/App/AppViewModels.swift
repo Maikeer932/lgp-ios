@@ -14,7 +14,11 @@ final class AppEnvironment: ObservableObject {
     @Published var bannerState = LgBannerState()
     @Published var enteredMainShell: Bool
     @Published var selectedTab: LgBottomTab = .home
-    @Published var navPath: [AppRoute] = []
+    @Published var navPath: [AppRoute] = [] {
+        didSet {
+            E2ETraceBuffer.record("nav(\(oldValue.count)->\(navPath.count))")
+        }
+    }
     @Published var presentedPlayback: PlaybackLaunchRequest? = nil
     @Published var showServerSwitchSheet: Bool = false
     @Published var scrollToTopToken: [LgBottomTab: Int] = [.home: 0, .rooms: 0, .settings: 0]

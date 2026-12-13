@@ -180,7 +180,24 @@ final class E2ESmokeTests: XCTestCase {
         if traceProbe.exists {
             let raw = (traceProbe.value as? String) ?? ""
             if !raw.isEmpty {
-                NSLog("[E2E] TRACE_DUMP tag=%@ %@", tag, raw)
+                let items = raw.components(separatedBy: " | ")
+                var chunks: [String] = []
+                var current = ""
+                for item in items {
+                    let candidate = current.isEmpty ? item : "\(current) | \(item)"
+                    if candidate.count > 550 && !current.isEmpty {
+                        chunks.append(current)
+                        current = item
+                    } else {
+                        current = candidate
+                    }
+                }
+                if !current.isEmpty {
+                    chunks.append(current)
+                }
+                for (idx, chunk) in chunks.enumerated() {
+                    NSLog("[E2E] TRACE_DUMP tag=%@ part=%d/%d %@", tag, idx + 1, chunks.count, chunk)
+                }
             }
         }
         let hitchProbe = element(in: app, id: "lg_e2e_hitch_probe")
@@ -947,6 +964,7 @@ final class E2ESmokeTests: XCTestCase {
         let diagAfterBack3 = requireDiagnostics(app, step: "after_detail_back_3s")
         let visibleTop3 = mainShell.exists ? "main_tab_shell_root" : (detailBackBtn.exists ? "detail_back_button" : "other")
         NSLog("[E2E] BACKSTATE t=3 navCount=%d visibleTop=%@", diagAfterBack3.navCount, visibleTop3)
+        dumpTraceAndHitches(app, tag: "back_stuck")
         if !mainShell.waitForExistence(timeout: 5) {
             let homeTab = element(in: app, id: "bottom_tab_home")
             if homeTab.waitForExistence(timeout: 3) {
