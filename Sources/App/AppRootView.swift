@@ -298,6 +298,7 @@ enum E2ETraceBuffer {
         case mpvCreated
         case loadfileSent
         case firstByte
+        case fileLoaded
         case firstFrame
         case backTap
         case quitSent
@@ -313,15 +314,17 @@ enum E2ETraceBuffer {
         var mpvCreated: Int = -1
         var loadfileSent: Int = -1
         var firstByte: Int = -1
+        var fileLoaded: Int = -1
         var firstFrame: Int = -1
         var backTap: Int = -1
         var quitSent: Int = -1
         var destroyed: Int = -1
         var dismissDone: Int = -1
+        var openTraceCount: Int = 0
         var emitted: Bool = false
 
         func formatLine() -> String {
-            "[E2E] PSTAGE id=\(itemId) seq=\(seq) tap=0 presentDone=\(presentDone) mpvCreated=\(mpvCreated) loadfileSent=\(loadfileSent) firstByte=\(firstByte) firstFrame=\(firstFrame) backTap=\(backTap) quitSent=\(quitSent) destroyed=\(destroyed) dismissDone=\(dismissDone)"
+            "[E2E] PSTAGE id=\(itemId) seq=\(seq) tap=0 presentDone=\(presentDone) mpvCreated=\(mpvCreated) loadfileSent=\(loadfileSent) firstByte=\(firstByte) fileLoaded=\(fileLoaded) firstFrame=\(firstFrame) backTap=\(backTap) quitSent=\(quitSent) destroyed=\(destroyed) dismissDone=\(dismissDone)"
         }
     }
 
@@ -401,6 +404,8 @@ enum E2ETraceBuffer {
             if session.loadfileSent < 0 { session.loadfileSent = ms }
         case .firstByte:
             if session.firstByte < 0 { session.firstByte = ms }
+        case .fileLoaded:
+            if session.fileLoaded < 0 { session.fileLoaded = ms }
         case .firstFrame:
             if session.firstFrame < 0 { session.firstFrame = ms }
         case .backTap:
@@ -530,6 +535,48 @@ enum E2ETraceBuffer {
         lock.unlock()
     }
 
+    static func recordOpenTrace(seq: Int, prefix: String, text: String) {
+        guard isEnabled, seq > 0 else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let lower = trimmed.lowercased()
+        guard lower.contains("http")
+            || lower.contains("range")
+            || lower.contains("seek")
+            || lower.contains("moov")
+            || lower.contains("mdat")
+            || lower.contains("opening")
+            || lower.contains("stream ends") else {
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        guard var session = stageSessions[seq] else {
+            lock.unlock()
+            return
+        }
+        let ms = max(0, Int(((now - session.tapTime) * 1000.0).rounded()))
+        guard ms <= 15_000, session.openTraceCount < 40 else {
+            lock.unlock()
+            return
+        }
+        session.openTraceCount += 1
+        stageSessions[seq] = session
+
+        var clean = trimmed
+            .replacingOccurrences(of: #"\?[^\s'"\])]*"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"https?://[^/\s'"]+(/Videos/[^/\s'"]+/)[^\s'"]*"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"https?://[^\s'"]+"#, with: "<url>", options: .regularExpression)
+            .replacingOccurrences(of: "\n", with: " ")
+        if clean.count > 160 {
+            clean = String(clean.prefix(160))
+        }
+        let line = "[E2E] OPENTRACE seq=\(seq) t=\(ms) msg=\(prefix): \(clean)"
+        appendPlayerDiagLocked(line)
+        lock.unlock()
+        NSLog("%@", line)
+    }
+
     static func recordPlayerDiag(_ line: String) {
         guard isEnabled else { return }
         NSLog("%@", line)
@@ -540,8 +587,8 @@ enum E2ETraceBuffer {
 
     private static func appendPlayerDiagLocked(_ line: String) {
         playerDiagLines.append(line)
-        if playerDiagLines.count > 200 {
-            playerDiagLines.removeFirst(playerDiagLines.count - 200)
+        if playerDiagLines.count > 400 {
+            playerDiagLines.removeFirst(playerDiagLines.count - 400)
         }
     }
 

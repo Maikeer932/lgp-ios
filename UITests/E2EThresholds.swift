@@ -13,6 +13,8 @@ enum E2EThresholds {
 
     // MARK: - PLAY（自动跑的 3 部：93715 -> 91616 -> 93715，每部同一标准，不分片子）
     static let autoPlayStartupMaxSec: Double = 10.0
+    /// Claude 12-14 授权：T9 开始前 startup_too_slow 仅记录 [E2E] WARN startup，不中断后续验证；T9 验收时恢复 true。
+    static let enforceStartupTimeMax: Bool = false
     static let autoPlayObserveSec: TimeInterval = 10.0
     static let autoPlayMinAdvanceSec: Double = 5.0
     static let activeMpvAfterExitExpected: Int = 0

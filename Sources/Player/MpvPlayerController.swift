@@ -614,8 +614,11 @@ final class MpvPlayerController: ObservableObject {
                 break // 已在上方 hwdec=videotoolbox + VTRegisterSupplementalVideoDecoderIfAvailable 生效
             }
 
-            // M1-P7/P9：全局保持 warn，仅将 vo/vd 提到 v 以便计数 swapchain 重建与记录 hwdec 探测结果（只计数不刷日志）
-            mpv_set_option_string(handle, "msg-level", "all=warn,vo=v,vd=v")
+            // M1-P7/P9/P13：全局保持 warn，仅将 vo/vd（E2E 时加 ffmpeg/demux/stream）提到 v
+            let msgLevel = E2ETraceBuffer.isEnabled
+                ? "all=warn,vo=v,vd=v,ffmpeg=v,demux=v,stream=v"
+                : "all=warn,vo=v,vd=v"
+            mpv_set_option_string(handle, "msg-level", msgLevel)
             mpv_request_log_messages(handle, "v")
 
             let initStatus = mpv_initialize(handle)
@@ -760,6 +763,9 @@ final class MpvPlayerController: ObservableObject {
                         let prefix = msgPtr.pointee.prefix.map { String(cString: $0) } ?? ""
                         let text = msgPtr.pointee.text.map { String(cString: $0) } ?? ""
                         let lvl = msgPtr.pointee.log_level
+                        if E2ETraceBuffer.isEnabled {
+                            E2ETraceBuffer.recordOpenTrace(seq: playSeq, prefix: prefix, text: text)
+                        }
                         if prefix.hasPrefix("vo") {
                             let lower = text.lowercased()
                             if lower.contains("swapchain") || lower.contains("resize") || lower.contains("reconfig") {
@@ -802,6 +808,7 @@ final class MpvPlayerController: ObservableObject {
 
                 case MPV_EVENT_FILE_LOADED:
                     E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .firstByte)
+                    E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .fileLoaded)
 
                 case MPV_EVENT_END_FILE:
                     if let endPtr = event.data?.assumingMemoryBound(to: mpv_event_end_file.self) {

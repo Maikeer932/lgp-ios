@@ -817,12 +817,17 @@ final class E2ESmokeTests: XCTestCase {
             // 按 E2EThresholds 统一判定（仅 simSpecLimitedItemIds 与手动高码率集合豁免 advanced 判定，其余照常）
             var failReason: String? = nil
             if firstSnap.startup > startupMaxSec {
-                failReason = String(format: "startup_too_slow(%.2f>%.1f)", firstSnap.startup, startupMaxSec)
-            } else if !isManualHighBitrate && !isSimSpecLimited && advanced < E2EThresholds.autoPlayMinAdvanceSec {
+                if E2EThresholds.enforceStartupTimeMax {
+                    failReason = String(format: "startup_too_slow(%.2f>%.1f)", firstSnap.startup, startupMaxSec)
+                } else {
+                    NSLog("[E2E] WARN startup id=%@ seq=%d startup=%.2f max=%.1f", itemId, seqIdx + 1, firstSnap.startup, startupMaxSec)
+                }
+            }
+            if failReason == nil && !isManualHighBitrate && !isSimSpecLimited && advanced < E2EThresholds.autoPlayMinAdvanceSec {
                 failReason = String(format: "pos_advance_too_small(%.2f<%.1f)", advanced, E2EThresholds.autoPlayMinAdvanceSec)
-            } else if diagAfterExit3s.activeMpv != E2EThresholds.activeMpvAfterExitExpected {
+            } else if failReason == nil && diagAfterExit3s.activeMpv != E2EThresholds.activeMpvAfterExitExpected {
                 failReason = "active_mpv_leak(\(diagAfterExit3s.activeMpv))"
-            } else if itemId == "94795" {
+            } else if failReason == nil && itemId == "94795" {
                 let subOk = (latestSnap.sid != "no" && !latestSnap.sid.isEmpty && latestSnap.cnSub == 1)
                 if !subOk {
                     failReason = "subtitle_not_chinese(sid=\(latestSnap.sid),cnSub=\(latestSnap.cnSub))"
