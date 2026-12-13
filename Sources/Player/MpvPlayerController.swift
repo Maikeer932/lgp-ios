@@ -208,7 +208,7 @@ final class MpvPlayerController: ObservableObject {
         }
     }
 
-    private static func sendQuitCommand(to handle: OpaquePointer) {
+    private nonisolated static func sendQuitCommand(to handle: OpaquePointer) {
         var cArgs: [UnsafeMutablePointer<CChar>?] = [strdup("quit"), nil]
         defer {
             if let p = cArgs[0] { free(p) }
