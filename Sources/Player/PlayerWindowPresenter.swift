@@ -199,9 +199,16 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
 
         private func requestWindowOrientation(_ mask: UIInterfaceOrientationMask, on vc: UIViewController?) {
             let label = (mask == .portrait) ? "portrait" : "landscape"
-            E2ETraceBuffer.record("orient.req(\(label))")
             let scene = vc?.view.window?.windowScene
                 ?? (UIApplication.shared.connectedScenes.first as? UIWindowScene)
+            if let current = scene?.interfaceOrientation {
+                let alreadyMatches = (mask == .portrait) ? current.isPortrait : current.isLandscape
+                if alreadyMatches {
+                    E2ETraceBuffer.record("orient.skip(\(label))")
+                    return
+                }
+            }
+            E2ETraceBuffer.record("orient.req(\(label))")
             if #available(iOS 16.0, *) {
                 vc?.setNeedsUpdateOfSupportedInterfaceOrientations()
                 scene?.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { err in
@@ -264,8 +271,6 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
 
         private func dismissIfNeeded(from anchor: UIViewController) {
             guard let vc = presentedVC, !isDismissing else {
-                LgOrientationManager.allowedOrientations = .portrait
-                requestWindowOrientation(.portrait, on: anchor.view.window?.rootViewController ?? anchor)
                 return
             }
             let closingSeq = presentedPlaySeq
@@ -274,8 +279,6 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
             isPresenting = false
             LgOrientationManager.allowedOrientations = .portrait
             let presenter = vc.presentingViewController ?? anchor
-            // 先主动请求 windowScene 转回竖屏，再 dismiss，防止主界面沿用横屏宽度错乱
-            requestWindowOrientation(.portrait, on: presenter)
             vc.dismiss(animated: true) { [weak self] in
                 guard let self else { return }
                 E2ETraceBuffer.record("dismissCallback")
@@ -283,7 +286,6 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
                 // 等待一帧确认竖屏几何更新后再释放关闭状态
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
                     guard let self else { return }
-                    self.requestWindowOrientation(.portrait, on: presenter)
                     presenter.view.setNeedsLayout()
                     presenter.view.layoutIfNeeded()
                     self.isDismissing = false
