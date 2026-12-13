@@ -51,7 +51,10 @@ enum HomeLibraryCountFormatter {
     private static let formatter: NumberFormatter = {
         let f = NumberFormatter()
         f.numberStyle = .decimal
-        f.locale = Locale(identifier: "en_US_POSIX")
+        f.locale = Locale(identifier: "en_US")
+        f.usesGroupingSeparator = true
+        f.groupingSeparator = ","
+        f.groupingSize = 3
         return f
     }()
 
