@@ -26,22 +26,25 @@ struct AppRootView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            NavigationStack(path: $env.navPath) {
-                rootContent
-                    .toolbar(.hidden, for: .navigationBar)
-                    .navigationDestination(for: AppRoute.self) { route in
-                        destinationView(for: route)
-                    }
-            }
+        GeometryReader { rootGeo in
+            let rootWidth = rootGeo.size.width > 0 ? rootGeo.size.width : 393
+            ZStack(alignment: .top) {
+                NavigationStack(path: $env.navPath) {
+                    rootContent
+                        .toolbar(.hidden, for: .navigationBar)
+                        .navigationDestination(for: AppRoute.self) { route in
+                            destinationView(for: route, containerWidth: rootWidth)
+                        }
+                }
 
-            // 全局顶部提示横幅
-            LgTopBannerHost(state: env.bannerState)
+                // 全局顶部提示横幅
+                LgTopBannerHost(state: env.bannerState)
 
-            // 仅在 E2E 模式下暴露只读请求计数探针（不干扰 UI 渲染与截图）
-            if CommandLine.arguments.contains("-e2e-reset") {
-                E2EDiagnosticsProbeView(env: env)
-                    .zIndex(9999)
+                // 仅在 E2E 模式下暴露只读请求计数探针（不干扰 UI 渲染与截图）
+                if CommandLine.arguments.contains("-e2e-reset") {
+                    E2EDiagnosticsProbeView(env: env)
+                        .zIndex(9999)
+                }
             }
         }
         .background(PlayerFullScreenPresenter(env: env))
@@ -184,7 +187,7 @@ struct AppRootView: View {
     }
 
     @ViewBuilder
-    private func destinationView(for route: AppRoute) -> some View {
+    private func destinationView(for route: AppRoute, containerWidth: CGFloat) -> some View {
         switch route {
         case .login:
             LoginScreen(
@@ -248,13 +251,15 @@ struct AppRootView: View {
         case let .series(seriesId, preview):
             LiveSeriesScreen(
                 env: env,
-                vm: env.seriesViewModel(seriesId: seriesId, preview: preview)
+                vm: env.seriesViewModel(seriesId: seriesId, preview: preview),
+                containerWidth: containerWidth
             )
 
         case let .detail(itemId, preview):
             LiveDetailScreen(
                 env: env,
-                vm: env.detailViewModel(itemId: itemId, preview: preview)
+                vm: env.detailViewModel(itemId: itemId, preview: preview),
+                containerWidth: containerWidth
             )
 
         case let .person(personId, name):

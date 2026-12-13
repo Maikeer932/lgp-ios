@@ -26,6 +26,7 @@ struct SeriesScreenContent: View {
     var posterURL: URL? = nil
     var ambientSampleURL: URL? = nil
     var posterAspectRatio: Double? = nil
+    var containerWidth: CGFloat = 393
 
     var onBack: () -> Void = {}
     var onPrimaryPlay: () -> Void = {}
@@ -49,6 +50,7 @@ struct SeriesScreenContent: View {
         posterURL: URL? = nil,
         ambientSampleURL: URL? = nil,
         posterAspectRatio: Double? = nil,
+        containerWidth: CGFloat = 393,
         onBack: @escaping () -> Void = {},
         onPrimaryPlay: @escaping () -> Void = {},
         onTogglePlayed: @escaping () -> Void = {},
@@ -66,6 +68,7 @@ struct SeriesScreenContent: View {
         self.posterURL = posterURL
         self.ambientSampleURL = ambientSampleURL
         self.posterAspectRatio = posterAspectRatio
+        self.containerWidth = containerWidth
         self.onBack = onBack
         self.onPrimaryPlay = onPrimaryPlay
         self.onTogglePlayed = onTogglePlayed
@@ -78,11 +81,12 @@ struct SeriesScreenContent: View {
     }
 
     var body: some View {
-        let screen = UIScreen.main.bounds
+        let pageWidth = containerWidth > 0 ? containerWidth : 393
+        let estimatedHeight = pageWidth * (852.0 / 393.0)
         let isLandscapeHero = DetailLayoutPolicy.isLandscapeHero(posterAspectRatio: posterAspectRatio)
         let heroHeight = DetailLayoutPolicy.heroHeight(
-            screenWidth: screen.width,
-            screenHeight: screen.height,
+            screenWidth: pageWidth,
+            screenHeight: estimatedHeight,
             posterAspectRatio: posterAspectRatio
         )
 
@@ -94,7 +98,7 @@ struct SeriesScreenContent: View {
                     posterURL: posterURL,
                     heroHeight: heroHeight,
                     isLandscapeCover: isLandscapeHero,
-                    width: screen.width,
+                    width: pageWidth,
                     scrollOffsetY: scrollOffsetY
                 )
             }
@@ -307,7 +311,7 @@ struct SeriesScreenContent: View {
                     }
                     .padding(.top, 24)
                 }
-                .frame(width: screen.width, alignment: .leading)
+                .frame(width: pageWidth, alignment: .leading)
                 .padding(.bottom, 40)
             }
             }

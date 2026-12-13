@@ -398,6 +398,7 @@ struct LivePersonDetailScreen: View {
 struct LiveDetailScreen: View {
     @ObservedObject var env: AppEnvironment
     @ObservedObject var vm: DetailViewModel
+    var containerWidth: CGFloat = 393
 
     @State private var photoViewerIndex: Int? = nil
 
@@ -524,6 +525,7 @@ struct LiveDetailScreen: View {
                 posterURL: posterURL,
                 ambientSampleURL: ambientSampleURL,
                 posterAspectRatio: aspectRatio,
+                containerWidth: containerWidth,
                 onBack: { env.pop() },
                 onPlay: {
                     env.openPlayer(
@@ -618,6 +620,7 @@ struct LiveDetailScreen: View {
 struct LiveSeriesScreen: View {
     @ObservedObject var env: AppEnvironment
     @ObservedObject var vm: SeriesViewModel
+    var containerWidth: CGFloat = 393
 
     var body: some View {
         let series = vm.series
@@ -672,6 +675,7 @@ struct LiveSeriesScreen: View {
             posterURL: posterURL,
             ambientSampleURL: ambientURL,
             posterAspectRatio: series?.primaryImageAspectRatio ?? preview?.primaryImageAspectRatio,
+            containerWidth: containerWidth,
             onBack: { env.pop() },
             onPrimaryPlay: {
                 if let ep = primaryAction?.episode ?? sortedAll.first {

@@ -67,13 +67,13 @@ struct LgCenteredFlowLayout: Layout {
     }
 
     private func computeRows(maxWidth: CGFloat, subviews: Subviews) -> [Row] {
-        let limit = maxWidth.isFinite && maxWidth > 0 ? maxWidth : UIScreen.main.bounds.width
+        let limit = maxWidth.isFinite && maxWidth > 0 ? maxWidth : 0
         var rows: [Row] = []
         var current = Row()
         for (idx, subview) in subviews.enumerated() {
-            let size = subview.sizeThatFits(ProposedViewSize(width: limit, height: nil))
+            let size = subview.sizeThatFits(ProposedViewSize(width: limit > 0 ? limit : nil, height: nil))
             let addedWidth = current.indices.isEmpty ? size.width : (horizontalSpacing + size.width)
-            if !current.indices.isEmpty && current.width + addedWidth > limit {
+            if limit > 0 && !current.indices.isEmpty && current.width + addedWidth > limit {
                 rows.append(current)
                 current = Row(indices: [idx], width: size.width, height: size.height)
             } else {
@@ -89,13 +89,13 @@ struct LgCenteredFlowLayout: Layout {
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? UIScreen.main.bounds.width
+        let maxWidth = proposal.width ?? 0
         let rows = computeRows(maxWidth: maxWidth, subviews: subviews)
         let totalHeight = rows.enumerated().reduce(CGFloat(0)) { acc, pair in
             acc + pair.element.height + (pair.offset > 0 ? verticalSpacing : 0)
         }
         let maxRowWidth = rows.map(\.width).max() ?? 0
-        return CGSize(width: min(maxWidth, maxRowWidth), height: totalHeight)
+        return CGSize(width: maxWidth > 0 ? min(maxWidth, maxRowWidth) : maxRowWidth, height: totalHeight)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
@@ -140,6 +140,7 @@ struct DetailScreenContent: View {
     var posterURL: URL? = nil
     var ambientSampleURL: URL? = nil
     var posterAspectRatio: Double? = nil
+    var containerWidth: CGFloat = 393
     var initialScrollAnchor: String? = nil
 
     var onBack: () -> Void = {}
@@ -170,11 +171,12 @@ struct DetailScreenContent: View {
     }
 
     var body: some View {
-        let screen = UIScreen.main.bounds
+        let pageWidth = containerWidth > 0 ? containerWidth : 393
+        let estimatedHeight = pageWidth * (852.0 / 393.0)
         let isLandscapeHero = DetailLayoutPolicy.isLandscapeHero(posterAspectRatio: posterAspectRatio)
         let heroHeight = DetailLayoutPolicy.heroHeight(
-            screenWidth: screen.width,
-            screenHeight: screen.height,
+            screenWidth: pageWidth,
+            screenHeight: estimatedHeight,
             posterAspectRatio: posterAspectRatio
         )
 
@@ -186,7 +188,7 @@ struct DetailScreenContent: View {
                     posterURL: posterURL,
                     heroHeight: heroHeight,
                     isLandscapeCover: isLandscapeHero,
-                    width: screen.width,
+                    width: pageWidth,
                     scrollOffsetY: scrollOffsetY,
                     rawScrollMinY: lastRawScrollMinY,
                     scrollCallbackCount: scrollPrefCallbackCount
@@ -208,7 +210,7 @@ struct DetailScreenContent: View {
                         .frame(width: 0, height: 0)
 
                         // 头图占位 + 标题 + 信息行 + 播放胶囊 + 操作行
-                        heroAndHeaderSection(heroHeight: heroHeight)
+                        heroAndHeaderSection(heroHeight: heroHeight, pageWidth: pageWidth)
                             .id("hero")
 
                         // 简介
@@ -251,7 +253,7 @@ struct DetailScreenContent: View {
                                 .id("info")
                         }
                     }
-                    .frame(width: screen.width, alignment: .leading)
+                    .frame(width: pageWidth, alignment: .leading)
                     .padding(.bottom, 48)
                 }
                 .onAppear {
@@ -341,7 +343,7 @@ struct DetailScreenContent: View {
         .preferredColorScheme(.dark)
     }
 
-    private func heroAndHeaderSection(heroHeight: CGFloat) -> some View {
+    private func heroAndHeaderSection(heroHeight: CGFloat, pageWidth: CGFloat) -> some View {
         VStack(spacing: 0) {
             ZStack(alignment: .bottom) {
                 Color.clear
@@ -456,12 +458,9 @@ struct DetailScreenContent: View {
                     .frame(height: 48)
 
                     if progressFraction > 0 {
-                        GeometryReader { proxy in
-                            Rectangle()
-                                .fill(Color.white.opacity(0.55))
-                                .frame(width: proxy.size.width * min(max(progressFraction, 0), 1), height: 2.5)
-                        }
-                        .frame(height: 2.5)
+                        Rectangle()
+                            .fill(Color.white.opacity(0.55))
+                            .frame(width: max(0, pageWidth - 72) * min(max(progressFraction, 0), 1), height: 2.5)
                     }
                 }
                 .frame(height: 48)
