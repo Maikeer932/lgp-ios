@@ -123,6 +123,7 @@ struct AppRootView: View {
                     .accessibilityIdentifier("main_tab_shell_root")
             }
         }
+        .ignoresSafeArea(edges: .bottom)
     }
 
     @ViewBuilder

@@ -311,7 +311,7 @@ final class E2ESmokeTests: XCTestCase {
             }
         }
         guard settingsTab.exists else { return }
-        settingsTab.tap()
+        settingsTab.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
 
         let logoutBtn = element(in: app, id: "settings_logout_button")
         if !logoutBtn.waitForExistence(timeout: 4) {
@@ -359,17 +359,16 @@ final class E2ESmokeTests: XCTestCase {
             app.swipeDown(velocity: .fast)
         }
 
-        // 首页有展台+继续观看+媒体库，首个分类行在 LazyVStack 首屏下方：向上滚动露出 home_category_all_button（循环内不直接读 .frame，避免滚动惯性中 snapshot 消失）
+        // 首页有展台+继续观看+媒体库，首个分类行在 LazyVStack 首屏下方：向上滚动直到 home_category_all_button 可点击（最多 4 次）
         let categoryAllBtn = element(in: app, id: "home_category_all_button")
-        let screenHeight = app.frame.height
-        for _ in 0..<6 {
-            if categoryAllBtn.exists {
+        for _ in 0..<4 {
+            if categoryAllBtn.exists && categoryAllBtn.isHittable {
                 break
             }
             let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
             let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
             start.press(forDuration: 0.02, thenDragTo: end)
-            usleep(400_000)
+            usleep(500_000)
         }
         guard categoryAllBtn.waitForExistence(timeout: 10) else {
             NSLog("[E2E] MISSING id=home_category_all_button visibleIds=%@", collectVisibleIdentifiers(app))
@@ -875,7 +874,7 @@ final class E2ESmokeTests: XCTestCase {
         if !mainShell.waitForExistence(timeout: 5) {
             let homeTab = element(in: app, id: "bottom_tab_home")
             if homeTab.waitForExistence(timeout: 3) {
-                homeTab.tap()
+                homeTab.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
             }
         }
         if mainShell.waitForExistence(timeout: 5) && bottomBar.waitForExistence(timeout: 5) {
