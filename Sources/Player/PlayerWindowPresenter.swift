@@ -84,22 +84,25 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
         }
 
         func sync(request: PlaybackLaunchRequest?, from anchor: UIViewController) {
-            let ts = ProcessInfo.processInfo.systemUptime
-            NSLog("[E2E] TRACE presenter.sync t=%.3f req=%@ isDismissing=%d hasVC=%d", ts, request?.itemId ?? "nil", isDismissing ? 1 : 0, presentedVC != nil ? 1 : 0)
+            if request != nil || presentedVC != nil || isDismissing {
+                E2ETraceBuffer.record("sync(req=\(request?.itemId ?? "nil"),dis=\(isDismissing ? 1 : 0),vc=\(presentedVC != nil ? 1 : 0))")
+            }
             if let request {
                 if presentedRequestId == request.id, presentedVC != nil {
                     return
                 }
                 if isDismissing {
+                    E2ETraceBuffer.record("sync.deferPending(\(request.itemId))")
                     pendingRequest = request
                     return
                 }
                 if let existing = presentedVC {
                     isDismissing = true
                     pendingRequest = request
+                    E2ETraceBuffer.record("sync.replaceExisting(\(request.itemId))")
                     existing.dismiss(animated: false) { [weak self] in
                         guard let self else { return }
-                        NSLog("[E2E] TRACE presenter.replaceDismissDone t=%.3f", ProcessInfo.processInfo.systemUptime)
+                        E2ETraceBuffer.record("replaceDismissDone")
                         self.isDismissing = false
                         self.presentedVC = nil
                         self.presentedRequestId = nil
@@ -127,9 +130,16 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
         }
 
         private func present(request: PlaybackLaunchRequest, from anchor: UIViewController) {
-            guard let env else { return }
-            guard let host = topMostViewController(startingFrom: anchor) else { return }
+            guard let env else {
+                E2ETraceBuffer.record("presentSkip.noEnv(\(request.itemId))")
+                return
+            }
+            guard let host = topMostViewController(startingFrom: anchor) else {
+                E2ETraceBuffer.record("presentSkip.noHost(\(request.itemId))")
+                return
+            }
             if host.presentedViewController != nil {
+                E2ETraceBuffer.record("presentSkip.hostBusy(\(request.itemId))")
                 pendingRequest = request
                 return
             }
@@ -151,8 +161,9 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
             vc.view.backgroundColor = .black
             presentedVC = vc
 
+            E2ETraceBuffer.record("presentStart(\(request.itemId))")
             host.present(vc, animated: true) { [weak self] in
-                NSLog("[E2E] TRACE presenter.presentDone t=%.3f itemId=%@", ProcessInfo.processInfo.systemUptime, request.itemId)
+                E2ETraceBuffer.record("presentDone(\(request.itemId))")
                 self?.requestWindowOrientation(.landscapeRight, on: vc)
             }
         }
@@ -163,7 +174,7 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
                 requestWindowOrientation(.portrait, on: anchor.view.window?.rootViewController ?? anchor)
                 return
             }
-            NSLog("[E2E] TRACE presenter.dismissStart t=%.3f", ProcessInfo.processInfo.systemUptime)
+            E2ETraceBuffer.record("dismissStart")
             isDismissing = true
             LgOrientationManager.allowedOrientations = .portrait
             let presenter = vc.presentingViewController ?? anchor
@@ -171,7 +182,7 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
             requestWindowOrientation(.portrait, on: presenter)
             vc.dismiss(animated: true) { [weak self] in
                 guard let self else { return }
-                NSLog("[E2E] TRACE presenter.dismissCallback t=%.3f", ProcessInfo.processInfo.systemUptime)
+                E2ETraceBuffer.record("dismissCallback")
                 self.requestWindowOrientation(.portrait, on: presenter)
                 // 等待一帧确认竖屏几何更新后再释放关闭状态
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
@@ -182,7 +193,7 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
                     self.isDismissing = false
                     self.presentedVC = nil
                     self.presentedRequestId = nil
-                    NSLog("[E2E] TRACE presenter.dismissFinished t=%.3f hasPending=%d", ProcessInfo.processInfo.systemUptime, self.pendingRequest != nil ? 1 : 0)
+                    E2ETraceBuffer.record("dismissFinished(pend=\(self.pendingRequest != nil ? 1 : 0))")
                     if let next = self.pendingRequest {
                         self.pendingRequest = nil
                         self.present(request: next, from: anchor)

@@ -142,6 +142,23 @@ final class E2ESmokeTests: XCTestCase {
         )
     }
 
+    private func dumpTraceAndHitches(_ app: XCUIApplication, tag: String) {
+        let traceProbe = element(in: app, id: "lg_e2e_trace_probe")
+        if traceProbe.exists {
+            let raw = (traceProbe.value as? String) ?? ""
+            if !raw.isEmpty {
+                NSLog("[E2E] TRACE_DUMP tag=%@ %@", tag, raw)
+            }
+        }
+        let hitchProbe = element(in: app, id: "lg_e2e_hitch_probe")
+        if hitchProbe.exists {
+            let raw = (hitchProbe.value as? String) ?? ""
+            if !raw.isEmpty {
+                NSLog("[E2E] HITCH_TOP tag=%@ %@", tag, raw)
+            }
+        }
+    }
+
     private func readPlayerProbe(_ app: XCUIApplication) -> PlayerProbeSnapshot? {
         let probe = element(in: app, id: "lg_e2e_player_probe")
         guard probe.exists else { return nil }
@@ -315,7 +332,13 @@ final class E2ESmokeTests: XCTestCase {
             XCTFail("[E2E] 首页未找到分类「全部」入口 (home_category_all_button)")
             return
         }
-        categoryAllBtn.tap()
+        if categoryAllBtn.isHittable {
+            categoryAllBtn.tap()
+        } else {
+            let f = categoryAllBtn.frame
+            NSLog("[E2E] BROWSE_DIAG categoryAllBtn notHittable minY=%.1f maxY=%.1f screenH=%.1f", f.minY, f.maxY, screenHeight)
+            categoryAllBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
 
         let categoryRoot = element(in: app, id: "category_screen_root")
         if !categoryRoot.waitForExistence(timeout: 8) {
@@ -347,6 +370,7 @@ final class E2ESmokeTests: XCTestCase {
         let scrollHitches = max(0, diagAfterScroll.hitches - diagBeforeScroll.hitches)
         let scrollFrames = max(0, diagAfterScroll.frames - diagBeforeScroll.frames)
         NSLog("[E2E] SCROLL hitches=%d worstMs=%d frames=%d", scrollHitches, diagAfterScroll.worstMs, scrollFrames)
+        dumpTraceAndHitches(app, tag: "after_scroll")
 
         // 11.4 记录从点击卡片到详情页（电影或番剧）探针出现的时间
         let detailTapStart = Date()
@@ -443,6 +467,7 @@ final class E2ESmokeTests: XCTestCase {
             // 等待播放页探针出现并在 30 秒内 restart=1
             let probe = element(in: app, id: "lg_e2e_player_probe")
             guard probe.waitForExistence(timeout: 15) else {
+                dumpTraceAndHitches(app, tag: "probe_missing_\(itemId)_seq\(seqIdx + 1)")
                 NSLog("[E2E] PLAY id=%@ startup=-1 advanced=-1 downloadedMB=-1 hwdec=none activeMpvAfterExit=-1 result=FAIL err=player_probe_missing", itemId)
                 XCTFail("[E2E] PLAY id=\(itemId) (seq=\(seqIdx + 1)) 未找到播放器探针 (lg_e2e_player_probe)")
                 return
@@ -596,6 +621,9 @@ final class E2ESmokeTests: XCTestCase {
                 nextDetailBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
                 Thread.sleep(forTimeInterval: 1.5)
                 let diagAfterSwitch = requireDiagnostics(app, step: "after_switch_\(seqIdx)")
+                if diagAfterSwitch.total <= totalBeforeNext {
+                    dumpTraceAndHitches(app, tag: "next_req_timeout_seq\(seqIdx + 1)")
+                }
                 XCTAssertGreaterThan(
                     diagAfterSwitch.total,
                     totalBeforeNext,
@@ -603,6 +631,7 @@ final class E2ESmokeTests: XCTestCase {
                 )
             }
         }
+        dumpTraceAndHitches(app, tag: "after_playback_loop")
 
         // A. 退出播放器后回到首页验证主界面宽度与底部导航栏位置（防横屏退出后排版错乱）
         let backStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5))

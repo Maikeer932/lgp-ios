@@ -314,7 +314,6 @@ struct SeriesScreenContent: View {
                 .padding(.bottom, 40)
             }
             }
-            .coordinateSpace(name: "seriesScrollSpace")
             .onPreferenceChange(LgScrollOffsetPreferenceKey.self) { minY in
                 let scrolled = max(0, -minY)
                 if abs(scrolled - scrollOffsetY) >= 0.5 {
@@ -365,6 +364,7 @@ struct SeriesScreenContent: View {
                 }
             }
         }
+        .coordinateSpace(name: "seriesScrollSpace")
         .preferredColorScheme(.dark)
     }
 }

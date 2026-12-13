@@ -50,21 +50,23 @@ struct AppRootView: View {
     private var mainTabShell: some View {
         GeometryReader { windowProxy in
             let w = windowProxy.size.width
-            let h = windowProxy.size.height
             ZStack(alignment: .bottom) {
-                // 三个顶层 tab 同时保活，切 tab 150ms 淡入淡出、不横滑、各自保留滚动位置，宽度严格跟随当前窗口
+                // 三个顶层 tab 同时保活，切 tab 150ms 淡入淡出、不横滑、各自保留滚动位置，宽度严格跟随当前窗口（不裁剪安全区）
                 LiveHomeScreen(env: env, vm: env.homeViewModel)
-                    .frame(width: w, height: h)
+                    .frame(width: w)
+                    .frame(maxHeight: .infinity)
                     .opacity(env.selectedTab == .home ? 1 : 0)
                     .allowsHitTesting(env.selectedTab == .home)
 
                 RoomsPlaceholderScreen(env: env)
-                    .frame(width: w, height: h)
+                    .frame(width: w)
+                    .frame(maxHeight: .infinity)
                     .opacity(env.selectedTab == .rooms ? 1 : 0)
                     .allowsHitTesting(env.selectedTab == .rooms)
 
                 SettingsPlaceholderScreen(env: env)
-                    .frame(width: w, height: h)
+                    .frame(width: w)
+                    .frame(maxHeight: .infinity)
                     .opacity(env.selectedTab == .settings ? 1 : 0)
                     .allowsHitTesting(env.selectedTab == .settings)
 
@@ -108,10 +110,11 @@ struct AppRootView: View {
                         env.navPath.append(.addServer)
                     }
                 )
-                .frame(width: w, height: h)
+                .frame(width: w)
+                .frame(maxHeight: .infinity)
             }
-            .frame(width: w, height: h)
-            .clipped()
+            .frame(width: w)
+            .frame(maxHeight: .infinity)
             .accessibilityIdentifier("main_tab_shell_root")
         }
     }
@@ -219,6 +222,61 @@ enum E2ECategoryDiagTracker {
     }
 }
 
+/// 仅在 -e2e-reset 下启用的线程安全事件环形缓冲区（只记时间戳与安全标签，绝不记片名/URL/令牌），供 UITest 探针读取。
+enum E2ETraceBuffer {
+    private static let lock = NSLock()
+    private static let isEnabled: Bool = CommandLine.arguments.contains("-e2e-reset")
+    private static let t0: TimeInterval = ProcessInfo.processInfo.systemUptime
+    private static var entries: [String] = []
+    private static var hitchEntries: [String] = []
+    private static var currentRouteLabel: String = "launch"
+
+    static func setRoute(_ label: String) {
+        guard isEnabled else { return }
+        lock.lock()
+        currentRouteLabel = label
+        lock.unlock()
+    }
+
+    static func record(_ event: String) {
+        guard isEnabled else { return }
+        let rel = ProcessInfo.processInfo.systemUptime - t0
+        let line = String(format: "%.2fs:%@", rel, event)
+        NSLog("[E2E] TRACE %@", line)
+        lock.lock()
+        entries.append(line)
+        if entries.count > 28 {
+            entries.removeFirst(entries.count - 28)
+        }
+        lock.unlock()
+    }
+
+    static func recordHitch(dtMs: Int) {
+        guard isEnabled else { return }
+        let rel = ProcessInfo.processInfo.systemUptime - t0
+        lock.lock()
+        let route = currentRouteLabel
+        let line = String(format: "%dms@%@(%.1fs)", dtMs, route, rel)
+        hitchEntries.append(line)
+        if hitchEntries.count > 12 {
+            hitchEntries.removeFirst(hitchEntries.count - 12)
+        }
+        lock.unlock()
+    }
+
+    static func dumpTraces() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.joined(separator: " | ")
+    }
+
+    static func dumpHitches() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return hitchEntries.joined(separator: ",")
+    }
+}
+
 /// 仅在 -e2e-reset 下启用的 CADisplayLink 掉帧统计器（相邻两帧间隔 > 1.5x 标称帧时长计为 1 次卡顿）。
 final class E2EFrameHitchMonitor: ObservableObject {
     private var displayLink: CADisplayLink?
@@ -257,7 +315,9 @@ final class E2EFrameHitchMonitor: ObservableObject {
             if dt > safeNominal * 1.5 {
                 hitchCount += 1
                 if dtMs > 250 {
-                    NSLog("[E2E] HITCH dtMs=%d totalFrames=%d", Int(dtMs.rounded()), totalFrames)
+                    let ms = Int(dtMs.rounded())
+                    E2ETraceBuffer.recordHitch(dtMs: ms)
+                    NSLog("[E2E] HITCH dtMs=%d totalFrames=%d", ms, totalFrames)
                 }
             }
         }
@@ -269,13 +329,35 @@ final class E2EFrameHitchMonitor: ObservableObject {
     }
 }
 
-/// 仅在 -e2e-reset 下挂载的只读请求计数探针，供 E2ESmokeTests 在任意页面读取实时请求数与掉帧统计。
+/// 仅在 -e2e-reset 下挂载的只读请求计数探针，供 E2ESmokeTests 在任意页面读取实时请求数、掉帧统计与轨迹日志。
 private struct E2EDiagnosticsProbeView: View {
     @ObservedObject var env: AppEnvironment
     @StateObject private var hitchMonitor = E2EFrameHitchMonitor()
     @State private var probeValue: String = "total=0;max1m=0;latestDistinct=0;latestMaxPerParent=0;activeMpv=0;hitches=0;worstMs=0;frames=0;catCount=-1;catPath=none;path="
+    @State private var traceValue: String = ""
+    @State private var hitchValue: String = ""
+
+    private func currentRouteLabel() -> String {
+        if env.presentedPlayback != nil { return "player" }
+        if let last = env.navPath.last {
+            switch last {
+            case .login: return "login"
+            case .addServer: return "addServer"
+            case .manageServers: return "manageServers"
+            case .search: return "search"
+            case .allLibraries: return "allLibraries"
+            case .favorites: return "favorites"
+            case .category: return "category"
+            case .series: return "series"
+            case .detail: return "detail"
+            case .person: return "person"
+            }
+        }
+        return env.enteredMainShell ? "tab_\(env.selectedTab.rawValue)" : "welcome"
+    }
 
     private func refreshProbe() {
+        E2ETraceBuffer.setRoute(currentRouteLabel())
         let sid = env.apiClient.activeServerId()
         let total = env.requestCounter.totalApiCount(serverId: sid)
         let worst = env.requestCounter.maxRequestsInOneMinute(serverId: sid)
@@ -284,6 +366,8 @@ private struct E2EDiagnosticsProbeView: View {
         let frameStats = hitchMonitor.snapshot()
         let cat = E2ECategoryDiagTracker.snapshot()
         probeValue = "total=\(total);max1m=\(worst.count);latestDistinct=\(latest.distinctCount);latestMaxPerParent=\(latest.maxPerParent);activeMpv=\(activeMpv);hitches=\(frameStats.hitches);worstMs=\(frameStats.worstMs);frames=\(frameStats.frames);catCount=\(cat.count);catPath=\(cat.path);path=\(worst.path)"
+        traceValue = E2ETraceBuffer.dumpTraces()
+        hitchValue = E2ETraceBuffer.dumpHitches()
     }
 
     var body: some View {
@@ -295,6 +379,20 @@ private struct E2EDiagnosticsProbeView: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityIdentifier("lg_e2e_diag_probe")
                 .accessibilityValue(probeValue)
+            Text("t")
+                .font(.system(size: 1))
+                .opacity(0.01)
+                .allowsHitTesting(false)
+                .accessibilityElement(children: .ignore)
+                .accessibilityIdentifier("lg_e2e_trace_probe")
+                .accessibilityValue(traceValue)
+            Text("h")
+                .font(.system(size: 1))
+                .opacity(0.01)
+                .allowsHitTesting(false)
+                .accessibilityElement(children: .ignore)
+                .accessibilityIdentifier("lg_e2e_hitch_probe")
+                .accessibilityValue(hitchValue)
             Spacer()
             Button(action: {
                 env.advanceE2EDetailQueue()

@@ -316,7 +316,7 @@ jobs:
             fi
             if [ -f "$RUNNER_TEMP/xcodebuild_e2e.log" ]; then
               echo "=== E2E SUMMARY ==="
-              grep -E '\[E2E\]|Assertion Failure|XCTAssert' "$RUNNER_TEMP/xcodebuild_e2e.log" | tail -n 60 || true
+              grep -E '\[E2E\]|Assertion Failure|XCTAssert|error: -\[|failed -|UI Testing Failure|Failed to |Test Case.*failed' "$RUNNER_TEMP/xcodebuild_e2e.log" | tail -n 80 || true
             fi
           } > ci_error.txt
           git add ci_error.txt

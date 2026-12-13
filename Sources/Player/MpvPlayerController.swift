@@ -208,7 +208,7 @@ final class MpvPlayerController: ObservableObject {
     func shutdown() {
         guard !isShuttingDown else { return }
         isShuttingDown = true
-        NSLog("[E2E] TRACE mpv.shutdownStart t=%.3f itemId=%@ didReportPlaying=%d", ProcessInfo.processInfo.systemUptime, itemId, didReportPlaying ? 1 : 0)
+        E2ETraceBuffer.record("mpv.shutdownStart(\(itemId),rep=\(didReportPlaying ? 1 : 0))")
 
         progressTimerTask?.cancel()
         transcodeSeekTask?.cancel()
@@ -280,7 +280,7 @@ final class MpvPlayerController: ObservableObject {
                 reason: reason
             )
             let tInfo = ProcessInfo.processInfo.systemUptime - t0
-            NSLog("[E2E] TRACE mpv.playbackInfoDone t=%.3f elapsed=%.2fs itemId=%@", ProcessInfo.processInfo.systemUptime, tInfo, itemId)
+            E2ETraceBuffer.record(String(format: "mpv.infoDone(%@,%.2fs)", itemId, tInfo))
             guard !isShuttingDown else { return }
             guard let source = info.mediaSources.first else {
                 isLoading = false
@@ -601,7 +601,9 @@ final class MpvPlayerController: ObservableObject {
             // 事件循环退出后在同一线程安全销毁 mpv 实例（不与 mpv_wait_event 并发）
             mpv_terminate_destroy(handle)
             MpvLifecycleTracker.decrement()
-            NSLog("[Player] mpv destroyed cleanly, activeMpv=%d", MpvLifecycleTracker.activeCount)
+            let remain = MpvLifecycleTracker.activeCount
+            E2ETraceBuffer.record("mpv.destroyDone(active=\(remain))")
+            NSLog("[Player] mpv destroyed cleanly, activeMpv=%d", remain)
         }
     }
 

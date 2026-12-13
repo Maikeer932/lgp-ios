@@ -176,6 +176,7 @@ final class AppEnvironment: ObservableObject {
     }
 
     func openPlayer(itemId: String, title: String, resumeTicks: Int64 = 0, seriesId: String? = nil) {
+        E2ETraceBuffer.record("openPlayer(\(itemId))")
         presentedPlayback = PlaybackLaunchRequest(
             itemId: itemId,
             title: title,
@@ -185,6 +186,7 @@ final class AppEnvironment: ObservableObject {
     }
 
     func dismissPlayer(itemId: String? = nil, lastPositionSeconds: Double? = nil) {
+        E2ETraceBuffer.record("dismissPlayer(\(itemId ?? "nil"))")
         if let itemId, let secs = lastPositionSeconds, secs > 0 {
             let key = "\(apiClient.activeServerId())::\(itemId)"
             detailVMs[key]?.updateLocalPlaybackPosition(seconds: secs)
@@ -195,11 +197,11 @@ final class AppEnvironment: ObservableObject {
     /// 仅在 -e2e-reset 下供连播 3 部用例在同一会话内切到下一部详情页。
     func advanceE2EDetailQueue() {
         guard !e2ePendingDetailQueue.isEmpty else {
-            NSLog("[E2E] TRACE advanceE2EDetailQueue empty t=%.3f", ProcessInfo.processInfo.systemUptime)
+            E2ETraceBuffer.record("advanceQueue(empty)")
             return
         }
         let nextId = e2ePendingDetailQueue.removeFirst()
-        NSLog("[E2E] TRACE advanceE2EDetailQueue nextId=%@ t=%.3f", nextId, ProcessInfo.processInfo.systemUptime)
+        E2ETraceBuffer.record("advanceQueue(\(nextId))")
         let key = "\(apiClient.activeServerId())::\(nextId)"
         detailVMs.removeValue(forKey: key)
         navPath = [.detail(itemId: nextId, preview: nil)]

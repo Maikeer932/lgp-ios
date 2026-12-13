@@ -259,7 +259,6 @@ struct DetailScreenContent: View {
                     }
                 }
             }
-            .coordinateSpace(name: "detailScrollSpace")
             .onPreferenceChange(LgScrollOffsetPreferenceKey.self) { minY in
                 let scrolled = max(0, -minY)
                 if abs(scrolled - scrollOffsetY) >= 0.5 {
@@ -340,6 +339,7 @@ struct DetailScreenContent: View {
                 .padding(.horizontal, 16)
             }
         }
+        .coordinateSpace(name: "detailScrollSpace")
         .preferredColorScheme(.dark)
     }
 
