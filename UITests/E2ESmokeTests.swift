@@ -435,8 +435,18 @@ final class E2ESmokeTests: XCTestCase {
                 return
             }
 
-            // B. 在首部电影详情页 93715 验证下拉 200pt 背景固定不动 + 上滑 300pt 背景跟随上移
+            // B. 在首部电影详情页 93715 等待详情正文加载完成后，验证下拉 200pt 背景固定 + 上滑 300pt 背景上移
             if seqIdx == 0 {
+                // 详情页 playBtn 首帧即显示，需等详情正文/演职员加载完毕使页面可滚动
+                let castHeader = app.staticTexts["演职人员"].firstMatch
+                let infoHeader = app.staticTexts["影片信息"].firstMatch
+                let loadDeadline = Date().addingTimeInterval(10)
+                while Date() < loadDeadline {
+                    if castHeader.exists || infoHeader.exists { break }
+                    usleep(200_000)
+                }
+                sleep(1)
+
                 let backdrop = element(in: app, id: "detail_backdrop_layer")
                 if backdrop.waitForExistence(timeout: 5) {
                     let readOffset: () -> Double = {
@@ -455,13 +465,16 @@ final class E2ESmokeTests: XCTestCase {
                     let scrollStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
                     let scrollEnd = scrollStart.withOffset(CGVector(dx: 0, dy: -300))
                     scrollStart.press(forDuration: 0.05, thenDragTo: scrollEnd)
-                    usleep(400_000)
+                    usleep(500_000)
                     let yUp = readOffset()
                     let scrollUpDelta = y0 - yUp
 
                     NSLog("[E2E] BACKDROP pullDownDelta=%.1f scrollUpDelta=%.1f", pullDownDelta, scrollUpDelta)
+                    let prevContinue = continueAfterFailure
+                    continueAfterFailure = true
                     XCTAssertLessThan(pullDownDelta, 2.0, "[E2E] 详情页下拉回弹时背景不应下移：pullDownDelta=\(pullDownDelta)")
                     XCTAssertGreaterThan(scrollUpDelta, 10.0, "[E2E] 详情页上滑 300pt 后背景应跟随上移：scrollUpDelta=\(scrollUpDelta)")
+                    continueAfterFailure = prevContinue
 
                     // 滑回顶部露出播放按钮
                     let resetStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.30))
