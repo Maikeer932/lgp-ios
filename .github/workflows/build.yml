@@ -81,7 +81,22 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-ios-spm-dd-
 
-      - name: Fast compile check (build-for-testing, pre-boot Simulator in background)
+      - name: Fast compile check (build-for-testing without booting Simulator)
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          xcodebuild build-for-testing \
+            -project LiuguangPlayer.xcodeproj \
+            -scheme LiuguangPlayerAllTests \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/SimDerivedData" \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/xcodebuild_test.log"
+          test "${PIPESTATUS[0]}" -eq 0
+          T1=$(date +%s)
+          echo "[TIMING] build-for-testing=$((T1 - T0))s"
+
+      - name: Boot iOS Simulator, run unit tests, and optionally capture UI screenshots
         run: |
           set -euo pipefail
           SIM_UDID=$(python3 - <<'PY'
@@ -108,24 +123,7 @@ jobs:
           )
           echo "Selected Simulator UDID: $SIM_UDID"
           echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
-          # 后台并行冷启动模拟器，将 Boot 时间隐藏在编译期间
-          xcrun simctl boot "$SIM_UDID" >/dev/null 2>&1 &
 
-          T0=$(date +%s)
-          xcodebuild build-for-testing \
-            -project LiuguangPlayer.xcodeproj \
-            -scheme LiuguangPlayerAllTests \
-            -configuration Debug \
-            -destination 'generic/platform=iOS Simulator' \
-            -derivedDataPath "$RUNNER_TEMP/SimDerivedData" \
-            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/xcodebuild_test.log"
-          test "${PIPESTATUS[0]}" -eq 0
-          T1=$(date +%s)
-          echo "[TIMING] build-for-testing=$((T1 - T0))s"
-
-      - name: Boot iOS Simulator, run unit tests, and optionally capture UI screenshots
-        run: |
-          set -euo pipefail
           xcrun simctl boot "$SIM_UDID" || true
           xcrun simctl bootstatus "$SIM_UDID" -b
           xcrun simctl ui "$SIM_UDID" appearance dark || true

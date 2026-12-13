@@ -251,19 +251,19 @@ struct DetailScreenContent: View {
                     .frame(width: screen.width, alignment: .leading)
                     .padding(.bottom, 48)
                 }
-                .coordinateSpace(name: "detailScrollSpace")
-                .onPreferenceChange(LgScrollOffsetPreferenceKey.self) { minY in
-                    let scrolled = max(0, -minY)
-                    if abs(scrolled - scrollOffsetY) >= 0.5 {
-                        scrollOffsetY = scrolled
-                    }
-                }
                 .onAppear {
                     if let anchor = initialScrollAnchor {
                         DispatchQueue.main.async {
                             proxy.scrollTo(anchor, anchor: .top)
                         }
                     }
+                }
+            }
+            .coordinateSpace(name: "detailScrollSpace")
+            .onPreferenceChange(LgScrollOffsetPreferenceKey.self) { minY in
+                let scrolled = max(0, -minY)
+                if abs(scrolled - scrollOffsetY) >= 0.5 {
+                    scrollOffsetY = scrolled
                 }
             }
 

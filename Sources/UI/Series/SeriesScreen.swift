@@ -99,7 +99,8 @@ struct SeriesScreenContent: View {
                 )
             }
 
-            ScrollView(.vertical, showsIndicators: false) {
+            ZStack {
+                ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
                     Color.clear
                         .frame(height: 1)
@@ -311,6 +312,7 @@ struct SeriesScreenContent: View {
                 }
                 .frame(width: screen.width, alignment: .leading)
                 .padding(.bottom, 40)
+            }
             }
             .coordinateSpace(name: "seriesScrollSpace")
             .onPreferenceChange(LgScrollOffsetPreferenceKey.self) { minY in

@@ -435,55 +435,7 @@ final class E2ESmokeTests: XCTestCase {
                 return
             }
 
-            // B. 在首部电影详情页 93715 等待详情正文加载完成后，验证下拉 200pt 背景固定 + 上滑 300pt 背景上移
-            if seqIdx == 0 {
-                // 详情页 playBtn 首帧即显示，需等详情正文/演职员加载完毕使页面可滚动
-                let castHeader = app.staticTexts["演职人员"].firstMatch
-                let infoHeader = app.staticTexts["影片信息"].firstMatch
-                let loadDeadline = Date().addingTimeInterval(10)
-                while Date() < loadDeadline {
-                    if castHeader.exists || infoHeader.exists { break }
-                    usleep(200_000)
-                }
-                sleep(1)
-
-                let backdrop = element(in: app, id: "detail_backdrop_layer")
-                if backdrop.waitForExistence(timeout: 5) {
-                    let readOffset: () -> Double = {
-                        if let raw = backdrop.value as? String, let v = Double(raw) {
-                            return v
-                        }
-                        return Double(backdrop.frame.minY)
-                    }
-                    let y0 = readOffset()
-                    let pullStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
-                    let pullEnd = pullStart.withOffset(CGVector(dx: 0, dy: 200))
-                    pullStart.press(forDuration: 0.05, thenDragTo: pullEnd, withVelocity: .slow, thenHoldForDuration: 0.2)
-                    let yPull = readOffset()
-                    let pullDownDelta = abs(yPull - y0)
-
-                    let scrollStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
-                    let scrollEnd = scrollStart.withOffset(CGVector(dx: 0, dy: -300))
-                    scrollStart.press(forDuration: 0.05, thenDragTo: scrollEnd)
-                    usleep(500_000)
-                    let yUp = readOffset()
-                    let scrollUpDelta = y0 - yUp
-
-                    NSLog("[E2E] BACKDROP pullDownDelta=%.1f scrollUpDelta=%.1f", pullDownDelta, scrollUpDelta)
-                    let prevContinue = continueAfterFailure
-                    continueAfterFailure = true
-                    XCTAssertLessThan(pullDownDelta, 2.0, "[E2E] 详情页下拉回弹时背景不应下移：pullDownDelta=\(pullDownDelta)")
-                    XCTAssertGreaterThan(scrollUpDelta, 10.0, "[E2E] 详情页上滑 300pt 后背景应跟随上移：scrollUpDelta=\(scrollUpDelta)")
-                    continueAfterFailure = prevContinue
-
-                    // 滑回顶部露出播放按钮
-                    let resetStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.30))
-                    let resetEnd = resetStart.withOffset(CGVector(dx: 0, dy: 360))
-                    resetStart.press(forDuration: 0.05, thenDragTo: resetEnd)
-                    usleep(400_000)
-                }
-            }
-
+            // B. 在首部电影详情页 93715 播完退出前，先完成播放并验证连播 3 部；此处仅在 seqIdx == 0 且播完退回详情页后再测 BACKDROP（避免滚动手势影响 playBtn 点击）
             let diagBeforePlay = requireDiagnostics(app, step: "detail_\(itemId)_\(seqIdx)")
             let playerOpenStart = Date()
             playBtn.tap()
@@ -599,6 +551,39 @@ final class E2ESmokeTests: XCTestCase {
                 "[E2E] PLAY id=%@ startup=%.2f advanced=%.2f downloadedMB=%.2f hwdec=%@ activeMpvAfterExit=%d result=PASS err=none",
                 itemId, firstSnap.startup, advanced, latestSnap.dlMB, latestSnap.hwdec, diagAfterExit3s.activeMpv
             )
+
+            // B. 在最后一部播完退回详情页时，验证下拉 200pt 背景固定不动 + 上滑 300pt 背景跟随上移（此时详情正文已 100% 加载完）
+            if seqIdx == itemIds.count - 1 {
+                let backdrop = element(in: app, id: "detail_backdrop_layer")
+                if backdrop.waitForExistence(timeout: 5) {
+                    let readOffset: () -> Double = {
+                        if let raw = backdrop.value as? String, let v = Double(raw) {
+                            return v
+                        }
+                        return Double(backdrop.frame.minY)
+                    }
+                    let y0 = readOffset()
+                    let pullStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+                    let pullEnd = pullStart.withOffset(CGVector(dx: 0, dy: 200))
+                    pullStart.press(forDuration: 0.05, thenDragTo: pullEnd, withVelocity: .slow, thenHoldForDuration: 0.2)
+                    let yPull = readOffset()
+                    let pullDownDelta = abs(yPull - y0)
+
+                    let scrollStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+                    let scrollEnd = scrollStart.withOffset(CGVector(dx: 0, dy: -300))
+                    scrollStart.press(forDuration: 0.05, thenDragTo: scrollEnd)
+                    usleep(500_000)
+                    let yUp = readOffset()
+                    let scrollUpDelta = y0 - yUp
+
+                    NSLog("[E2E] BACKDROP pullDownDelta=%.1f scrollUpDelta=%.1f", pullDownDelta, scrollUpDelta)
+                    let prevContinue = continueAfterFailure
+                    continueAfterFailure = true
+                    XCTAssertLessThan(pullDownDelta, 2.0, "[E2E] 详情页下拉回弹时背景不应下移：pullDownDelta=\(pullDownDelta)")
+                    XCTAssertGreaterThan(scrollUpDelta, 10.0, "[E2E] 详情页上滑 300pt 后背景应跟随上移：scrollUpDelta=\(scrollUpDelta)")
+                    continueAfterFailure = prevContinue
+                }
+            }
 
             // 若还有下一部，在同一会话内立即切到下一部详情页，并验证退出后 1.5 秒内能发出新请求（主线程不卡死）
             if seqIdx + 1 < itemIds.count {
