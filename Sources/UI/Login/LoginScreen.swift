@@ -79,18 +79,18 @@ struct LoginScreen: View {
                 LgGlassInputField(
                     text: $username,
                     placeholder: "用户名",
-                    enabled: !loading
+                    enabled: !loading,
+                    accessibilityId: "login_username_field"
                 )
-                .accessibilityIdentifier("login_username_field")
                 Spacer().frame(height: 12)
                 LgGlassInputField(
                     text: $password,
                     placeholder: "密码",
                     enabled: !loading,
                     isSecure: true,
+                    accessibilityId: "login_password_field",
                     onSubmit: submit
                 )
-                .accessibilityIdentifier("login_password_field")
 
                 if let errorMessage, !errorMessage.isEmpty {
                     Spacer().frame(height: 12)
@@ -163,6 +163,7 @@ struct LgGlassInputField: View {
     let placeholder: String
     var enabled: Bool = true
     var isSecure: Bool = false
+    var accessibilityId: String? = nil
     var onSubmit: (() -> Void)? = nil
 
     var body: some View {
@@ -179,6 +180,7 @@ struct LgGlassInputField: View {
                     .disabled(!enabled)
                     .submitLabel(.done)
                     .onSubmit { onSubmit?() }
+                    .accessibilityIdentifier(accessibilityId ?? "")
             } else {
                 TextField("", text: $text)
                     .font(LgType.callout.font)
@@ -188,6 +190,7 @@ struct LgGlassInputField: View {
                     .disabled(!enabled)
                     .submitLabel(.next)
                     .onSubmit { onSubmit?() }
+                    .accessibilityIdentifier(accessibilityId ?? "")
             }
         }
         .padding(.horizontal, 16)

@@ -307,6 +307,7 @@ struct HomeScreenContent: View {
             Text("继续观看")
                 .lgTextStyle(LgType.title2)
                 .foregroundColor(LgColors.label)
+                .accessibilityIdentifier("home_resume_section")
                 .padding(.horizontal, 16)
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -380,8 +381,10 @@ struct HomeScreenContent: View {
                 Text("媒体库")
                     .lgTextStyle(LgType.title2)
                     .foregroundColor(LgColors.label)
+                    .accessibilityIdentifier("home_libraries_section")
                 Spacer()
                 sectionPillButton(title: "全部 \(libraries.count) 个", action: onAllLibrariesClick)
+                    .accessibilityIdentifier("home_all_libraries_button")
             }
             .padding(.horizontal, 16)
 
@@ -441,6 +444,7 @@ struct HomeScreenContent: View {
                     .lineLimit(1)
                 Spacer()
                 sectionPillButton(title: "全部") { onCategoryAllClick(row) }
+                    .accessibilityIdentifier("home_category_all_button")
             }
             .padding(.horizontal, 16)
 

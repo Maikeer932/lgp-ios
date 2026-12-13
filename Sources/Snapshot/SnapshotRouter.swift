@@ -35,6 +35,10 @@ enum SnapshotRouter {
         arguments: [String] = ProcessInfo.processInfo.arguments,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> SnapshotScene? {
+        // E2E 模式下绝不进入截图场景
+        if arguments.contains("-e2e-reset") || environment["LG_E2E_RESET"] == "1" {
+            return nil
+        }
         if let idx = arguments.firstIndex(of: "-ui-snapshot"),
            idx + 1 < arguments.count,
            let scene = SnapshotScene(rawValue: arguments[idx + 1]) {

@@ -1,14 +1,25 @@
 import XCTest
 
-/// 端到端冒烟测试（仅在 workflow_dispatch 时执行；公开仓库不落盘截图、不输出真实片名）。
+/// 端到端冒烟测试（仅在 workflow_dispatch 时执行；公开仓库不落盘截图、登录后绝不打印元素树或片名）。
 /// 流程：启动 → 欢迎页 → 登录 → 首页 → 进媒体库 → 进详情 → 返回分类页 → 返回首页 → 断言请求数。
 final class E2ESmokeTests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
     }
 
+    private func logPreLoginDebugTree(_ app: XCUIApplication, reason: String) {
+        NSLog("[E2E] Pre-login debugTree (%@):", reason)
+        for line in app.debugDescription.split(separator: "\n").prefix(60) {
+            NSLog("[E2E]   %@", String(line))
+        }
+    }
+
+    private func element(in app: XCUIApplication, id: String) -> XCUIElement {
+        app.descendants(matching: .any)[id].firstMatch
+    }
+
     private func requireDiagnostics(_ app: XCUIApplication, step: String) -> (total: Int, max1m: Int, path: String) {
-        let probe = app.staticTexts["lg_e2e_diag_probe"]
+        let probe = element(in: app, id: "lg_e2e_diag_probe")
         guard probe.waitForExistence(timeout: 8) else {
             XCTFail("[E2E] 无法读取请求计数探针（步骤：\(step)）")
             return (-1, -1, "probe_missing")
@@ -64,41 +75,48 @@ final class E2ESmokeTests: XCTestCase {
         app.launchEnvironment["LG_E2E_RESET"] = "1"
         app.launch()
 
-        // 1. 欢迎页
-        let loginEntry = app.staticTexts["登录流光画廊"]
+        // 1. 欢迎页（登录前找不到元素时可打印 debugDescription 定位）
+        let loginEntry = element(in: app, id: "welcome_gallery_login_button")
         guard loginEntry.waitForExistence(timeout: 15) else {
-            XCTFail("[E2E] 冷启动未显示欢迎页登录入口")
+            logPreLoginDebugTree(app, reason: "missing welcome_gallery_login_button")
+            XCTFail("[E2E] 冷启动未显示欢迎页登录入口 (welcome_gallery_login_button)")
             return
         }
-
-        // 2. 登录页
         loginEntry.tap()
-        let userField = app.textFields.firstMatch
+
+        // 2. 登录页（按 identifier 定位输入框与提交按钮）
+        let userField = app.textFields["login_username_field"].firstMatch
         guard userField.waitForExistence(timeout: 10) else {
-            XCTFail("[E2E] 未找到用户名输入框")
+            logPreLoginDebugTree(app, reason: "missing login_username_field")
+            XCTFail("[E2E] 未找到用户名输入框 (login_username_field)")
             return
         }
         userField.tap()
         userField.typeText(username)
 
-        let passField = app.secureTextFields.firstMatch
+        let passField = app.secureTextFields["login_password_field"].firstMatch
         guard passField.waitForExistence(timeout: 10) else {
-            XCTFail("[E2E] 未找到密码输入框")
+            logPreLoginDebugTree(app, reason: "missing login_password_field")
+            XCTFail("[E2E] 未找到密码输入框 (login_password_field)")
             return
         }
         passField.tap()
         passField.typeText(password)
 
-        let submitBtn = app.staticTexts["登录"]
+        let submitBtn = element(in: app, id: "login_submit_button")
         guard submitBtn.waitForExistence(timeout: 5) else {
-            XCTFail("[E2E] 未找到登录按钮")
+            logPreLoginDebugTree(app, reason: "missing login_submit_button")
+            XCTFail("[E2E] 未找到登录按钮 (login_submit_button)")
             return
         }
         submitBtn.tap()
 
-        // 3. 首页首屏
-        let homeLoaded = app.staticTexts["媒体库"].waitForExistence(timeout: 25)
-            || app.staticTexts["继续观看"].waitForExistence(timeout: 5)
+        // === 以下为登录后阶段：严禁打印 app.debugDescription 或任何片名 ===
+
+        // 3. 首页首屏（等待出现媒体库或继续观看或分类「全部」按钮）
+        let homeLoaded = element(in: app, id: "home_libraries_section").waitForExistence(timeout: 25)
+            || element(in: app, id: "home_resume_section").waitForExistence(timeout: 5)
+            || element(in: app, id: "home_category_all_button").waitForExistence(timeout: 5)
         guard homeLoaded else {
             XCTFail("[E2E] 登录后首页未在超时内加载出媒体库或继续观看")
             return
@@ -112,13 +130,13 @@ final class E2ESmokeTests: XCTestCase {
         XCTAssertGreaterThan(coldCount, 0, "[E2E] 首页加载后 API 请求数应大于 0")
         XCTAssertLessThanOrEqual(coldCount, 8, "[E2E] 冷启动到首页首屏请求数超标：cold=\(coldCount) > 8")
 
-        // 4. 点进一个媒体库（「全部」入口）
-        let allButton = app.staticTexts["全部"].firstMatch
-        guard allButton.waitForExistence(timeout: 8) else {
-            XCTFail("[E2E] 首页未找到「全部」入口进入媒体库")
+        // 4. 点进一个分类的「全部」入口
+        let categoryAllBtn = element(in: app, id: "home_category_all_button")
+        guard categoryAllBtn.waitForExistence(timeout: 10) else {
+            XCTFail("[E2E] 首页未找到分类「全部」入口 (home_category_all_button)")
             return
         }
-        allButton.tap()
+        categoryAllBtn.tap()
         sleep(2)
 
         // 5. 进第一张卡片详情

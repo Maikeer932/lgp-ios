@@ -104,11 +104,15 @@ struct WelcomeScreen: View {
                         cornerRadius: 26,
                         action: onGalleryLogin
                     )
+                    .accessibilityIdentifier("welcome_gallery_login_button")
+
                     LgSecondaryButton(
                         title: "添加其他 Emby 服务器",
                         cornerRadius: 26,
                         action: onAddOtherServer
                     )
+                    .accessibilityIdentifier("welcome_add_server_button")
+
                     Text("先不登录，进入首页")
                         .lgTextStyle(LgType.subhead)
                         .foregroundColor(LgColors.label2)
@@ -120,6 +124,7 @@ struct WelcomeScreen: View {
                             useMaterial: false,
                             action: onEnterHome
                         )
+                        .accessibilityIdentifier("welcome_enter_home_button")
                 }
             }
             .padding(.horizontal, 24)
