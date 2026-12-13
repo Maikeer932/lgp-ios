@@ -179,12 +179,13 @@ struct AppRootView: View {
                 vm: env.personViewModel(personId: personId, name: name)
             )
 
-        case let .playerPlaceholder(itemId, title, resumeTicks, seriesId):
-            PlayerPlaceholderScreen(
+        case let .playerPlaceholder(itemId, title, resumeTicks, _):
+            PlayerCoreScreen(
+                apiClient: env.apiClient,
+                sessionStore: env.sessionStore,
                 itemId: itemId,
                 title: title,
                 resumeTicks: resumeTicks,
-                seriesId: seriesId,
                 onBack: { env.pop() }
             )
         }

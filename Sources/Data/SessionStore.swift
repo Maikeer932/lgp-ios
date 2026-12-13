@@ -145,8 +145,31 @@ final class SessionStore: ObservableObject, @unchecked Sendable {
     }
 
     var deviceName: String {
-        let model = UIDevice.current.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        return model.isEmpty ? "iPhone" : model
+        Self.resolveHardwareModelIdentifier()
+    }
+
+    /// 读取设备具体硬件型号（如 iPhone17,1）；模拟器回退 SIMULATOR_MODEL_IDENTIFIER，最终兜底 "iPhone"。
+    static func resolveHardwareModelIdentifier(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        var sysinfo = utsname()
+        uname(&sysinfo)
+        let machine = withUnsafePointer(to: &sysinfo.machine) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 1) {
+                String(cString: $0)
+            }
+        }.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let simulatorArchs: Set<String> = ["arm64", "x86_64", "i386"]
+        if !machine.isEmpty && !simulatorArchs.contains(machine) {
+            return machine
+        }
+        if let simModel = environment["SIMULATOR_MODEL_IDENTIFIER"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !simModel.isEmpty {
+            return simModel
+        }
+        return "iPhone"
     }
 
     var appVersion: String {

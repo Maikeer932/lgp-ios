@@ -1,0 +1,648 @@
+import AVFoundation
+import Foundation
+import Libmpv
+import QuartzCore
+import UIKit
+
+/// T6 播放器核心控制器（libmpv 直连，1:1 照抄安卓 PlayerController.kt & §6.1 / §6.3 / §6.4）。
+@MainActor
+final class MpvPlayerController: ObservableObject {
+    @Published var isLoading: Bool = true
+    @Published var isBuffering: Bool = false
+    @Published var isPaused: Bool = false
+    @Published var positionSeconds: Double = 0
+    @Published var durationSeconds: Double = 0
+    @Published var videoWidth: Int = 0
+    @Published var videoHeight: Int = 0
+    @Published var audioTracks: [TrackOption] = []
+    @Published var subtitleTracks: [TrackOption] = []
+    @Published var errorMessage: String? = nil
+
+    private let apiClient: EmbyApiClient
+    private let sessionStore: SessionStore
+    let itemId: String
+    let title: String
+    let initialResumeTicks: Int64
+    let isJoiningWatchRoom: Bool
+
+    private var mpv: OpaquePointer?
+    private let mpvQueue = DispatchQueue(label: "com.liuguang.player.mpv.events", qos: .userInitiated)
+    private var isShuttingDown = false
+    private var attachedLayer: CAMetalLayer?
+
+    private var activeMediaSourceId: String = ""
+    private var activePlaySessionId: String = ""
+    private var isTranscoding: Bool = false
+    private var baseTranscodingUrl: String? = nil
+    private var transcodeStartOffsetSec: Double = 0
+
+    private var startupBeginTime: TimeInterval = 0
+    private var firstFrameReported: Bool = false
+    private var usedResumeZeroReadahead: Bool = false
+    private var alreadyRetried403: Bool = false
+    private var lastUpstreamStatusCode: Int? = nil
+    private var appliedDefaultSubtitle: Bool = false
+
+    private let progressPolicy = ProgressReportPolicy()
+    private var progressTimerTask: Task<Void, Never>?
+    private var transcodeSeekTask: Task<Void, Never>?
+    private var subtitleDownloadTask: Task<Void, Never>?
+    private var backgroundObserver: NSObjectProtocol?
+
+    init(
+        apiClient: EmbyApiClient,
+        sessionStore: SessionStore,
+        itemId: String,
+        title: String,
+        resumeTicks: Int64 = 0,
+        isJoiningWatchRoom: Bool = false
+    ) {
+        self.apiClient = apiClient
+        self.sessionStore = sessionStore
+        self.itemId = itemId
+        self.title = title
+        self.initialResumeTicks = resumeTicks
+        self.isJoiningWatchRoom = isJoiningWatchRoom
+
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleEnterBackground()
+            }
+        }
+    }
+
+    deinit {
+        if let backgroundObserver {
+            NotificationCenter.default.removeObserver(backgroundObserver)
+        }
+    }
+
+    func attachLayerAndStart(_ layer: CAMetalLayer) {
+        guard attachedLayer == nil else { return }
+        attachedLayer = layer
+        startupBeginTime = ProcessInfo.processInfo.systemUptime
+        configureAudioSession()
+        initMpvIfNeeded(layer: layer)
+        Task {
+            await startPlayback(forceFresh: false, reason: .startPlayback)
+        }
+    }
+
+    func retry() {
+        errorMessage = nil
+        alreadyRetried403 = false
+        lastUpstreamStatusCode = nil
+        startupBeginTime = ProcessInfo.processInfo.systemUptime
+        Task {
+            await startPlayback(forceFresh: true, reason: .startPlayback)
+        }
+    }
+
+    func togglePlayPause() {
+        setPaused(!isPaused)
+    }
+
+    func setPaused(_ paused: Bool) {
+        guard let mpv else { return }
+        var flag: Int32 = paused ? 1 : 0
+        mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &flag)
+        isPaused = paused
+        reportProgressIfAllowed(isEvent: true)
+    }
+
+    func seek(toSeconds targetSec: Double) {
+        let clamped = max(0, durationSeconds > 0 ? min(targetSec, durationSeconds) : targetSec)
+        positionSeconds = clamped
+        if isTranscoding, let baseUrl = baseTranscodingUrl {
+            // 转码模式下 500ms 防抖重新加载 StartTimeTicks
+            transcodeSeekTask?.cancel()
+            transcodeSeekTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled, let self else { return }
+                let ticks = TimeTicks.secondsToTicks(clamped)
+                self.transcodeStartOffsetSec = clamped
+                let nextUrl = PlaybackStreamResolver.applyStartTimeTicks(url: baseUrl, startTimeTicks: ticks)
+                self.loadUrlIntoMpv(url: nextUrl, startSec: 0)
+                self.reportProgressIfAllowed(isEvent: true)
+            }
+        } else {
+            guard let mpv else { return }
+            let targetStr = String(format: "%.3f", clamped)
+            executeMpvCommand(["seek", targetStr, "absolute+keyframes"])
+            reportProgressIfAllowed(isEvent: true)
+        }
+    }
+
+    func selectSubtitleTrack(id: Int?) {
+        guard let mpv else { return }
+        if let id {
+            mpv_set_property_string(mpv, "sid", String(id))
+        } else {
+            mpv_set_property_string(mpv, "sid", "no")
+        }
+        reloadTrackList()
+        reportProgressIfAllowed(isEvent: true)
+    }
+
+    func selectAudioTrack(id: Int) {
+        guard let mpv else { return }
+        mpv_set_property_string(mpv, "aid", String(id))
+        reloadTrackList()
+        reportProgressIfAllowed(isEvent: true)
+    }
+
+    func shutdown() {
+        guard !isShuttingDown else { return }
+        isShuttingDown = true
+
+        progressTimerTask?.cancel()
+        transcodeSeekTask?.cancel()
+        subtitleDownloadTask?.cancel()
+
+        let report = currentReportRequest(paused: true)
+        let wasTranscoding = isTranscoding
+        let sessionId = activePlaySessionId
+        let client = apiClient
+
+        if firstFrameReported && !report.mediaSourceId.isEmpty {
+            Task.detached(priority: .utility) {
+                try? await client.reportPlaybackStopped(report)
+                if wasTranscoding && !sessionId.isEmpty {
+                    await client.stopActiveEncodings(playSessionId: sessionId)
+                }
+            }
+        } else if wasTranscoding && !sessionId.isEmpty {
+            Task.detached(priority: .utility) {
+                await client.stopActiveEncodings(playSessionId: sessionId)
+            }
+        }
+
+        if let handle = mpv {
+            mpv = nil
+            mpv_wakeup(handle)
+            mpvQueue.async {
+                mpv_terminate_destroy(handle)
+            }
+        }
+    }
+
+    // MARK: - 起播流程（§6.1）
+
+    private func startPlayback(forceFresh: Bool, reason: PlaybackInfoReason) async {
+        guard let active = sessionStore.activeServer, active.hasValidSession else {
+            isLoading = false
+            errorMessage = "登录状态已失效，请重新登录"
+            return
+        }
+
+        isLoading = true
+        errorMessage = nil
+        firstFrameReported = false
+        appliedDefaultSubtitle = false
+        progressPolicy.reset()
+
+        do {
+            let info = try await apiClient.getPlaybackInfo(
+                userId: active.userId,
+                itemId: itemId,
+                reason: reason
+            )
+            guard !isShuttingDown else { return }
+            guard let source = info.mediaSources.first else {
+                isLoading = false
+                errorMessage = "未找到可用的播放源"
+                return
+            }
+
+            activeMediaSourceId = source.id
+            activePlaySessionId = info.playSessionId
+
+            let startSec = ResumeOffsetPolicy.effectiveStartSeconds(
+                resumePositionTicks: initialResumeTicks,
+                isJoiningWatchRoom: isJoiningWatchRoom
+            )
+            let startTicks = TimeTicks.secondsToTicks(startSec)
+
+            let resolved = PlaybackStreamResolver.resolve(
+                baseUrl: active.activeUrl,
+                itemId: itemId,
+                mediaSource: source,
+                playSessionId: info.playSessionId,
+                token: active.accessToken,
+                startTimeTicks: startTicks
+            )
+
+            isTranscoding = resolved.isTranscoding
+            baseTranscodingUrl = resolved.baseTranscodingUrl
+            transcodeStartOffsetSec = resolved.isTranscoding ? startSec : 0
+
+            // 续播起播预读设为 0，首次 playback-restart 后恢复 5
+            let initialReadahead = PlaybackReadaheadPolicy.initialReadaheadSecs(startPositionSec: startSec)
+            usedResumeZeroReadahead = (initialReadahead == PlaybackReadaheadPolicy.resumeInitialReadaheadSecs)
+            if let mpv {
+                mpv_set_property_string(mpv, "demuxer-readahead-secs", initialReadahead)
+                let authHeader = sessionStore.currentAuthHeader()
+                mpv_set_property_string(mpv, "http-header-fields", "X-Emby-Authorization: \(authHeader)")
+            }
+
+            let mpvStartSec = resolved.isTranscoding ? 0 : startSec
+            loadUrlIntoMpv(url: resolved.url, startSec: mpvStartSec)
+
+            // 后台下载外挂字幕并 sub-add
+            let extSubs = PlaybackStreamResolver.extractExternalSubtitles(
+                baseUrl: active.activeUrl,
+                itemId: itemId,
+                mediaSource: source,
+                token: active.accessToken
+            )
+            if !extSubs.isEmpty {
+                startExternalSubtitleDownloads(extSubs)
+            }
+        } catch let err as ApiError {
+            isLoading = false
+            if err.statusCode == 401 {
+                errorMessage = "登录状态已失效，请重新登录"
+            } else if err.statusCode == 403 {
+                errorMessage = err.serverMessage.isEmpty ? "无权播放该影片" : err.serverMessage
+            } else {
+                errorMessage = err.serverMessage.isEmpty ? "网络异常，点击重试" : err.serverMessage
+            }
+        } catch {
+            isLoading = false
+            errorMessage = "网络异常，点击重试"
+        }
+    }
+
+    private func loadUrlIntoMpv(url: String, startSec: Double) {
+        guard let mpv else { return }
+        if startSec > 0 {
+            let startStr = String(format: "%.3f", startSec)
+            mpv_set_property_string(mpv, "start", startStr)
+        } else {
+            mpv_set_property_string(mpv, "start", "none")
+        }
+        executeMpvCommand(["loadfile", url, "replace"])
+    }
+
+    private func startExternalSubtitleDownloads(_ specs: [ExternalSubtitleSpec]) {
+        subtitleDownloadTask?.cancel()
+        subtitleDownloadTask = Task { [weak self] in
+            guard let self else { return }
+            for (idx, spec) in specs.enumerated() {
+                guard !Task.isCancelled, !self.isShuttingDown else { return }
+                let fileName = "\(self.itemId)_sub_\(idx).srt"
+                if let localURL = await self.apiClient.downloadExternalSubtitle(urlString: spec.url, localFileName: fileName) {
+                    guard !Task.isCancelled, !self.isShuttingDown else { return }
+                    self.executeMpvCommand(["sub-add", localURL.path, "auto", spec.title, spec.language ?? ""])
+                    self.reloadTrackList()
+                    self.applySubtitlePreferenceIfNeeded()
+                }
+            }
+        }
+    }
+
+    // MARK: - libmpv 初始化与事件循环（§6.3）
+
+    private func initMpvIfNeeded(layer: CAMetalLayer) {
+        guard mpv == nil else { return }
+        guard let handle = mpv_create() else {
+            isLoading = false
+            errorMessage = "播放器内核初始化失败"
+            return
+        }
+
+        // §6.3 通用性能与缓存参数
+        mpv_set_option_string(handle, "profile", "fast")
+        mpv_set_option_string(handle, "scale", "bilinear")
+        mpv_set_option_string(handle, "dscale", "bilinear")
+        mpv_set_option_string(handle, "cscale", "bilinear")
+        mpv_set_option_string(handle, "deband", "no")
+        mpv_set_option_string(handle, "interpolation", "no")
+        mpv_set_option_string(handle, "video-sync", "audio")
+        mpv_set_option_string(handle, "framedrop", "vo")
+        mpv_set_option_string(handle, "vd-lavc-dr", "yes")
+
+        mpv_set_option_string(handle, "demuxer-readahead-secs", "5")
+        mpv_set_option_string(handle, "demuxer-lavf-probesize", "2097152")
+        mpv_set_option_string(handle, "demuxer-lavf-analyzeduration", "1.5")
+        mpv_set_option_string(handle, "cache-pause-initial", "no")
+        mpv_set_option_string(handle, "cache", "yes")
+        mpv_set_option_string(handle, "cache-on-disk", "no")
+        mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
+        mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
+
+        mpv_set_option_string(handle, "network-timeout", "20")
+        mpv_set_option_string(handle, "tls-verify", "yes")
+        mpv_set_option_string(handle, "audio-pitch-correction", "yes")
+
+        mpv_set_option_string(handle, "sub-auto", "no")
+        mpv_set_option_string(handle, "sub-font", "PingFang SC")
+        mpv_set_option_string(handle, "sub-scale-with-window", "yes")
+        mpv_set_option_string(handle, "sub-back-color", "#00000000")
+        mpv_set_option_string(handle, "keep-open", "yes")
+        mpv_set_option_string(handle, "save-position-on-quit", "no")
+
+        // iOS Metal / MoltenVK + VideoToolbox 硬解
+        var wid = Int64(Int(bitPattern: Unmanaged.passUnretained(layer).toOpaque()))
+        mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &wid)
+        mpv_set_option_string(handle, "vo", "gpu-next")
+        mpv_set_option_string(handle, "gpu-api", "vulkan")
+        mpv_set_option_string(handle, "gpu-context", "moltenvk")
+        let hwdec = (sessionStore.decodeMode == .software) ? "no" : "videotoolbox"
+        mpv_set_option_string(handle, "hwdec", hwdec)
+        mpv_set_option_string(handle, "hwdec-codecs", "all")
+
+        mpv_request_log_messages(handle, "warn")
+
+        let initStatus = mpv_initialize(handle)
+        if initStatus < 0 {
+            mpv_terminate_destroy(handle)
+            isLoading = false
+            errorMessage = "播放器内核启动失败 (\(initStatus))"
+            return
+        }
+
+        mpv = handle
+
+        mpv_observe_property(handle, 1, "time-pos", MPV_FORMAT_DOUBLE)
+        mpv_observe_property(handle, 2, "duration", MPV_FORMAT_DOUBLE)
+        mpv_observe_property(handle, 3, "pause", MPV_FORMAT_FLAG)
+        mpv_observe_property(handle, 4, "paused-for-cache", MPV_FORMAT_FLAG)
+        mpv_observe_property(handle, 5, "track-list/count", MPV_FORMAT_INT64)
+        mpv_observe_property(handle, 6, "video-params/w", MPV_FORMAT_INT64)
+        mpv_observe_property(handle, 7, "video-params/h", MPV_FORMAT_INT64)
+
+        startEventLoop(handle: handle)
+    }
+
+    private func startEventLoop(handle: OpaquePointer) {
+        mpvQueue.async { [weak self] in
+            while true {
+                guard let eventPtr = mpv_wait_event(handle, 0.25) else { continue }
+                let event = eventPtr.pointee
+                if event.event_id == MPV_EVENT_SHUTDOWN {
+                    break
+                }
+                if event.event_id == MPV_EVENT_NONE {
+                    continue
+                }
+                switch event.event_id {
+                case MPV_EVENT_PROPERTY_CHANGE:
+                    if let propPtr = event.data?.assumingMemoryBound(to: mpv_event_property.self) {
+                        let prop = propPtr.pointee
+                        let name = prop.name.map { String(cString: $0) } ?? ""
+                        let fmt = prop.format
+                        var doubleVal: Double? = nil
+                        var flagVal: Bool? = nil
+                        var intVal: Int64? = nil
+                        if fmt == MPV_FORMAT_DOUBLE, let d = prop.data?.assumingMemoryBound(to: Double.self) {
+                            doubleVal = d.pointee
+                        } else if fmt == MPV_FORMAT_FLAG, let f = prop.data?.assumingMemoryBound(to: Int32.self) {
+                            flagVal = (f.pointee != 0)
+                        } else if fmt == MPV_FORMAT_INT64, let i = prop.data?.assumingMemoryBound(to: Int64.self) {
+                            intVal = i.pointee
+                        }
+                        Task { @MainActor [weak self] in
+                            self?.handlePropertyChange(name: name, doubleVal: doubleVal, flagVal: flagVal, intVal: intVal)
+                        }
+                    }
+
+                case MPV_EVENT_PLAYBACK_RESTART:
+                    Task { @MainActor [weak self] in
+                        self?.handlePlaybackRestart()
+                    }
+
+                case MPV_EVENT_LOG_MESSAGE:
+                    if let msgPtr = event.data?.assumingMemoryBound(to: mpv_event_log_message.self) {
+                        let text = msgPtr.pointee.text.map { String(cString: $0) } ?? ""
+                        if text.contains("403") {
+                            Task { @MainActor [weak self] in
+                                self?.lastUpstreamStatusCode = 403
+                            }
+                        }
+                    }
+
+                case MPV_EVENT_END_FILE:
+                    if let endPtr = event.data?.assumingMemoryBound(to: mpv_event_end_file.self) {
+                        let reason = endPtr.pointee.reason
+                        if reason == MPV_END_FILE_REASON_ERROR {
+                            Task { @MainActor [weak self] in
+                                self?.handleEndFileError()
+                            }
+                        }
+                    }
+
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    private func handlePropertyChange(name: String, doubleVal: Double?, flagVal: Bool?, intVal: Int64?) {
+        guard !isShuttingDown else { return }
+        switch name {
+        case "time-pos":
+            if let v = doubleVal, v.isFinite {
+                positionSeconds = isTranscoding ? (transcodeStartOffsetSec + v) : v
+            }
+        case "duration":
+            if let v = doubleVal, v.isFinite, v > 0 {
+                durationSeconds = v
+            }
+        case "pause":
+            if let v = flagVal {
+                isPaused = v
+            }
+        case "paused-for-cache":
+            if let v = flagVal {
+                isBuffering = v
+            }
+        case "track-list/count":
+            reloadTrackList()
+            applySubtitlePreferenceIfNeeded()
+        case "video-params/w":
+            if let v = intVal { videoWidth = Int(v) }
+        case "video-params/h":
+            if let v = intVal { videoHeight = Int(v) }
+        default:
+            break
+        }
+    }
+
+    private func handlePlaybackRestart() {
+        guard !isShuttingDown else { return }
+        isLoading = false
+        isBuffering = false
+
+        if usedResumeZeroReadahead, let mpv {
+            usedResumeZeroReadahead = false
+            let steady = PlaybackReadaheadPolicy.steadyStateReadaheadSecs(maxCacheEnabled: false)
+            mpv_set_property_string(mpv, "demuxer-readahead-secs", steady)
+        }
+
+        if !firstFrameReported {
+            firstFrameReported = true
+            let elapsed = max(0, ProcessInfo.processInfo.systemUptime - startupBeginTime)
+            NSLog("[Player] First frame itemId=%@ elapsed=%.2fs transcoding=%@", itemId, elapsed, isTranscoding ? "yes" : "no")
+            reportStartNonBlocking()
+            startPeriodicProgressTimer()
+        }
+    }
+
+    private func handleEndFileError() {
+        guard !isShuttingDown else { return }
+        if Http403RetryPolicy.shouldRetryAfterEndFileError(
+            lastUpstreamStatusCode: lastUpstreamStatusCode,
+            alreadyRetried: alreadyRetried403
+        ) {
+            alreadyRetried403 = true
+            lastUpstreamStatusCode = nil
+            NSLog("[Player] Upstream 403 detected for itemId=%@, retrying once with fresh PlaybackInfo", itemId)
+            Task {
+                await startPlayback(forceFresh: true, reason: .retry403)
+            }
+            return
+        }
+        isLoading = false
+        isBuffering = false
+        errorMessage = "播放出错，点击重试"
+    }
+
+    // MARK: - 轨道与默认字幕选择
+
+    private func reloadTrackList() {
+        guard let mpv else { return }
+        var count: Int64 = 0
+        guard mpv_get_property(mpv, "track-list/count", MPV_FORMAT_INT64, &count) >= 0, count > 0 else {
+            return
+        }
+        var audios: [TrackOption] = []
+        var subs: [TrackOption] = []
+        for idx in 0..<Int(count) {
+            let type = getMpvString("track-list/\(idx)/type") ?? ""
+            var trackId: Int64 = 0
+            mpv_get_property(mpv, "track-list/\(idx)/id", MPV_FORMAT_INT64, &trackId)
+            let title = getMpvString("track-list/\(idx)/title") ?? ""
+            let lang = getMpvString("track-list/\(idx)/lang")
+            let codec = getMpvString("track-list/\(idx)/codec")
+            var selFlag: Int32 = 0
+            mpv_get_property(mpv, "track-list/\(idx)/selected", MPV_FORMAT_FLAG, &selFlag)
+            var extFlag: Int32 = 0
+            mpv_get_property(mpv, "track-list/\(idx)/external", MPV_FORMAT_FLAG, &extFlag)
+
+            let opt = TrackOption(
+                id: Int(trackId),
+                title: title.isEmpty ? "轨道 #\(trackId)" : title,
+                language: lang,
+                isExternal: extFlag != 0,
+                isSelected: selFlag != 0,
+                codec: codec
+            )
+            if type == "audio" {
+                audios.append(opt)
+            } else if type == "sub" {
+                subs.append(opt)
+            }
+        }
+        audioTracks = audios
+        subtitleTracks = subs
+    }
+
+    private func applySubtitlePreferenceIfNeeded() {
+        guard !appliedDefaultSubtitle, !subtitleTracks.isEmpty, let mpv else { return }
+        appliedDefaultSubtitle = true
+        switch sessionStore.subtitlePreference {
+        case .off:
+            mpv_set_property_string(mpv, "sid", "no")
+        case .chinese:
+            if let preferred = SubtitleSelector.selectDefaultChineseSubtitle(subtitleTracks) {
+                mpv_set_property_string(mpv, "sid", String(preferred.id))
+            }
+        case .original:
+            break
+        }
+    }
+
+    // MARK: - 进度上报与后台暂停（§6.4）
+
+    private func currentReportRequest(paused: Bool) -> PlaybackReportRequest {
+        PlaybackReportRequest(
+            itemId: itemId,
+            mediaSourceId: activeMediaSourceId,
+            playSessionId: activePlaySessionId,
+            positionTicks: TimeTicks.secondsToTicks(positionSeconds),
+            isPaused: paused
+        )
+    }
+
+    private func reportStartNonBlocking() {
+        let report = currentReportRequest(paused: isPaused)
+        guard !report.mediaSourceId.isEmpty else { return }
+        let client = apiClient
+        Task.detached(priority: .utility) {
+            try? await client.reportPlaybackStart(report)
+        }
+    }
+
+    private func startPeriodicProgressTimer() {
+        progressTimerTask?.cancel()
+        progressTimerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard !Task.isCancelled, let self, !self.isShuttingDown else { return }
+                self.reportProgressIfAllowed(isEvent: false)
+            }
+        }
+    }
+
+    private func reportProgressIfAllowed(isEvent: Bool) {
+        guard firstFrameReported, !activeMediaSourceId.isEmpty else { return }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let allowed = isEvent ? progressPolicy.shouldReportEvent(nowMs: nowMs) : progressPolicy.shouldReportPeriodic(nowMs: nowMs)
+        guard allowed else { return }
+        let report = currentReportRequest(paused: isPaused)
+        let client = apiClient
+        Task.detached(priority: .utility) {
+            try? await client.reportPlaybackProgress(report)
+        }
+    }
+
+    private func handleEnterBackground() {
+        guard !isShuttingDown, !isPaused else { return }
+        setPaused(true)
+    }
+
+    // MARK: - Helpers
+
+    private func configureAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .moviePlayback, options: [])
+        try? session.setActive(true)
+    }
+
+    private func executeMpvCommand(_ args: [String]) {
+        guard let mpv else { return }
+        var cArgs: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
+        cArgs.append(nil)
+        defer {
+            for ptr in cArgs where ptr != nil {
+                free(ptr)
+            }
+        }
+        cArgs.withUnsafeMutableBufferPointer { buf in
+            let constPtr = UnsafeMutableRawPointer(buf.baseAddress)?.assumingMemoryBound(to: UnsafePointer<CChar>?.self)
+            _ = mpv_command(mpv, constPtr)
+        }
+    }
+
+    private func getMpvString(_ name: String) -> String? {
+        guard let mpv, let ptr = mpv_get_property_string(mpv, name) else { return nil }
+        defer { mpv_free(ptr) }
+        return String(cString: ptr)
+    }
+}

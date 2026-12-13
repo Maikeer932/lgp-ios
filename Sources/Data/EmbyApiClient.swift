@@ -413,6 +413,77 @@ final class EmbyApiClient: HomeDataSource, @unchecked Sendable {
         return resp.searchHints
     }
 
+    // --- 播放接口（PlaybackInfo / Playing / Progress / Stopped / ActiveEncodings / 外挂字幕） ---
+
+    func getPlaybackInfo(
+        userId: String,
+        itemId: String,
+        reason: PlaybackInfoReason = .startPlayback
+    ) async throws -> PlaybackInfoResponse {
+        requestCounter.recordPlaybackInfoReason(reason, serverId: activeServerId())
+        let body = PlaybackInfoRequestBody(
+            userId: userId,
+            maxStreamingBitrate: EmbyDeviceProfile.defaultOriginalBitrate,
+            autoOpenLiveStream: true,
+            deviceProfile: EmbyDeviceProfile.forMpv()
+        )
+        let urlStr = Self.buildURL("\(activeBaseUrl())/Items/\(itemId)/PlaybackInfo", query: [("UserId", userId)])
+        var req = try makeRequest(urlString: urlStr, method: "POST")
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try encoder.encode(body)
+        return try await executeJsonOnce(req, decodeAs: PlaybackInfoResponse.self)
+    }
+
+    func reportPlaybackStart(_ report: PlaybackReportRequest) async throws {
+        var req = try makeRequest(urlString: "\(activeBaseUrl())/Sessions/Playing", method: "POST")
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try encoder.encode(report)
+        _ = try await executeRawOnce(req)
+    }
+
+    func reportPlaybackProgress(_ report: PlaybackReportRequest) async throws {
+        var req = try makeRequest(urlString: "\(activeBaseUrl())/Sessions/Playing/Progress", method: "POST")
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try encoder.encode(report)
+        _ = try await executeRawOnce(req)
+    }
+
+    func reportPlaybackStopped(_ report: PlaybackReportRequest) async throws {
+        var req = try makeRequest(urlString: "\(activeBaseUrl())/Sessions/Playing/Stopped", method: "POST")
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try encoder.encode(report)
+        _ = try await executeRawOnce(req)
+    }
+
+    func stopActiveEncodings(playSessionId: String) async {
+        guard !playSessionId.isEmpty else { return }
+        let urlStr = Self.buildURL("\(activeBaseUrl())/Videos/ActiveEncodings", query: [
+            ("DeviceId", sessionStore.deviceId),
+            ("PlaySessionId", playSessionId),
+        ])
+        guard let req = try? makeRequest(urlString: urlStr, method: "DELETE") else { return }
+        _ = try? await executeRawOnce(req)
+    }
+
+    func downloadExternalSubtitle(urlString: String, localFileName: String) async -> URL? {
+        guard let req = try? makeRequest(urlString: urlString, method: "GET") else { return nil }
+        do {
+            let (data, response) = try await urlSession.data(for: req)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                return nil
+            }
+            let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+                .appendingPathComponent("lg_subtitles", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let safeName = localFileName.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
+            let fileURL = dir.appendingPathComponent(safeName)
+            try data.write(to: fileURL, options: .atomic)
+            return fileURL
+        } catch {
+            return nil
+        }
+    }
+
     // --- 画廊专属 /lgroom/me（缓存 1 天，绝不发给其他服务器） ---
 
     func refreshGalleryLine2Entitlement(force: Bool = false) async -> Bool? {
