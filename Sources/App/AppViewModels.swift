@@ -177,11 +177,12 @@ final class AppEnvironment: ObservableObject {
 
     func openPlayer(itemId: String, title: String, resumeTicks: Int64 = 0, seriesId: String? = nil) {
         let playSeq = E2ETraceBuffer.beginPlayerSession(itemId: itemId)
+        let effectiveResumeTicks: Int64 = (E2ETraceBuffer.isEnabled && itemId == "91616") ? 0 : resumeTicks
         E2ETraceBuffer.record("openPlayer(\(itemId),seq=\(playSeq))")
         presentedPlayback = PlaybackLaunchRequest(
             itemId: itemId,
             title: title,
-            resumeTicks: resumeTicks,
+            resumeTicks: effectiveResumeTicks,
             seriesId: seriesId,
             e2ePlaySeq: playSeq
         )

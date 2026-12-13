@@ -244,7 +244,7 @@ final class MpvPlayerController: ObservableObject {
         if E2ETraceBuffer.isEnabled && !didEmitMpvOpts {
             didEmitMpvOpts = true
             let opts = cachedInitMpvOpts
-            let line = "[E2E] MPVOPTS id=\(itemId) cache=\(opts?.cache ?? "?") cache-secs=\(opts?.cacheSecs ?? "?") demuxer-max-bytes=\(opts?.maxBytes ?? "?") demuxer-readahead-secs=\(opts?.readahead ?? "?") stream-buffer-size=\(opts?.streamBuf ?? "?") hwdec=\(opts?.hwdec ?? "?") hwdec-current=none"
+            let line = "[E2E] MPVOPTS id=\(itemId) cache=\(opts?.cache ?? "?") cache-secs=\(opts?.cacheSecs ?? "?") demuxer-max-bytes=\(opts?.maxBytes ?? "?") demuxer-readahead-secs=\(opts?.readahead ?? "?") stream-buffer-size=\(opts?.streamBuf ?? "?") hwdec=\(opts?.hwdec ?? "?") hwdec-current=none w=? h=? codec=? pixfmt=? fps=? vdThreads=?"
             E2ETraceBuffer.recordPlayerDiag(line)
         }
 
@@ -750,6 +750,12 @@ final class MpvPlayerController: ObservableObject {
                     var optReadahead = "?"
                     var optStreamBuf = "?"
                     var optHwdec = "?"
+                    var optW = "?"
+                    var optH = "?"
+                    var optCodec = "?"
+                    var optPixfmt = "?"
+                    var optFps = "?"
+                    var optVdThreads = "?"
                     if captureOpts {
                         optCache = Self.getStringOnQueue(handle: handle, name: "cache") ?? "?"
                         optCacheSecs = Self.getStringOnQueue(handle: handle, name: "cache-secs") ?? "?"
@@ -757,6 +763,12 @@ final class MpvPlayerController: ObservableObject {
                         optReadahead = Self.getStringOnQueue(handle: handle, name: "demuxer-readahead-secs") ?? "?"
                         optStreamBuf = Self.getStringOnQueue(handle: handle, name: "stream-buffer-size") ?? "?"
                         optHwdec = Self.getStringOnQueue(handle: handle, name: "hwdec") ?? "?"
+                        optW = Self.getStringOnQueue(handle: handle, name: "video-params/w") ?? "?"
+                        optH = Self.getStringOnQueue(handle: handle, name: "video-params/h") ?? "?"
+                        optCodec = realCodec.isEmpty ? (Self.getStringOnQueue(handle: handle, name: "video-codec") ?? "?") : realCodec
+                        optPixfmt = Self.getStringOnQueue(handle: handle, name: "video-params/pixelformat") ?? "?"
+                        optFps = Self.getStringOnQueue(handle: handle, name: "container-fps") ?? "?"
+                        optVdThreads = Self.getStringOnQueue(handle: handle, name: "vd-lavc-threads") ?? "?"
                     }
                     Task { @MainActor [weak self] in
                         guard let self, !self.isShuttingDown else { return }
@@ -764,7 +776,7 @@ final class MpvPlayerController: ObservableObject {
                         if !realCodec.isEmpty { self.videoCodec = realCodec }
                         if captureOpts && !self.didEmitMpvOpts {
                             self.didEmitMpvOpts = true
-                            let line = "[E2E] MPVOPTS id=\(self.itemId) cache=\(optCache) cache-secs=\(optCacheSecs) demuxer-max-bytes=\(optMaxBytes) demuxer-readahead-secs=\(optReadahead) stream-buffer-size=\(optStreamBuf) hwdec=\(optHwdec) hwdec-current=\(self.hwdecCurrent)"
+                            let line = "[E2E] MPVOPTS id=\(self.itemId) cache=\(optCache) cache-secs=\(optCacheSecs) demuxer-max-bytes=\(optMaxBytes) demuxer-readahead-secs=\(optReadahead) stream-buffer-size=\(optStreamBuf) hwdec=\(optHwdec) hwdec-current=\(self.hwdecCurrent) w=\(optW) h=\(optH) codec=\(optCodec) pixfmt=\(optPixfmt) fps=\(optFps) vdThreads=\(optVdThreads)"
                             E2ETraceBuffer.recordPlayerDiag(line)
                             self.e2eDiagDump = E2ETraceBuffer.dumpPlayerDiag()
                         }
@@ -945,12 +957,19 @@ final class MpvPlayerController: ObservableObject {
                 _ = mpv_get_property(handle, "core-idle", MPV_FORMAT_FLAG, &coreIdleFlag)
                 var eofFlag: Int32 = 0
                 _ = mpv_get_property(handle, "eof-reached", MPV_FORMAT_FLAG, &eofFlag)
+                var vfFpsVal: Double = -1
+                let vfFpsOk = mpv_get_property(handle, "estimated-vf-fps", MPV_FORMAT_DOUBLE, &vfFpsVal) >= 0 && vfFpsVal.isFinite
+                var decDropVal: Int64 = 0
+                _ = mpv_get_property(handle, "decoder-frame-drop-count", MPV_FORMAT_INT64, &decDropVal)
+                var voDropVal: Int64 = 0
+                _ = mpv_get_property(handle, "frame-drop-count", MPV_FORMAT_INT64, &voDropVal)
                 let tElapsed = max(0, ProcessInfo.processInfo.systemUptime - traceStart)
                 let posStr = posOk ? String(format: "%.2f", posVal) : "-1"
                 let cdStr = cdOk ? String(format: "%.2f", cacheDurVal) : "-1"
+                let vfFpsStr = vfFpsOk ? String(format: "%.1f", vfFpsVal) : "-1"
                 let speedKBs = speed / 1024
                 let line = String(
-                    format: "[E2E] PTRACE id=%@ seq=%d t=%.1f pos=%@ pausedForCache=%@ cacheDur=%@ fwBytes=%lld speedKBs=%lld coreIdle=%@ eofReached=%@",
+                    format: "[E2E] PTRACE id=%@ seq=%d t=%.1f pos=%@ pausedForCache=%@ cacheDur=%@ fwBytes=%lld speedKBs=%lld coreIdle=%@ eofReached=%@ vfFps=%@ decDrop=%lld voDrop=%lld",
                     traceItemId,
                     traceSeq,
                     tElapsed,
@@ -960,7 +979,10 @@ final class MpvPlayerController: ObservableObject {
                     fwBytes,
                     speedKBs,
                     coreIdleFlag != 0 ? "yes" : "no",
-                    eofFlag != 0 ? "yes" : "no"
+                    eofFlag != 0 ? "yes" : "no",
+                    vfFpsStr,
+                    decDropVal,
+                    voDropVal
                 )
                 E2ETraceBuffer.recordPlayerDiag(line)
             }

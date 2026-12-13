@@ -356,6 +356,17 @@ final class E2ESmokeTests: XCTestCase {
             usleep(400_000)
         }
         guard categoryAllBtn.waitForExistence(timeout: 8) else {
+            var seen = Set<String>()
+            var ids: [String] = []
+            for el in app.descendants(matching: .any).allElementsBoundByIndex {
+                let ident = el.identifier
+                if !ident.isEmpty && !seen.contains(ident) {
+                    seen.insert(ident)
+                    ids.append(ident)
+                    if ids.count >= 40 { break }
+                }
+            }
+            NSLog("[E2E] MISSING id=home_category_all_button visibleIds=%@", ids.joined(separator: ","))
             XCTFail("[E2E] 首页未找到分类「全部」入口 (home_category_all_button)")
             return
         }
