@@ -448,6 +448,8 @@ struct LgDetailExtendedPosterBackdrop: View {
     var isLandscapeCover: Bool = false
     var width: CGFloat = UIScreen.main.bounds.width
     var scrollOffsetY: CGFloat = 0
+    var rawScrollMinY: CGFloat = 0
+    var scrollCallbackCount: Int = 0
 
     private var extendedHeight: CGFloat {
         DetailLayoutPolicy.extendedPosterHeight(heroHeight: heroHeight, isLandscapeCover: isLandscapeCover)
@@ -497,7 +499,7 @@ struct LgDetailExtendedPosterBackdrop: View {
         .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
         .accessibilityIdentifier("detail_backdrop_layer")
-        .accessibilityValue(String(format: "%.1f", clampedTranslation))
+        .accessibilityValue(String(format: "t=%.1f;raw=%.1f;n=%d", clampedTranslation, rawScrollMinY, scrollCallbackCount))
         .ignoresSafeArea(edges: .top)
     }
 }

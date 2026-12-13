@@ -189,6 +189,7 @@ final class MpvPlayerController: ObservableObject {
         } else {
             guard let handle = mpv, !isShuttingDown else { return }
             let targetStr = String(format: "%.3f", clamped)
+            E2ETraceBuffer.beginSeekTrace(itemId: itemId, cmd: "seek,\(targetStr),absolute+keyframes")
             executeMpvCommandAsync(handle: handle, args: ["seek", targetStr, "absolute+keyframes"])
             reportProgressIfAllowed(isEvent: true)
         }
@@ -241,6 +242,7 @@ final class MpvPlayerController: ObservableObject {
             }
         }
 
+        E2ETraceBuffer.flushSeekTraceIfNeeded()
         if E2ETraceBuffer.isEnabled && !didEmitMpvOpts {
             didEmitMpvOpts = true
             let opts = cachedInitMpvOpts
@@ -548,14 +550,6 @@ final class MpvPlayerController: ObservableObject {
                     if let propPtr = event.data?.assumingMemoryBound(to: mpv_event_property.self) {
                         let prop = propPtr.pointee
                         let name = prop.name.map { String(cString: $0) } ?? ""
-                        let now = ProcessInfo.processInfo.systemUptime
-                        if name == "time-pos" {
-                            if (now - lastTimePosDispatch) < 0.45 { continue }
-                            lastTimePosDispatch = now
-                        } else if name == "demuxer-cache-duration" || name == "cache-speed" {
-                            if (now - lastCacheMetricsDispatch) < 0.50 { continue }
-                            lastCacheMetricsDispatch = now
-                        }
                         let fmt = prop.format
                         var doubleVal: Double? = nil
                         var flagVal: Bool? = nil
@@ -570,6 +564,23 @@ final class MpvPlayerController: ObservableObject {
                         } else if fmt == MPV_FORMAT_STRING, let sPtr = prop.data?.assumingMemoryBound(to: UnsafePointer<CChar>?.self).pointee {
                             stringVal = String(cString: sPtr)
                         }
+                        if E2ETraceBuffer.isEnabled {
+                            if name == "time-pos", let v = doubleVal, v.isFinite {
+                                E2ETraceBuffer.markSeekTimePos(v)
+                            } else if name == "cache-speed", let i = intVal {
+                                E2ETraceBuffer.markSeekNetActivity(speedBytes: i, cacheDur: nil)
+                            } else if name == "demuxer-cache-duration", let v = doubleVal, v.isFinite {
+                                E2ETraceBuffer.markSeekNetActivity(speedBytes: nil, cacheDur: v)
+                            }
+                        }
+                        let now = ProcessInfo.processInfo.systemUptime
+                        if name == "time-pos" {
+                            if (now - lastTimePosDispatch) < 0.45 { continue }
+                            lastTimePosDispatch = now
+                        } else if name == "demuxer-cache-duration" || name == "cache-speed" {
+                            if (now - lastCacheMetricsDispatch) < 0.50 { continue }
+                            lastCacheMetricsDispatch = now
+                        }
                         Task { @MainActor [weak self] in
                             self?.handlePropertyChange(
                                 name: name,
@@ -581,7 +592,14 @@ final class MpvPlayerController: ObservableObject {
                         }
                     }
 
+                case MPV_EVENT_SEEK:
+                    if E2ETraceBuffer.isEnabled {
+                        let hr = Self.getStringOnQueue(handle: handle, name: "hr-seek") ?? "?"
+                        E2ETraceBuffer.markSeekEvent(hrSeek: hr)
+                    }
+
                 case MPV_EVENT_PLAYBACK_RESTART:
+                    E2ETraceBuffer.markSeekRestart()
                     Task { @MainActor [weak self] in
                         self?.handlePlaybackRestart()
                     }

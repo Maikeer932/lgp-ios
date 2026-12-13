@@ -158,6 +158,8 @@ struct DetailScreenContent: View {
     @State private var overviewExpanded = false
     @State private var showMoreSheet = false
     @State private var scrollOffsetY: CGFloat = 0
+    @State private var lastRawScrollMinY: CGFloat = 0
+    @State private var scrollPrefCallbackCount: Int = 0
 
     private var metaLine2: String {
         var parts: [String] = []
@@ -185,7 +187,9 @@ struct DetailScreenContent: View {
                     heroHeight: heroHeight,
                     isLandscapeCover: isLandscapeHero,
                     width: screen.width,
-                    scrollOffsetY: scrollOffsetY
+                    scrollOffsetY: scrollOffsetY,
+                    rawScrollMinY: lastRawScrollMinY,
+                    scrollCallbackCount: scrollPrefCallbackCount
                 )
             }
 
@@ -260,6 +264,8 @@ struct DetailScreenContent: View {
                 }
             }
             .onPreferenceChange(LgScrollOffsetPreferenceKey.self) { minY in
+                lastRawScrollMinY = minY
+                scrollPrefCallbackCount += 1
                 let scrolled = max(0, -minY)
                 if abs(scrolled - scrollOffsetY) >= 0.5 {
                     scrollOffsetY = scrolled
@@ -277,6 +283,7 @@ struct DetailScreenContent: View {
                     useMaterial: false,
                     action: onBack
                 )
+                .accessibilityIdentifier("detail_back_button")
                 Spacer()
                 LgLiquidGlassIconButton(
                     systemName: "ellipsis",

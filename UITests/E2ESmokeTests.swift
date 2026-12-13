@@ -759,27 +759,53 @@ final class E2ESmokeTests: XCTestCase {
             if seqIdx == itemIds.count - 1 {
                 let backdrop = element(in: app, id: "detail_backdrop_layer")
                 if backdrop.waitForExistence(timeout: 5) {
-                    let readOffset: () -> Double = {
-                        if let raw = backdrop.value as? String, let v = Double(raw) {
-                            return v
+                    let readBackdropState: () -> (t: Double, raw: Double, n: Int) = {
+                        if let rawStr = backdrop.value as? String {
+                            if rawStr.contains("t=") {
+                                var tVal = Double(backdrop.frame.minY)
+                                var rawVal = 0.0
+                                var nVal = 0
+                                for part in rawStr.split(separator: ";") {
+                                    let kv = part.split(separator: "=", maxSplits: 1)
+                                    guard kv.count == 2 else { continue }
+                                    switch kv[0] {
+                                    case "t": tVal = Double(kv[1]) ?? tVal
+                                    case "raw": rawVal = Double(kv[1]) ?? rawVal
+                                    case "n": nVal = Int(kv[1]) ?? nVal
+                                    default: break
+                                    }
+                                }
+                                return (tVal, rawVal, nVal)
+                            }
+                            if let v = Double(rawStr) {
+                                return (v, 0.0, 0)
+                            }
                         }
-                        return Double(backdrop.frame.minY)
+                        return (Double(backdrop.frame.minY), 0.0, 0)
                     }
-                    let y0 = readOffset()
+                    let s0 = readBackdropState()
+                    let y0 = s0.t
                     let pullStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
                     let pullEnd = pullStart.withOffset(CGVector(dx: 0, dy: 200))
                     pullStart.press(forDuration: 0.05, thenDragTo: pullEnd, withVelocity: .slow, thenHoldForDuration: 0.2)
-                    let yPull = readOffset()
-                    let pullDownDelta = abs(yPull - y0)
+                    let sPull = readBackdropState()
+                    let pullDownDelta = abs(sPull.t - y0)
 
+                    let playY0 = playBtn.exists ? Double(playBtn.frame.minY) : -1.0
+                    let sBeforeUp = readBackdropState()
                     let scrollStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
                     let scrollEnd = scrollStart.withOffset(CGVector(dx: 0, dy: -300))
                     scrollStart.press(forDuration: 0.05, thenDragTo: scrollEnd)
                     usleep(500_000)
-                    let yUp = readOffset()
-                    let scrollUpDelta = y0 - yUp
+                    let sUp = readBackdropState()
+                    let playY1 = playBtn.exists ? Double(playBtn.frame.minY) : -1.0
+                    let scrollUpDelta = y0 - sUp.t
 
                     NSLog("[E2E] BACKDROP pullDownDelta=%.1f scrollUpDelta=%.1f", pullDownDelta, scrollUpDelta)
+                    NSLog(
+                        "[E2E] BACKDROP2 playY0=%.1f playY1=%.1f raw0=%.1f raw1=%.1f n0=%d n1=%d",
+                        playY0, playY1, sBeforeUp.raw, sUp.raw, sBeforeUp.n, sUp.n
+                    )
                     let prevContinue = continueAfterFailure
                     continueAfterFailure = true
                     XCTAssertLessThan(
@@ -819,15 +845,22 @@ final class E2ESmokeTests: XCTestCase {
         }
         dumpTraceAndHitches(app, tag: "after_playback_loop")
 
-        // A. 退出播放器后回到首页验证主界面宽度与底部导航栏位置（防横屏退出后排版错乱）
-        let backStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5))
-        let backEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
+        // A. 退出播放器后回到首页验证主界面宽度与底部导航栏位置（先点详情页返回按钮，若未到首页再点底栏首页按钮，不用左边缘滑动）
         let mainShell = element(in: app, id: "main_tab_shell_root")
         let bottomBar = element(in: app, id: "lg_bottom_bar_pill")
-        for _ in 0..<4 {
-            if mainShell.exists && bottomBar.exists { break }
-            backStart.press(forDuration: 0.05, thenDragTo: backEnd)
-            usleep(600_000)
+        let detailBackBtn = element(in: app, id: "detail_back_button")
+        if detailBackBtn.waitForExistence(timeout: 3) {
+            if detailBackBtn.isHittable {
+                detailBackBtn.tap()
+            } else {
+                detailBackBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            }
+        }
+        if !mainShell.waitForExistence(timeout: 5) {
+            let homeTab = element(in: app, id: "bottom_tab_home")
+            if homeTab.waitForExistence(timeout: 3) {
+                homeTab.tap()
+            }
         }
         if mainShell.waitForExistence(timeout: 5) && bottomBar.waitForExistence(timeout: 5) {
             let screenW = Int(app.frame.width.rounded())
@@ -850,6 +883,17 @@ final class E2ESmokeTests: XCTestCase {
                 "[E2E] 退出播放器后底部导航栏距底过大：barBottomGap=\(barBottomGap) > \(E2EThresholds.barBottomGapMaxPt)"
             )
         } else {
+            var seen = Set<String>()
+            var ids: [String] = []
+            for el in app.descendants(matching: .any).allElementsBoundByIndex {
+                let ident = el.identifier
+                if !ident.isEmpty && !seen.contains(ident) {
+                    seen.insert(ident)
+                    ids.append(ident)
+                    if ids.count >= 40 { break }
+                }
+            }
+            NSLog("[E2E] MISSING id=main_tab_shell_root visibleIds=%@", ids.joined(separator: ","))
             XCTFail("[E2E] 退出播放器后未能返回首页验证 LAYOUT")
         }
 

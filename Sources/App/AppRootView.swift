@@ -254,6 +254,24 @@ enum E2ETraceBuffer {
         }
     }
 
+    private struct SeekTraceSession {
+        let itemId: String
+        let cmd: String
+        let sentTime: TimeInterval
+        var seekEvt: Int = -1
+        var restartEvt: Int = -1
+        var firstAdvance: Int = -1
+        var newReqMs: Int = -1
+        var speedKBs: Int64 = 0
+        var hrSeek: String = "?"
+        var postRestartPos: Double? = nil
+        var emitted: Bool = false
+
+        func formatLine() -> String {
+            "[E2E] SEEKTRACE sent=0 seekEvt=\(seekEvt) restartEvt=\(restartEvt) firstAdvance=\(firstAdvance) newReqMs=\(newReqMs) speedKBs=\(speedKBs) hrSeek=\(hrSeek) cmd=\(cmd)"
+        }
+    }
+
     private static let lock = NSLock()
     static let isEnabled: Bool = CommandLine.arguments.contains("-e2e-reset")
     private static let t0: TimeInterval = ProcessInfo.processInfo.systemUptime
@@ -262,6 +280,7 @@ enum E2ETraceBuffer {
     private static var playerDiagLines: [String] = []
     private static var nextPlaySeq: Int = 0
     private static var stageSessions: [Int: StageSession] = [:]
+    private static var activeSeekTrace: SeekTraceSession? = nil
     private static var currentRouteLabel: String = "launch"
 
     static func setRoute(_ label: String) {
@@ -320,6 +339,101 @@ enum E2ETraceBuffer {
             appendPlayerDiagLocked(session.formatLine())
         }
         stageSessions[seq] = session
+        lock.unlock()
+    }
+
+    static func beginSeekTrace(itemId: String, cmd: String) {
+        guard isEnabled else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        if let old = activeSeekTrace, !old.emitted {
+            appendPlayerDiagLocked(old.formatLine())
+        }
+        activeSeekTrace = SeekTraceSession(itemId: itemId, cmd: cmd, sentTime: now)
+        lock.unlock()
+    }
+
+    static func markSeekEvent(hrSeek: String) {
+        guard isEnabled else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        if var s = activeSeekTrace, !s.emitted {
+            if s.seekEvt < 0 {
+                s.seekEvt = max(0, Int(((now - s.sentTime) * 1000.0).rounded()))
+            }
+            if !hrSeek.isEmpty { s.hrSeek = hrSeek }
+            activeSeekTrace = s
+        }
+        lock.unlock()
+    }
+
+    static func markSeekRestart() {
+        guard isEnabled else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        if var s = activeSeekTrace, !s.emitted, s.restartEvt < 0 {
+            s.restartEvt = max(0, Int(((now - s.sentTime) * 1000.0).rounded()))
+            s.postRestartPos = nil
+            activeSeekTrace = s
+        }
+        lock.unlock()
+    }
+
+    static func markSeekNetActivity(speedBytes: Int64?, cacheDur: Double?) {
+        guard isEnabled else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        if var s = activeSeekTrace, !s.emitted, s.seekEvt >= 0 {
+            if let sb = speedBytes, sb > 0 {
+                let kbs = sb / 1024
+                if s.newReqMs < 0 {
+                    s.newReqMs = max(0, Int(((now - s.sentTime) * 1000.0).rounded()))
+                }
+                s.speedKBs = kbs
+            } else if let cd = cacheDur, cd > 0.05, s.newReqMs < 0 {
+                s.newReqMs = max(0, Int(((now - s.sentTime) * 1000.0).rounded()))
+            }
+            activeSeekTrace = s
+        }
+        lock.unlock()
+    }
+
+    static func markSeekTimePos(_ pos: Double) {
+        guard isEnabled else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        if var s = activeSeekTrace, !s.emitted, s.restartEvt >= 0 {
+            if let p0 = s.postRestartPos {
+                if pos > p0 + 0.05 {
+                    s.firstAdvance = max(0, Int(((now - s.sentTime) * 1000.0).rounded()))
+                    s.emitted = true
+                    let line = s.formatLine()
+                    activeSeekTrace = s
+                    appendPlayerDiagLocked(line)
+                    lock.unlock()
+                    NSLog("%@", line)
+                    return
+                }
+            } else {
+                s.postRestartPos = pos
+                activeSeekTrace = s
+            }
+        }
+        lock.unlock()
+    }
+
+    static func flushSeekTraceIfNeeded() {
+        guard isEnabled else { return }
+        lock.lock()
+        if var s = activeSeekTrace, !s.emitted {
+            s.emitted = true
+            let line = s.formatLine()
+            activeSeekTrace = s
+            appendPlayerDiagLocked(line)
+            lock.unlock()
+            NSLog("%@", line)
+            return
+        }
         lock.unlock()
     }
 
