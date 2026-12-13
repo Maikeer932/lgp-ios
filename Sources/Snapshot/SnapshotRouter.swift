@@ -422,6 +422,7 @@ struct SnapshotTourRootView: View {
         ZStack(alignment: .topLeading) {
             SnapshotRouter.view(for: scene)
                 .id(scene.rawValue)
+                .environment(\.lgDecorativeMotionOverride, false)
                 .transaction { txn in
                     txn.animation = nil
                 }
