@@ -279,6 +279,41 @@ final class AppEnvironment: ObservableObject {
     }
 }
 
+// MARK: - M2-B 首页轮播选片规则（1:1 照搬安卓 HomeScreen.kt 546-640 & pickShowcaseTargetViews 1008）
+
+enum HomeShowcasePolicy {
+    /// 选库规则：画廊服只取名字含「剧情」或「LTX」且不以「115」开头的库；第三方服按 movies/tvshows/mixed/homevideos 顺序最多 4 个。
+    static func pickShowcaseTargetViews(views: [EmbyItem], isGallery: Bool) -> [EmbyItem] {
+        if isGallery {
+            return views.filter { v in
+                let name = v.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let lower = name.lowercased()
+                if lower.hasPrefix("115") { return false }
+                return name.contains("剧情") || lower.contains("ltx")
+            }
+        }
+        let priority = ["movies", "tvshows", "mixed", "homevideos"]
+        var picked: [EmbyItem] = []
+        var seen: Set<String> = []
+        for col in priority {
+            for v in views where (v.collectionType?.lowercased() ?? "") == col {
+                if seen.insert(v.id).inserted {
+                    picked.append(v)
+                    if picked.count >= 4 { return picked }
+                }
+            }
+        }
+        return picked
+    }
+
+    /// 只要竖版高清封面：必须有 Primary 图且 PrimaryImageAspectRatio 在 0.45...0.88 之间。
+    static func isPortraitHdCover(_ item: EmbyItem) -> Bool {
+        guard let tag = item.primaryImageTag, !tag.isEmpty else { return false }
+        guard let ar = item.primaryImageAspectRatio else { return false }
+        return ar >= 0.45 && ar <= 0.88
+    }
+}
+
 // MARK: - 首页 ViewModel（严格遵循 §5.3：冷启动前 2 行、滚到可见懒加载、30min 缓存、返回 0 请求、刷新不清空旧卡）
 
 @MainActor
@@ -291,6 +326,8 @@ final class HomeViewModel: ObservableObject {
     @Published var views: [EmbyItem] = []
     @Published var resumeItems: [EmbyItem] = []
     @Published var rowsByViewId: [String: [EmbyItem]] = [:]
+    @Published var showcaseItems: [EmbyItem] = []
+    @Published var showcaseBadges: [String: String] = [:]
     @Published var loadingRowIds: Set<String> = []
     @Published var movieCount: Int = 0
     @Published var seriesCount: Int = 0
@@ -314,6 +351,8 @@ final class HomeViewModel: ObservableObject {
         views = []
         resumeItems = []
         rowsByViewId = [:]
+        showcaseItems = []
+        showcaseBadges = [:]
         loadingRowIds = []
         movieCount = 0
         seriesCount = 0
@@ -346,6 +385,8 @@ final class HomeViewModel: ObservableObject {
             for (k, v) in cached.latestByViewId {
                 self.rowsByViewId[k] = v
             }
+            self.showcaseItems = cached.showcaseItems
+            self.showcaseBadges = cached.showcaseBadges
             self.movieCount = cached.movieCount
             self.seriesCount = cached.seriesCount
             self.totalLibraryCount = cached.movieCount + cached.seriesCount
@@ -377,6 +418,9 @@ final class HomeViewModel: ObservableObject {
             self.movieCount = counts.movieCount
             self.seriesCount = counts.seriesCount
             self.totalLibraryCount = counts.movieCount + counts.seriesCount
+            let showcase = await loadShowcase(userId: active.userId, views: visible.views, isGallery: active.isGallery)
+            self.showcaseItems = showcase.items
+            self.showcaseBadges = showcase.badges
             hasLoadedOnce = true
             isInitialLoading = false
 
@@ -386,6 +430,8 @@ final class HomeViewModel: ObservableObject {
                 resumeItems: self.resumeItems,
                 views: self.views,
                 latestByViewId: self.rowsByViewId,
+                showcaseItems: self.showcaseItems,
+                showcaseBadges: self.showcaseBadges,
                 movieCount: counts.movieCount,
                 seriesCount: counts.seriesCount
             )
@@ -422,6 +468,9 @@ final class HomeViewModel: ObservableObject {
             self.movieCount = counts.movieCount
             self.seriesCount = counts.seriesCount
             self.totalLibraryCount = counts.movieCount + counts.seriesCount
+            let showcase = await loadShowcase(userId: active.userId, views: visible.views, isGallery: active.isGallery)
+            self.showcaseItems = showcase.items
+            self.showcaseBadges = showcase.badges
             hasLoadedOnce = true
 
             let cacheData = HomeCacheData(
@@ -430,6 +479,8 @@ final class HomeViewModel: ObservableObject {
                 resumeItems: self.resumeItems,
                 views: self.views,
                 latestByViewId: self.rowsByViewId,
+                showcaseItems: self.showcaseItems,
+                showcaseBadges: self.showcaseBadges,
                 movieCount: counts.movieCount,
                 seriesCount: counts.seriesCount
             )
@@ -439,6 +490,67 @@ final class HomeViewModel: ObservableObject {
                 errorMessage = "刷新失败，请稍后再试"
             }
         }
+    }
+
+    private func loadShowcase(userId: String, views: [EmbyItem], isGallery: Bool) async -> (items: [EmbyItem], badges: [String: String]) {
+        let targetViews = HomeShowcasePolicy.pickShowcaseTargetViews(views: views, isGallery: isGallery)
+        guard !targetViews.isEmpty else { return ([], [:]) }
+
+        var candidateItems: [EmbyItem] = []
+        var badgeById: [String: String] = [:]
+        var seenIds: Set<String> = []
+
+        if isGallery {
+            let wives = Array((await apiClient.getGalleryWives()).prefix(3))
+            if !wives.isEmpty {
+                for wife in wives {
+                    for view in targetViews {
+                        if let fetched = try? await apiClient.getShowcaseItems(userId: userId, parentId: view.id, personName: wife, limit: 12) {
+                            for item in fetched where HomeShowcasePolicy.isPortraitHdCover(item) {
+                                if seenIds.insert(item.id).inserted {
+                                    candidateItems.append(item)
+                                    badgeById[item.id] = "♥ \(wife)"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 若没有老婆作品，回退到每个目标库 Random limit=14 的通用结果（同样严格过滤竖版高清封面）
+        if candidateItems.isEmpty {
+            let fallbackBadge = isGallery ? "女优精选" : "精选推荐"
+            for view in targetViews {
+                if let fetched = try? await apiClient.getShowcaseItems(userId: userId, parentId: view.id, personName: nil, limit: 14) {
+                    for item in fetched where HomeShowcasePolicy.isPortraitHdCover(item) {
+                        if seenIds.insert(item.id).inserted {
+                            candidateItems.append(item)
+                            badgeById[item.id] = fallbackBadge
+                        }
+                    }
+                }
+            }
+        }
+
+        let picked = Array(candidateItems.shuffled().prefix(12))
+        var finalBadges: [String: String] = [:]
+        for item in picked {
+            if let b = badgeById[item.id] {
+                finalBadges[item.id] = b
+            }
+        }
+
+        // 提前预加载前 2 张高清轮播封面
+        for item in picked.prefix(2) {
+            if let url = apiClient.primaryHdImageURL(for: item) {
+                Task.detached(priority: .utility) {
+                    _ = await LgImageCache.shared.loadImage(from: url)
+                }
+            }
+        }
+
+        return (picked, finalBadges)
     }
 
     func loadCategoryRowIfNeeded(view: EmbyItem) async {

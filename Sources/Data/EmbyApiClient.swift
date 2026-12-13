@@ -562,6 +562,13 @@ final class EmbyApiClient: HomeDataSource, @unchecked Sendable {
         return nil
     }
 
+    /// M2-B 首页轮播专用高清竖版 Primary 图（1:1 对齐安卓 primaryHdImageUrl：Primary + maxWidth=1080 + quality=90，绝不用缩略图或背景图）。
+    func primaryHdImageURL(for item: EmbyItem) -> URL? {
+        guard let tag = item.primaryImageTag, !tag.isEmpty else { return nil }
+        let base = activeBaseUrl().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return URL(string: "\(base)/Items/\(item.id)/Images/Primary?maxWidth=1080&quality=90&tag=\(tag)")
+    }
+
     func backdropImageURL(itemId: String, index: Int = 0, tag: String, maxWidth: Int = 1440, quality: Int = 85) -> URL? {
         guard !tag.isEmpty else { return nil }
         let bucket = PosterImageResolver.normalizeMaxWidth(maxWidth)

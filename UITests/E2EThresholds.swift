@@ -4,7 +4,8 @@ import Foundation
 /// 数值严格对照「iOS 能用版 M1：工作规矩 + 分步任务单」第三部分验收表。
 enum E2EThresholds {
     // MARK: - RESULT
-    static let coldRequestMax: Int = 8
+    /// Claude 12-14 M2-B 授权：原值 8 + 1（/lgroom/me）+ 3（画廊轮播目标库：剧情/LTX）= 12
+    static let coldRequestMax: Int = 12
     static let backCategoryDeltaExpected: Int = 0
     static let backHomeDeltaExpected: Int = 0
     static let latestMaxPerParentMax: Int = 1

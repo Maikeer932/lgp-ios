@@ -66,26 +66,18 @@ struct LiveHomeScreen: View {
             )
         }
 
-        // 精选展台：从已加载的前两行里挑有图的条目，不额外发接口
-        let showcaseItems: [HomeShowcaseItemUi] = {
-            var picks: [HomeShowcaseItemUi] = []
-            for view in vm.views.prefix(2) {
-                for item in (vm.rowsByViewId[view.id] ?? []).prefix(3) {
-                    if let url = env.apiClient.primaryImageURL(for: item, maxWidth: 720, preferThumb: true) {
-                        picks.append(HomeShowcaseItemUi(
-                            id: item.id,
-                            title: item.name,
-                            subtitle: item.productionYear.map(String.init) ?? view.name,
-                            badge: view.name,
-                            imageURL: url
-                        ))
-                    }
-                    if picks.count >= 5 { break }
-                }
-                if picks.count >= 5 { break }
-            }
-            return picks
-        }()
+        // M2-B 精选展台：严格使用 HomeViewModel 按安卓规则选出的竖版高清 Primary 图（maxWidth=1080, quality=90）
+        let showcaseItems: [HomeShowcaseItemUi] = vm.showcaseItems.compactMap { item in
+            guard let url = env.apiClient.primaryHdImageURL(for: item) else { return nil }
+            let defaultBadge = isGallery ? "女优精选" : "精选推荐"
+            return HomeShowcaseItemUi(
+                id: item.id,
+                title: item.name,
+                subtitle: item.productionYear.map(String.init) ?? "",
+                badge: vm.showcaseBadges[item.id] ?? defaultBadge,
+                imageURL: url
+            )
+        }
 
         let countsText = HomeLibraryCountFormatter.format(
             movieCount: vm.movieCount,
@@ -132,7 +124,8 @@ struct LiveHomeScreen: View {
                     onShowcaseClick: { entry in
                         if entry.isPerson {
                             env.navPath.append(.person(personId: entry.id, name: entry.title))
-                        } else if let item = vm.rowsByViewId.values.flatMap({ $0 }).first(where: { $0.id == entry.id }) {
+                        } else if let item = vm.showcaseItems.first(where: { $0.id == entry.id })
+                            ?? vm.rowsByViewId.values.flatMap({ $0 }).first(where: { $0.id == entry.id }) {
                             env.navigateToItem(item)
                         } else {
                             env.navPath.append(.detail(itemId: entry.id, preview: nil))
