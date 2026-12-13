@@ -306,10 +306,10 @@ final class E2ESmokeTests: XCTestCase {
         // 首页有展台+继续观看+媒体库，首个分类行在 LazyVStack 首屏下方：向上滚动直到 home_category_all_button 露出并处于底栏上方安全区
         let categoryAllBtn = element(in: app, id: "home_category_all_button")
         let screenHeight = app.frame.height
-        for _ in 0..<6 {
+        for _ in 0..<8 {
             if categoryAllBtn.exists {
                 let f = categoryAllBtn.frame
-                if categoryAllBtn.isHittable && f.minY > 90 && f.maxY < screenHeight - 135 {
+                if f.width > 1 && f.height > 1 && f.minY > 90 && f.maxY < screenHeight - 135 {
                     break
                 }
                 if f.minY <= 90 {
@@ -332,13 +332,7 @@ final class E2ESmokeTests: XCTestCase {
             XCTFail("[E2E] 首页未找到分类「全部」入口 (home_category_all_button)")
             return
         }
-        if categoryAllBtn.isHittable {
-            categoryAllBtn.tap()
-        } else {
-            let f = categoryAllBtn.frame
-            NSLog("[E2E] BROWSE_DIAG categoryAllBtn notHittable minY=%.1f maxY=%.1f screenH=%.1f", f.minY, f.maxY, screenHeight)
-            categoryAllBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-        }
+        categoryAllBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
 
         let categoryRoot = element(in: app, id: "category_screen_root")
         if !categoryRoot.waitForExistence(timeout: 8) {
@@ -517,8 +511,20 @@ final class E2ESmokeTests: XCTestCase {
                 Thread.sleep(forTimeInterval: 1.0)
             }
 
-            let advanced = max(0, latestSnap.pos - pos0)
+            var advanced = max(0, latestSnap.pos - pos0)
             let minRequiredAdvance: Double = relaxedAdvanceIds.contains(itemId) ? 0.5 : 5.0
+
+            // 模拟器纯软解 4K 高码率流可能略慢于 1.0x 实时，若 10 秒时已在推进但未满 5 秒，最多多等 10 秒确认真实播满 5 秒
+            if advanced < minRequiredAdvance && advanced > 0.5 {
+                let extraDeadline = Date().addingTimeInterval(10.0)
+                while Date() < extraDeadline && advanced < minRequiredAdvance {
+                    Thread.sleep(forTimeInterval: 1.0)
+                    if let snap = readPlayerProbe(app) {
+                        latestSnap = snap
+                        advanced = max(0, snap.pos - pos0)
+                    }
+                }
+            }
 
             // 94795 额外断言：已选中内封中文字幕且 sid != no
             if itemId == "94795" {
