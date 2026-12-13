@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -64,32 +65,48 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
         let anchor = UIViewController()
         anchor.view.backgroundColor = .clear
         anchor.view.isUserInteractionEnabled = false
+        context.coordinator.anchorVC = anchor
         return anchor
     }
 
     func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
+        context.coordinator.anchorVC = uiViewController
         context.coordinator.sync(request: env.presentedPlayback, from: uiViewController)
     }
 
     @MainActor
     final class Coordinator {
         private weak var env: AppEnvironment?
+        weak var anchorVC: UIViewController?
+        private var cancellable: AnyCancellable?
         private var presentedRequestId: UUID? = nil
         private var presentedPlaySeq: Int = 0
         private weak var presentedVC: UIViewController? = nil
+        private var isPresenting: Bool = false
         private var isDismissing: Bool = false
         private var pendingRequest: PlaybackLaunchRequest? = nil
+        private var retryCount: Int = 0
+        private var retryWorkItem: DispatchWorkItem? = nil
 
         init(env: AppEnvironment) {
             self.env = env
+            self.cancellable = env.$presentedPlayback
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] request in
+                    Task { @MainActor [weak self] in
+                        guard let self, let anchor = self.anchorVC else { return }
+                        self.sync(request: request, from: anchor)
+                    }
+                }
         }
 
         func sync(request: PlaybackLaunchRequest?, from anchor: UIViewController) {
-            if request != nil || presentedVC != nil || isDismissing {
-                E2ETraceBuffer.record("sync(req=\(request?.itemId ?? "nil"),dis=\(isDismissing ? 1 : 0),vc=\(presentedVC != nil ? 1 : 0))")
+            anchorVC = anchor
+            if request != nil || presentedVC != nil || isDismissing || isPresenting {
+                E2ETraceBuffer.record("sync(req=\(request?.itemId ?? "nil"),dis=\(isDismissing ? 1 : 0),pres=\(isPresenting ? 1 : 0),vc=\(presentedVC != nil ? 1 : 0))")
             }
             if let request {
-                if presentedRequestId == request.id, presentedVC != nil {
+                if presentedRequestId == request.id, (presentedVC != nil || isPresenting) {
                     return
                 }
                 if isDismissing {
@@ -98,6 +115,7 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
                     return
                 }
                 if let existing = presentedVC {
+                    cancelRetry()
                     isDismissing = true
                     pendingRequest = request
                     E2ETraceBuffer.record("sync.replaceExisting(\(request.itemId))")
@@ -105,20 +123,67 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
                         guard let self else { return }
                         E2ETraceBuffer.record("replaceDismissDone")
                         self.isDismissing = false
+                        self.isPresenting = false
                         self.presentedVC = nil
                         self.presentedRequestId = nil
                         if let next = self.pendingRequest {
                             self.pendingRequest = nil
-                            self.present(request: next, from: anchor)
+                            self.present(request: next, from: self.anchorVC ?? anchor)
                         }
                     }
                     return
                 }
                 present(request: request, from: anchor)
             } else {
+                cancelRetry()
                 pendingRequest = nil
                 dismissIfNeeded(from: anchor)
             }
+        }
+
+        private func cancelRetry() {
+            retryWorkItem?.cancel()
+            retryWorkItem = nil
+            retryCount = 0
+        }
+
+        private func scheduleRetry(request: PlaybackLaunchRequest, reason: String, from anchor: UIViewController) {
+            retryWorkItem?.cancel()
+            retryWorkItem = nil
+            if pendingRequest?.id != request.id {
+                retryCount = 0
+            }
+            pendingRequest = request
+            retryCount += 1
+            if retryCount > 5 {
+                let failReason = reason
+                cancelRetry()
+                pendingRequest = nil
+                E2ETraceBuffer.record("presentFail(\(failReason))")
+                E2ETraceBuffer.recordPlayerDiag("[E2E] PRESENT_FAIL reason=\(failReason)")
+                env?.presentedPlayback = nil
+                showPresentFailureAlert(from: anchor)
+                return
+            }
+            let item = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    guard let pending = self.pendingRequest, pending.id == request.id, !self.isDismissing else { return }
+                    let targetAnchor = self.anchorVC ?? anchor
+                    self.present(request: pending, from: targetAnchor)
+                }
+            }
+            retryWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: item)
+        }
+
+        private func showPresentFailureAlert(from anchor: UIViewController) {
+            guard let host = topMostViewController(startingFrom: anchor), host.presentedViewController == nil else {
+                return
+            }
+            let alert = UIAlertController(title: "提示", message: "播放器打开失败", preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "确定", style: .default))
+            host.present(alert, animated: true)
         }
 
         private func requestWindowOrientation(_ mask: UIInterfaceOrientationMask, on vc: UIViewController?) {
@@ -131,20 +196,27 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
         }
 
         private func present(request: PlaybackLaunchRequest, from anchor: UIViewController) {
+            if presentedRequestId == request.id, (presentedVC != nil || isPresenting) {
+                return
+            }
             guard let env else {
                 E2ETraceBuffer.record("presentSkip.noEnv(\(request.itemId))")
                 return
             }
             guard let host = topMostViewController(startingFrom: anchor) else {
                 E2ETraceBuffer.record("presentSkip.noHost(\(request.itemId))")
+                scheduleRetry(request: request, reason: "noHost", from: anchor)
                 return
             }
             if host.presentedViewController != nil {
                 E2ETraceBuffer.record("presentSkip.hostBusy(\(request.itemId))")
-                pendingRequest = request
+                scheduleRetry(request: request, reason: "hostBusy", from: anchor)
                 return
             }
 
+            cancelRetry()
+            pendingRequest = nil
+            isPresenting = true
             presentedRequestId = request.id
             presentedPlaySeq = request.e2ePlaySeq
             LgOrientationManager.allowedOrientations = .landscape
@@ -167,9 +239,11 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
             let playSeq = request.e2ePlaySeq
             E2ETraceBuffer.record("presentStart(\(request.itemId))")
             host.present(vc, animated: true) { [weak self] in
+                guard let self else { return }
+                self.isPresenting = false
                 E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .presentDone)
                 E2ETraceBuffer.record("presentDone(\(request.itemId))")
-                self?.requestWindowOrientation(.landscapeRight, on: vc)
+                self.requestWindowOrientation(.landscapeRight, on: vc)
             }
         }
 
@@ -182,6 +256,7 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
             let closingSeq = presentedPlaySeq
             E2ETraceBuffer.record("dismissStart")
             isDismissing = true
+            isPresenting = false
             LgOrientationManager.allowedOrientations = .portrait
             let presenter = vc.presentingViewController ?? anchor
             // 先主动请求 windowScene 转回竖屏，再 dismiss，防止主界面沿用横屏宽度错乱
@@ -204,14 +279,23 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
                     E2ETraceBuffer.record("dismissFinished(pend=\(self.pendingRequest != nil ? 1 : 0))")
                     if let next = self.pendingRequest {
                         self.pendingRequest = nil
-                        self.present(request: next, from: anchor)
+                        self.present(request: next, from: self.anchorVC ?? anchor)
                     }
                 }
             }
         }
 
         private func topMostViewController(startingFrom vc: UIViewController) -> UIViewController? {
-            var current: UIViewController? = vc.view.window?.rootViewController ?? vc
+            let rootFromAnchor = vc.view.window?.rootViewController
+            let rootFromScene = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap { $0.windows }
+                .first(where: { $0.isKeyWindow })?.rootViewController
+                ?? UIApplication.shared.connectedScenes
+                    .compactMap { $0 as? UIWindowScene }
+                    .flatMap { $0.windows }
+                    .first?.rootViewController
+            var current: UIViewController? = rootFromAnchor ?? rootFromScene
             while let presented = current?.presentedViewController {
                 if presented.isBeingDismissed { break }
                 current = presented
