@@ -128,4 +128,10 @@ final class PlaybackCoreTests: XCTestCase {
         XCTAssertEqual(headers.first, expectedLine)
         XCTAssertTrue(headers.first?.contains("Device=\"iPhone17,1\"") == true)
     }
+
+    func testMpvQuitAndDestroyReducesActiveInstanceCountToZero() {
+        let before = MpvLifecycleTracker.activeCount
+        XCTAssertTrue(MpvLifecycleTracker.testQuitLifecycleRoundTrip(), "mpv quit 应在 3 秒内触发 MPV_EVENT_SHUTDOWN 并完成销毁")
+        XCTAssertEqual(MpvLifecycleTracker.activeCount, before, "销毁后全局存活 mpv 实例计数必须恢复原值")
+    }
 }

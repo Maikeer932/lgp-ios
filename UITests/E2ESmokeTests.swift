@@ -64,6 +64,7 @@ final class E2ESmokeTests: XCTestCase {
         let max1m: Int
         let latestDistinct: Int
         let latestMaxPerParent: Int
+        let activeMpv: Int
         let path: String
     }
 
@@ -81,13 +82,14 @@ final class E2ESmokeTests: XCTestCase {
         let probe = element(in: app, id: "lg_e2e_diag_probe")
         guard probe.waitForExistence(timeout: 8) else {
             XCTFail("[E2E] 无法读取请求计数探针（步骤：\(step)）")
-            return DiagnosticsSnapshot(total: -1, max1m: -1, latestDistinct: -1, latestMaxPerParent: -1, path: "probe_missing")
+            return DiagnosticsSnapshot(total: -1, max1m: -1, latestDistinct: -1, latestMaxPerParent: -1, activeMpv: -1, path: "probe_missing")
         }
         let raw = (probe.value as? String) ?? probe.label
         var total = -1
         var max1m = -1
         var latestDistinct = -1
         var latestMaxPerParent = -1
+        var activeMpv = -1
         var worstPath = ""
         for part in raw.split(separator: ";") {
             let kv = part.split(separator: "=", maxSplits: 1)
@@ -97,11 +99,12 @@ final class E2ESmokeTests: XCTestCase {
             case "max1m": max1m = Int(kv[1]) ?? -1
             case "latestDistinct": latestDistinct = Int(kv[1]) ?? -1
             case "latestMaxPerParent": latestMaxPerParent = Int(kv[1]) ?? -1
+            case "activeMpv": activeMpv = Int(kv[1]) ?? -1
             case "path": worstPath = String(kv[1])
             default: break
             }
         }
-        if total < 0 || max1m < 0 || latestDistinct < 0 || latestMaxPerParent < 0 {
+        if total < 0 || max1m < 0 || latestDistinct < 0 || latestMaxPerParent < 0 || activeMpv < 0 {
             XCTFail("[E2E] 请求计数探针格式无效（步骤：\(step)）")
         }
         return DiagnosticsSnapshot(
@@ -109,6 +112,7 @@ final class E2ESmokeTests: XCTestCase {
             max1m: max1m,
             latestDistinct: latestDistinct,
             latestMaxPerParent: latestMaxPerParent,
+            activeMpv: activeMpv,
             path: worstPath
         )
     }
@@ -427,16 +431,36 @@ final class E2ESmokeTests: XCTestCase {
                 app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5))
                     .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)))
             }
-            sleep(2)
+            // 退出播放页 3 秒后断言存活 mpv 实例数为 0
+            sleep(3)
+            let diagAfterExit3s = requireDiagnostics(app, step: "after_exit_3s_\(itemId)")
+            XCTAssertEqual(
+                diagAfterExit3s.activeMpv,
+                0,
+                "[E2E] PLAY id=\(itemId) 退出播放页 3 秒后仍有存活 mpv 实例：activeMpv=\(diagAfterExit3s.activeMpv)"
+            )
+
+            // 再观察 5 秒确认无残留 mpv 实例且无新增接口请求
+            sleep(5)
+            let diagAfterExit8s = requireDiagnostics(app, step: "after_exit_8s_\(itemId)")
+            XCTAssertEqual(
+                diagAfterExit8s.activeMpv,
+                0,
+                "[E2E] PLAY id=\(itemId) 退出播放页 8 秒后仍有存活 mpv 实例：activeMpv=\(diagAfterExit8s.activeMpv)"
+            )
+            XCTAssertEqual(
+                diagAfterExit8s.total,
+                diagAfterExit3s.total,
+                "[E2E] PLAY id=\(itemId) 退出播放页 3-8 秒内出现意外新增请求：\(diagAfterExit8s.total - diagAfterExit3s.total)"
+            )
 
             if isFullSuite && itemId == "93715" {
-                let diagAfter5m = requireDiagnostics(app, step: "after_play_5m")
-                play5mDelta = diagAfter5m.total - diagBeforePlay.total
+                play5mDelta = diagAfterExit3s.total - diagBeforePlay.total
                 NSLog("[E2E] RESULT PLAY5M id=93715 play5mDelta=%d", play5mDelta)
                 XCTAssertLessThanOrEqual(play5mDelta, 18, "[E2E] 详情->播放5分钟->返回 新增接口请求超标：\(play5mDelta) > 18")
             }
 
-            NSLog("[E2E] PLAY id=%@ startup=%.2f advanced=%.2f result=PASS err=none", itemId, firstSnap.startup, advanced)
+            NSLog("[E2E] PLAY id=%@ startup=%.2f advanced=%.2f activeMpvAfterExit=%d result=PASS err=none", itemId, firstSnap.startup, advanced, diagAfterExit8s.activeMpv)
 
             // 每部测完登出，避免设备堆积
             performBestEffortLogout(app)

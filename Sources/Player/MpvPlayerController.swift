@@ -95,6 +95,10 @@ final class MpvPlayerController: ObservableObject {
         if let backgroundObserver {
             NotificationCenter.default.removeObserver(backgroundObserver)
         }
+        if let handle = mpv {
+            mpv = nil
+            Self.sendQuitCommand(to: handle)
+        }
     }
 
     func attachLayerAndStart(_ layer: CAMetalLayer) {
@@ -199,11 +203,21 @@ final class MpvPlayerController: ObservableObject {
 
         if let handle = mpv {
             mpv = nil
-            mpv_wakeup(handle)
-            mpvQueue.async {
-                mpv_terminate_destroy(handle)
-            }
+            // 发 quit 命令唤醒并终止事件循环，由事件循环线程收到 MPV_EVENT_SHUTDOWN 后自行 mpv_terminate_destroy
+            Self.sendQuitCommand(to: handle)
         }
+    }
+
+    private static func sendQuitCommand(to handle: OpaquePointer) {
+        var cArgs: [UnsafeMutablePointer<CChar>?] = [strdup("quit"), nil]
+        defer {
+            if let p = cArgs[0] { free(p) }
+        }
+        cArgs.withUnsafeMutableBufferPointer { buf in
+            let constPtr = UnsafeMutableRawPointer(buf.baseAddress)?.assumingMemoryBound(to: UnsafePointer<CChar>?.self)
+            _ = mpv_command_async(handle, 0, constPtr)
+        }
+        mpv_wakeup(handle)
     }
 
     // MARK: - 起播流程（§6.1）
@@ -332,6 +346,7 @@ final class MpvPlayerController: ObservableObject {
             errorMessage = "播放器内核初始化失败"
             return
         }
+        MpvLifecycleTracker.increment()
 
         // §6.3 通用性能与缓存参数
         mpv_set_option_string(handle, "profile", "fast")
@@ -386,6 +401,7 @@ final class MpvPlayerController: ObservableObject {
         let initStatus = mpv_initialize(handle)
         if initStatus < 0 {
             mpv_terminate_destroy(handle)
+            MpvLifecycleTracker.decrement()
             isLoading = false
             errorMessage = "播放器内核启动失败 (\(initStatus))"
             return
@@ -492,6 +508,10 @@ final class MpvPlayerController: ObservableObject {
                     break
                 }
             }
+            // 事件循环退出后在同一线程安全销毁 mpv 实例（不与 mpv_wait_event 并发）
+            mpv_terminate_destroy(handle)
+            MpvLifecycleTracker.decrement()
+            NSLog("[Player] mpv destroyed cleanly, activeMpv=%d", MpvLifecycleTracker.activeCount)
         }
     }
 
@@ -723,6 +743,62 @@ final class MpvPlayerController: ObservableObject {
         guard let mpv, let ptr = mpv_get_property_string(mpv, name) else { return nil }
         defer { mpv_free(ptr) }
         return String(cString: ptr)
+    }
+}
+
+/// 全局存活 libmpv 实例计数器（线程安全，用于验证退出播放页后无后台拉流泄漏）。
+enum MpvLifecycleTracker {
+    private static let lock = NSLock()
+    private static var count: Int = 0
+
+    static var activeCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+
+    static func increment() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+
+    static func decrement() {
+        lock.lock()
+        count = max(0, count - 1)
+        lock.unlock()
+    }
+
+    /// 供单元测试验证：创建 mpv、在后台线程跑 mpv_wait_event、发 quit、同一线程 mpv_terminate_destroy 后 activeCount 归零。
+    static func testQuitLifecycleRoundTrip() -> Bool {
+        guard let handle = mpv_create() else { return false }
+        increment()
+        guard mpv_initialize(handle) >= 0 else {
+            mpv_terminate_destroy(handle)
+            decrement()
+            return false
+        }
+        let sem = DispatchSemaphore(value: 0)
+        let q = DispatchQueue(label: "com.liuguang.player.mpv.testquit")
+        q.async {
+            while true {
+                guard let ev = mpv_wait_event(handle, 0.25) else { continue }
+                if ev.pointee.event_id == MPV_EVENT_SHUTDOWN {
+                    break
+                }
+            }
+            mpv_terminate_destroy(handle)
+            decrement()
+            sem.signal()
+        }
+        var cArgs: [UnsafeMutablePointer<CChar>?] = [strdup("quit"), nil]
+        cArgs.withUnsafeMutableBufferPointer { buf in
+            let ptr = UnsafeMutableRawPointer(buf.baseAddress)?.assumingMemoryBound(to: UnsafePointer<CChar>?.self)
+            _ = mpv_command_async(handle, 0, ptr)
+        }
+        if let p = cArgs[0] { free(p) }
+        mpv_wakeup(handle)
+        return sem.wait(timeout: .now() + 3.0) == .success
     }
 }
 

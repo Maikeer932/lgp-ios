@@ -195,14 +195,15 @@ struct AppRootView: View {
 /// 仅在 -e2e-reset 下挂载的只读请求计数探针，供 E2ESmokeTests 在任意页面读取实时请求数。
 private struct E2EDiagnosticsProbeView: View {
     @ObservedObject var env: AppEnvironment
-    @State private var probeValue: String = "total=0;max1m=0;latestDistinct=0;latestMaxPerParent=0;path="
+    @State private var probeValue: String = "total=0;max1m=0;latestDistinct=0;latestMaxPerParent=0;activeMpv=0;path="
 
     private func refreshProbe() {
         let sid = env.apiClient.activeServerId()
         let total = env.requestCounter.totalApiCount(serverId: sid)
         let worst = env.requestCounter.maxRequestsInOneMinute(serverId: sid)
         let latest = env.requestCounter.latestParentIdStats(serverId: sid)
-        probeValue = "total=\(total);max1m=\(worst.count);latestDistinct=\(latest.distinctCount);latestMaxPerParent=\(latest.maxPerParent);path=\(worst.path)"
+        let activeMpv = MpvLifecycleTracker.activeCount
+        probeValue = "total=\(total);max1m=\(worst.count);latestDistinct=\(latest.distinctCount);latestMaxPerParent=\(latest.maxPerParent);activeMpv=\(activeMpv);path=\(worst.path)"
     }
 
     var body: some View {
