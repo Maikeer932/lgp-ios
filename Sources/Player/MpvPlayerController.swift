@@ -33,6 +33,7 @@ final class MpvPlayerController: ObservableObject {
     @Published var activeSubtitleId: String = "no"
     @Published var isChineseSubtitleSelected: Bool = false
     @Published var errorMessage: String? = nil
+    @Published var e2eDiagDump: String = ""
 
     var probeStateString: String {
         if errorMessage != nil { return "error" }
@@ -47,6 +48,11 @@ final class MpvPlayerController: ObservableObject {
     let title: String
     let initialResumeTicks: Int64
     let isJoiningWatchRoom: Bool
+    let e2ePlaySeq: Int
+
+    private var ptraceCount: Int = 0
+    private var didEmitMpvOpts: Bool = false
+    private var cachedInitMpvOpts: (cache: String, cacheSecs: String, maxBytes: String, readahead: String, streamBuf: String, hwdec: String)? = nil
 
     private var mpv: OpaquePointer?
     /// 事件循环专用队列（独占 while true mpv_wait_event）
@@ -91,7 +97,8 @@ final class MpvPlayerController: ObservableObject {
         itemId: String,
         title: String,
         resumeTicks: Int64 = 0,
-        isJoiningWatchRoom: Bool = false
+        isJoiningWatchRoom: Bool = false,
+        e2ePlaySeq: Int = 0
     ) {
         self.apiClient = apiClient
         self.sessionStore = sessionStore
@@ -99,6 +106,7 @@ final class MpvPlayerController: ObservableObject {
         self.title = title
         self.initialResumeTicks = resumeTicks
         self.isJoiningWatchRoom = isJoiningWatchRoom
+        self.e2ePlaySeq = e2ePlaySeq
 
         backgroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willResignActiveNotification,
@@ -233,10 +241,19 @@ final class MpvPlayerController: ObservableObject {
             }
         }
 
+        if E2ETraceBuffer.isEnabled && !didEmitMpvOpts {
+            didEmitMpvOpts = true
+            let opts = cachedInitMpvOpts
+            let line = "[E2E] MPVOPTS id=\(itemId) cache=\(opts?.cache ?? "?") cache-secs=\(opts?.cacheSecs ?? "?") demuxer-max-bytes=\(opts?.maxBytes ?? "?") demuxer-readahead-secs=\(opts?.readahead ?? "?") stream-buffer-size=\(opts?.streamBuf ?? "?") hwdec=\(opts?.hwdec ?? "?") hwdec-current=none"
+            E2ETraceBuffer.recordPlayerDiag(line)
+        }
+
         if let handle = mpv {
             mpv = nil
+            let playSeq = e2ePlaySeq
             mpvCommandQueue.async {
                 Self.sendQuitCommand(to: handle)
+                E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .quitSent)
             }
         }
     }
@@ -317,6 +334,7 @@ final class MpvPlayerController: ObservableObject {
             if let handle = mpv {
                 let authHeader = sessionStore.currentAuthHeader()
                 let mpvStartSec = resolved.isTranscoding ? 0 : startSec
+                let playSeq = e2ePlaySeq
                 mpvCommandQueue.async {
                     Self.assertNotMainThread("startPlayback_configure")
                     Self.setStringAsyncOnQueue(handle: handle, name: "demuxer-readahead-secs", value: initialReadahead)
@@ -325,6 +343,7 @@ final class MpvPlayerController: ObservableObject {
                     let startStr = mpvStartSec > 0 ? String(format: "%.3f", mpvStartSec) : "none"
                     Self.setStringAsyncOnQueue(handle: handle, name: "start", value: startStr)
                     Self.executeCommandAsyncOnQueue(handle: handle, args: ["loadfile", resolved.url, "replace"])
+                    E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .loadfileSent)
                 }
             }
 
@@ -381,6 +400,7 @@ final class MpvPlayerController: ObservableObject {
     // MARK: - libmpv 后台初始化与事件循环（§6.3 & 问题 A/C/D）
 
     private func initMpvAsyncAndRunLoop(wid: Int64, decodeMode: DecodeModeOption, caPath: String?) {
+        let playSeq = e2ePlaySeq
         mpvQueue.async { [weak self] in
             Self.assertNotMainThread("mpv_create/initialize")
             guard let self else { return }
@@ -455,6 +475,7 @@ final class MpvPlayerController: ObservableObject {
                 }
                 return
             }
+            E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .mpvCreated)
 
             // 问题 C：读回真正生效的缓存参数并打进日志
             let effMaxBytes = Self.getStringOnQueue(handle: handle, name: "demuxer-max-bytes") ?? "?"
@@ -463,6 +484,19 @@ final class MpvPlayerController: ObservableObject {
             let effCacheSecs = Self.getStringOnQueue(handle: handle, name: "cache-secs") ?? "?"
             let effBackBytes = Self.getStringOnQueue(handle: handle, name: "demuxer-max-back-bytes") ?? "?"
             let effStreamBuf = Self.getStringOnQueue(handle: handle, name: "stream-buffer-size") ?? "?"
+            let effHwdecInit = Self.getStringOnQueue(handle: handle, name: "hwdec") ?? "?"
+            if E2ETraceBuffer.isEnabled {
+                Task { @MainActor [weak self] in
+                    self?.cachedInitMpvOpts = (
+                        cache: effCache,
+                        cacheSecs: effCacheSecs,
+                        maxBytes: effMaxBytes,
+                        readahead: effReadahead,
+                        streamBuf: effStreamBuf,
+                        hwdec: effHwdecInit
+                    )
+                }
+            }
             NSLog(
                 "[Player] mpv_opts demuxer-max-bytes=%@ demuxer-readahead-secs=%@ cache=%@ cache-secs=%@ demuxer-max-back-bytes=%@ stream-buffer-size=%@",
                 effMaxBytes, effReadahead, effCache, effCacheSecs, effBackBytes, effStreamBuf
@@ -601,6 +635,7 @@ final class MpvPlayerController: ObservableObject {
             // 事件循环退出后在同一线程安全销毁 mpv 实例（不与 mpv_wait_event 并发）
             mpv_terminate_destroy(handle)
             MpvLifecycleTracker.decrement()
+            E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .destroyed)
             let remain = MpvLifecycleTracker.activeCount
             E2ETraceBuffer.record("mpv.destroyDone(active=\(remain))")
             NSLog("[Player] mpv destroyed cleanly, activeMpv=%d", remain)
@@ -699,18 +734,40 @@ final class MpvPlayerController: ObservableObject {
         if !firstFrameReported {
             firstFrameReported = true
             playbackRestarted = true
+            E2ETraceBuffer.markPlayerStage(seq: e2ePlaySeq, stage: .firstFrame)
             let elapsed = max(0, ProcessInfo.processInfo.systemUptime - startupBeginTime)
             startupElapsedSeconds = elapsed
             // 主动在 mpvCommandQueue 上读回真实 hwdec-current 与 video-codec，不依赖初始默认值
             if let handle = mpv {
+                let captureOpts = E2ETraceBuffer.isEnabled && !didEmitMpvOpts
                 mpvCommandQueue.async { [weak self] in
                     Self.assertNotMainThread("read_hwdec_current_on_restart")
                     let realHwdec = Self.getStringOnQueue(handle: handle, name: "hwdec-current") ?? ""
                     let realCodec = Self.getStringOnQueue(handle: handle, name: "video-codec") ?? ""
+                    var optCache = "?"
+                    var optCacheSecs = "?"
+                    var optMaxBytes = "?"
+                    var optReadahead = "?"
+                    var optStreamBuf = "?"
+                    var optHwdec = "?"
+                    if captureOpts {
+                        optCache = Self.getStringOnQueue(handle: handle, name: "cache") ?? "?"
+                        optCacheSecs = Self.getStringOnQueue(handle: handle, name: "cache-secs") ?? "?"
+                        optMaxBytes = Self.getStringOnQueue(handle: handle, name: "demuxer-max-bytes") ?? "?"
+                        optReadahead = Self.getStringOnQueue(handle: handle, name: "demuxer-readahead-secs") ?? "?"
+                        optStreamBuf = Self.getStringOnQueue(handle: handle, name: "stream-buffer-size") ?? "?"
+                        optHwdec = Self.getStringOnQueue(handle: handle, name: "hwdec") ?? "?"
+                    }
                     Task { @MainActor [weak self] in
                         guard let self, !self.isShuttingDown else { return }
                         self.hwdecCurrent = realHwdec.isEmpty ? "no" : realHwdec
                         if !realCodec.isEmpty { self.videoCodec = realCodec }
+                        if captureOpts && !self.didEmitMpvOpts {
+                            self.didEmitMpvOpts = true
+                            let line = "[E2E] MPVOPTS id=\(self.itemId) cache=\(optCache) cache-secs=\(optCacheSecs) demuxer-max-bytes=\(optMaxBytes) demuxer-readahead-secs=\(optReadahead) stream-buffer-size=\(optStreamBuf) hwdec=\(optHwdec) hwdec-current=\(self.hwdecCurrent)"
+                            E2ETraceBuffer.recordPlayerDiag(line)
+                            self.e2eDiagDump = E2ETraceBuffer.dumpPlayerDiag()
+                        }
                         NSLog(
                             "[Player] 起播 %.2f 秒 itemId=%@ transcoding=%@ hwdec=%@ codec=%@ res=%dx%d drops=%d/%d",
                             elapsed, self.itemId, self.isTranscoding ? "yes" : "no", self.hwdecCurrent, self.videoCodec, self.videoWidth, self.videoHeight, self.frameDropCount, self.decoderFrameDropCount
@@ -864,12 +921,49 @@ final class MpvPlayerController: ObservableObject {
     /// 每秒在 mpvCommandQueue 采样一次 cache-speed 与 demuxer-cache-state/fw-bytes，精确统计 downloadedMB。
     private func sampleDownloadStatsAsync() {
         guard let handle = mpv, !isShuttingDown else { return }
+        let shouldPTrace = E2ETraceBuffer.isEnabled && ptraceCount < 20
+        if shouldPTrace {
+            ptraceCount += 1
+        }
+        let traceItemId = itemId
+        let traceSeq = e2ePlaySeq
+        let traceStart = startupBeginTime
         mpvCommandQueue.async { [weak self] in
             Self.assertNotMainThread("sampleDownloadStats")
             var speed: Int64 = 0
             _ = mpv_get_property(handle, "cache-speed", MPV_FORMAT_INT64, &speed)
             var fwBytes: Int64 = 0
             _ = mpv_get_property(handle, "demuxer-cache-state/fw-bytes", MPV_FORMAT_INT64, &fwBytes)
+            if shouldPTrace {
+                var posVal: Double = -1
+                let posOk = mpv_get_property(handle, "time-pos", MPV_FORMAT_DOUBLE, &posVal) >= 0 && posVal.isFinite
+                var pfcFlag: Int32 = 0
+                _ = mpv_get_property(handle, "paused-for-cache", MPV_FORMAT_FLAG, &pfcFlag)
+                var cacheDurVal: Double = -1
+                let cdOk = mpv_get_property(handle, "demuxer-cache-duration", MPV_FORMAT_DOUBLE, &cacheDurVal) >= 0 && cacheDurVal.isFinite
+                var coreIdleFlag: Int32 = 0
+                _ = mpv_get_property(handle, "core-idle", MPV_FORMAT_FLAG, &coreIdleFlag)
+                var eofFlag: Int32 = 0
+                _ = mpv_get_property(handle, "eof-reached", MPV_FORMAT_FLAG, &eofFlag)
+                let tElapsed = max(0, ProcessInfo.processInfo.systemUptime - traceStart)
+                let posStr = posOk ? String(format: "%.2f", posVal) : "-1"
+                let cdStr = cdOk ? String(format: "%.2f", cacheDurVal) : "-1"
+                let speedKBs = speed / 1024
+                let line = String(
+                    format: "[E2E] PTRACE id=%@ seq=%d t=%.1f pos=%@ pausedForCache=%@ cacheDur=%@ fwBytes=%lld speedKBs=%lld coreIdle=%@ eofReached=%@",
+                    traceItemId,
+                    traceSeq,
+                    tElapsed,
+                    posStr,
+                    pfcFlag != 0 ? "yes" : "no",
+                    cdStr,
+                    fwBytes,
+                    speedKBs,
+                    coreIdleFlag != 0 ? "yes" : "no",
+                    eofFlag != 0 ? "yes" : "no"
+                )
+                E2ETraceBuffer.recordPlayerDiag(line)
+            }
             Task { @MainActor [weak self] in
                 guard let self, !self.isShuttingDown else { return }
                 let now = ProcessInfo.processInfo.systemUptime
@@ -881,6 +975,9 @@ final class MpvPlayerController: ObservableObject {
                 }
                 let effectiveBytes = max(self.accumulatedDownloadedBytes, Double(max(0, fwBytes)))
                 self.downloadedMB = effectiveBytes / (1024.0 * 1024.0)
+                if shouldPTrace {
+                    self.e2eDiagDump = E2ETraceBuffer.dumpPlayerDiag()
+                }
             }
         }
     }

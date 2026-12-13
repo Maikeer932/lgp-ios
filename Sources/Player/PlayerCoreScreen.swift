@@ -16,6 +16,7 @@ struct PlayerCoreScreen: View {
         itemId: String,
         title: String,
         resumeTicks: Int64 = 0,
+        e2ePlaySeq: Int = 0,
         onBack: @escaping (_ lastPositionSeconds: Double) -> Void
     ) {
         _controller = StateObject(
@@ -24,7 +25,8 @@ struct PlayerCoreScreen: View {
                 sessionStore: sessionStore,
                 itemId: itemId,
                 title: title,
-                resumeTicks: resumeTicks
+                resumeTicks: resumeTicks,
+                e2ePlaySeq: e2ePlaySeq
             )
         )
         self.onBack = onBack
@@ -204,6 +206,13 @@ struct PlayerCoreScreen: View {
                     .accessibilityElement(children: .ignore)
                     .accessibilityIdentifier("lg_e2e_player_probe")
                     .accessibilityValue(probe)
+                Text("pd")
+                    .font(.system(size: 1))
+                    .opacity(0.01)
+                    .allowsHitTesting(false)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityIdentifier("lg_e2e_player_pdiag_probe")
+                    .accessibilityValue(controller.e2eDiagDump)
             }
         }
         .statusBarHidden(true)
@@ -213,6 +222,7 @@ struct PlayerCoreScreen: View {
     }
 
     private func exitPlayer() {
+        E2ETraceBuffer.markPlayerStage(seq: controller.e2ePlaySeq, stage: .backTap)
         let lastPos = controller.positionSeconds
         controller.shutdown()
         onBack(lastPos)

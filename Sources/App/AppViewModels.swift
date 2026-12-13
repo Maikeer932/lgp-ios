@@ -176,16 +176,21 @@ final class AppEnvironment: ObservableObject {
     }
 
     func openPlayer(itemId: String, title: String, resumeTicks: Int64 = 0, seriesId: String? = nil) {
-        E2ETraceBuffer.record("openPlayer(\(itemId))")
+        let playSeq = E2ETraceBuffer.beginPlayerSession(itemId: itemId)
+        E2ETraceBuffer.record("openPlayer(\(itemId),seq=\(playSeq))")
         presentedPlayback = PlaybackLaunchRequest(
             itemId: itemId,
             title: title,
             resumeTicks: resumeTicks,
-            seriesId: seriesId
+            seriesId: seriesId,
+            e2ePlaySeq: playSeq
         )
     }
 
     func dismissPlayer(itemId: String? = nil, lastPositionSeconds: Double? = nil) {
+        if let seq = presentedPlayback?.e2ePlaySeq, seq > 0 {
+            E2ETraceBuffer.markPlayerStage(seq: seq, stage: .backTap)
+        }
         E2ETraceBuffer.record("dismissPlayer(\(itemId ?? "nil"))")
         if let itemId, let secs = lastPositionSeconds, secs > 0 {
             let key = "\(apiClient.activeServerId())::\(itemId)"

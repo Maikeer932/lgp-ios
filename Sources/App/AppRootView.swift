@@ -224,11 +224,44 @@ enum E2ECategoryDiagTracker {
 
 /// 仅在 -e2e-reset 下启用的线程安全事件环形缓冲区（只记时间戳与安全标签，绝不记片名/URL/令牌），供 UITest 探针读取。
 enum E2ETraceBuffer {
+    enum PlayerStage {
+        case presentDone
+        case mpvCreated
+        case loadfileSent
+        case firstFrame
+        case backTap
+        case quitSent
+        case destroyed
+        case dismissDone
+    }
+
+    private struct StageSession {
+        let itemId: String
+        let seq: Int
+        let tapTime: TimeInterval
+        var presentDone: Int = -1
+        var mpvCreated: Int = -1
+        var loadfileSent: Int = -1
+        var firstFrame: Int = -1
+        var backTap: Int = -1
+        var quitSent: Int = -1
+        var destroyed: Int = -1
+        var dismissDone: Int = -1
+        var emitted: Bool = false
+
+        func formatLine() -> String {
+            "[E2E] PSTAGE id=\(itemId) seq=\(seq) tap=0 presentDone=\(presentDone) mpvCreated=\(mpvCreated) loadfileSent=\(loadfileSent) firstFrame=\(firstFrame) backTap=\(backTap) quitSent=\(quitSent) destroyed=\(destroyed) dismissDone=\(dismissDone)"
+        }
+    }
+
     private static let lock = NSLock()
-    private static let isEnabled: Bool = CommandLine.arguments.contains("-e2e-reset")
+    static let isEnabled: Bool = CommandLine.arguments.contains("-e2e-reset")
     private static let t0: TimeInterval = ProcessInfo.processInfo.systemUptime
     private static var entries: [String] = []
     private static var hitchEntries: [String] = []
+    private static var playerDiagLines: [String] = []
+    private static var nextPlaySeq: Int = 0
+    private static var stageSessions: [Int: StageSession] = [:]
     private static var currentRouteLabel: String = "launch"
 
     static func setRoute(_ label: String) {
@@ -236,6 +269,84 @@ enum E2ETraceBuffer {
         lock.lock()
         currentRouteLabel = label
         lock.unlock()
+    }
+
+    static func beginPlayerSession(itemId: String) -> Int {
+        guard isEnabled else { return 0 }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        // 若上一个 session 尚未输出 PSTAGE，先落盘兜底
+        for (oldSeq, var old) in stageSessions where !old.emitted {
+            old.emitted = true
+            stageSessions[oldSeq] = old
+            appendPlayerDiagLocked(old.formatLine())
+        }
+        nextPlaySeq += 1
+        let seq = nextPlaySeq
+        stageSessions[seq] = StageSession(itemId: itemId, seq: seq, tapTime: now)
+        lock.unlock()
+        return seq
+    }
+
+    static func markPlayerStage(seq: Int, stage: PlayerStage) {
+        guard isEnabled, seq > 0 else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        guard var session = stageSessions[seq] else {
+            lock.unlock()
+            return
+        }
+        let ms = max(0, Int(((now - session.tapTime) * 1000.0).rounded()))
+        switch stage {
+        case .presentDone:
+            if session.presentDone < 0 { session.presentDone = ms }
+        case .mpvCreated:
+            if session.mpvCreated < 0 { session.mpvCreated = ms }
+        case .loadfileSent:
+            if session.loadfileSent < 0 { session.loadfileSent = ms }
+        case .firstFrame:
+            if session.firstFrame < 0 { session.firstFrame = ms }
+        case .backTap:
+            if session.backTap < 0 { session.backTap = ms }
+        case .quitSent:
+            if session.quitSent < 0 { session.quitSent = ms }
+        case .destroyed:
+            if session.destroyed < 0 { session.destroyed = ms }
+        case .dismissDone:
+            if session.dismissDone < 0 { session.dismissDone = ms }
+        }
+        if !session.emitted && session.destroyed >= 0 && session.dismissDone >= 0 {
+            session.emitted = true
+            appendPlayerDiagLocked(session.formatLine())
+        }
+        stageSessions[seq] = session
+        lock.unlock()
+    }
+
+    static func recordPlayerDiag(_ line: String) {
+        guard isEnabled else { return }
+        NSLog("%@", line)
+        lock.lock()
+        appendPlayerDiagLocked(line)
+        lock.unlock()
+    }
+
+    private static func appendPlayerDiagLocked(_ line: String) {
+        playerDiagLines.append(line)
+        if playerDiagLines.count > 200 {
+            playerDiagLines.removeFirst(playerDiagLines.count - 200)
+        }
+    }
+
+    static func dumpPlayerDiag() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        var out = playerDiagLines
+        let pending = stageSessions.values.filter { !$0.emitted }.sorted { $0.seq < $1.seq }
+        for s in pending {
+            out.append(s.formatLine())
+        }
+        return out.joined(separator: "\n")
     }
 
     static func record(_ event: String) {
@@ -336,6 +447,7 @@ private struct E2EDiagnosticsProbeView: View {
     @State private var probeValue: String = "total=0;max1m=0;latestDistinct=0;latestMaxPerParent=0;activeMpv=0;hitches=0;worstMs=0;frames=0;catCount=-1;catPath=none;path="
     @State private var traceValue: String = ""
     @State private var hitchValue: String = ""
+    @State private var pdiagValue: String = ""
 
     private func currentRouteLabel() -> String {
         if env.presentedPlayback != nil { return "player" }
@@ -368,6 +480,7 @@ private struct E2EDiagnosticsProbeView: View {
         probeValue = "total=\(total);max1m=\(worst.count);latestDistinct=\(latest.distinctCount);latestMaxPerParent=\(latest.maxPerParent);activeMpv=\(activeMpv);hitches=\(frameStats.hitches);worstMs=\(frameStats.worstMs);frames=\(frameStats.frames);catCount=\(cat.count);catPath=\(cat.path);path=\(worst.path)"
         traceValue = E2ETraceBuffer.dumpTraces()
         hitchValue = E2ETraceBuffer.dumpHitches()
+        pdiagValue = E2ETraceBuffer.dumpPlayerDiag()
     }
 
     var body: some View {
@@ -393,6 +506,13 @@ private struct E2EDiagnosticsProbeView: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityIdentifier("lg_e2e_hitch_probe")
                 .accessibilityValue(hitchValue)
+            Text("p")
+                .font(.system(size: 1))
+                .opacity(0.01)
+                .allowsHitTesting(false)
+                .accessibilityElement(children: .ignore)
+                .accessibilityIdentifier("lg_e2e_pdiag_probe")
+                .accessibilityValue(pdiagValue)
             Spacer()
             Button(action: {
                 env.advanceE2EDetailQueue()

@@ -75,6 +75,7 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
     final class Coordinator {
         private weak var env: AppEnvironment?
         private var presentedRequestId: UUID? = nil
+        private var presentedPlaySeq: Int = 0
         private weak var presentedVC: UIViewController? = nil
         private var isDismissing: Bool = false
         private var pendingRequest: PlaybackLaunchRequest? = nil
@@ -145,6 +146,7 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
             }
 
             presentedRequestId = request.id
+            presentedPlaySeq = request.e2ePlaySeq
             LgOrientationManager.allowedOrientations = .landscape
 
             let playerView = PlayerCoreScreen(
@@ -153,6 +155,7 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
                 itemId: request.itemId,
                 title: request.title,
                 resumeTicks: request.resumeTicks,
+                e2ePlaySeq: request.e2ePlaySeq,
                 onBack: { [weak env] lastPositionSeconds in
                     env?.dismissPlayer(itemId: request.itemId, lastPositionSeconds: lastPositionSeconds)
                 }
@@ -161,8 +164,10 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
             vc.view.backgroundColor = .black
             presentedVC = vc
 
+            let playSeq = request.e2ePlaySeq
             E2ETraceBuffer.record("presentStart(\(request.itemId))")
             host.present(vc, animated: true) { [weak self] in
+                E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .presentDone)
                 E2ETraceBuffer.record("presentDone(\(request.itemId))")
                 self?.requestWindowOrientation(.landscapeRight, on: vc)
             }
@@ -174,6 +179,7 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
                 requestWindowOrientation(.portrait, on: anchor.view.window?.rootViewController ?? anchor)
                 return
             }
+            let closingSeq = presentedPlaySeq
             E2ETraceBuffer.record("dismissStart")
             isDismissing = true
             LgOrientationManager.allowedOrientations = .portrait
@@ -193,6 +199,8 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
                     self.isDismissing = false
                     self.presentedVC = nil
                     self.presentedRequestId = nil
+                    self.presentedPlaySeq = 0
+                    E2ETraceBuffer.markPlayerStage(seq: closingSeq, stage: .dismissDone)
                     E2ETraceBuffer.record("dismissFinished(pend=\(self.pendingRequest != nil ? 1 : 0))")
                     if let next = self.pendingRequest {
                         self.pendingRequest = nil
