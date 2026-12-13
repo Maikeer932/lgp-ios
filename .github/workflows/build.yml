@@ -70,6 +70,32 @@ jobs:
           echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
           echo "App version: $APP_VERSION"
 
+      - name: Cache SwiftPM packages and DerivedData
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            ${{ runner.temp }}/SimDerivedData
+            ${{ runner.temp }}/DerivedData/SourcePackages
+          key: ${{ runner.os }}-ios-spm-dd-${{ hashFiles('project.yml', '**/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-ios-spm-dd-
+
+      - name: Fast compile check (build-for-testing without booting Simulator)
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          xcodebuild build-for-testing \
+            -project LiuguangPlayer.xcodeproj \
+            -scheme LiuguangPlayerAllTests \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/SimDerivedData" \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/xcodebuild_test.log"
+          test "${PIPESTATUS[0]}" -eq 0
+          T1=$(date +%s)
+          echo "[TIMING] build-for-testing=$((T1 - T0))s"
+
       - name: Boot iOS Simulator, run unit tests, and optionally capture UI screenshots
         run: |
           set -euo pipefail
@@ -108,18 +134,7 @@ jobs:
             --wifiBars 3 \
             --cellularBars 4 || true
 
-          T0=$(date +%s)
-          xcodebuild build-for-testing \
-            -project LiuguangPlayer.xcodeproj \
-            -scheme LiuguangPlayerAllTests \
-            -configuration Debug \
-            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
-            -derivedDataPath "$RUNNER_TEMP/SimDerivedData" \
-            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/xcodebuild_test.log"
-          test "${PIPESTATUS[0]}" -eq 0
           T1=$(date +%s)
-          echo "[TIMING] build-for-testing=$((T1 - T0))s"
-
           xcodebuild test-without-building \
             -project LiuguangPlayer.xcodeproj \
             -scheme LiuguangPlayerAllTests \

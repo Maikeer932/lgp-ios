@@ -142,7 +142,7 @@ struct ServerAvatarBadge: View {
             if let raw = iconUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
                !raw.isEmpty,
                let url = URL(string: raw) {
-                LgCachedImage(url: url, contentMode: .fill, placeholderColor: .clear)
+                LgCachedImage(url: url, contentMode: .fill)
             }
         }
         .frame(width: size, height: size)

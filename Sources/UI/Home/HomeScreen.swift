@@ -271,7 +271,7 @@ struct HomeScreenContent: View {
                     ZStack {
                         current.placeholderColor
                         if let url = current.imageURL {
-                            LgCachedImage(url: url, contentMode: .fill, placeholderColor: current.placeholderColor)
+                            LgCachedImage(url: url, contentMode: .fill)
                         }
                     }
                     .id(current.id)

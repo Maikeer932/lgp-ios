@@ -460,7 +460,7 @@ struct LgDetailExtendedPosterBackdrop: View {
                 Color.clear
                     .frame(width: width, height: extendedHeight)
                     .overlay {
-                        LgCachedImage(url: posterURL, contentMode: .fill, alignment: .top, placeholderColor: .clear)
+                        LgCachedImage(url: posterURL, contentMode: .fill, alignment: .top)
                     }
                     .clipped()
                     .mask {

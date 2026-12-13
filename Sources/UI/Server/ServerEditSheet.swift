@@ -542,7 +542,7 @@ struct ServerIconPickerSheetContent: View {
                                 ZStack {
                                     Circle().fill(Color.white.opacity(0.08))
                                     if let url = URL(string: item.url) {
-                                        LgCachedImage(url: url, contentMode: .fill, placeholderColor: .clear)
+                                        LgCachedImage(url: url, contentMode: .fill)
                                     }
                                 }
                                 .frame(width: 48, height: 48)
