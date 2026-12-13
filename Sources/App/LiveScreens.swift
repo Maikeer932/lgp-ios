@@ -44,7 +44,7 @@ struct LiveHomeScreen: View {
 
         let categoryRows: [HomeCategoryRowUi] = vm.views.map { view in
             let rawItems = vm.rowsByViewId[view.id] ?? []
-            let isLandscape = ItemCardLayoutPolicy.shouldUseLandscape(rawItems)
+            let isLandscape = CardLayoutPolicy.shouldUseLandscape(rawItems)
             let cards: [HomePosterCardUi] = rawItems.map { item in
                 let yearStr = item.productionYear.map(String.init) ?? ""
                 let ratingStr: String? = (item.communityRating ?? 0) > 0 ? String(format: "%.1f", item.communityRating!) : nil
@@ -122,7 +122,7 @@ struct LiveHomeScreen: View {
                     onLibraryClick: { lib in
                         let mode = CategoryListMode.fromCollectionType(lib.collectionType)
                         let sample = vm.rowsByViewId[lib.id] ?? []
-                        let isLand = ItemCardLayoutPolicy.shouldUseLandscape(sample)
+                        let isLand = CardLayoutPolicy.shouldUseLandscape(sample)
                         env.navPath.append(.category(viewId: lib.id, title: lib.name, listMode: mode, initialLandscape: isLand))
                     },
                     onResumeClick: { card in
@@ -190,7 +190,7 @@ struct LiveAllLibrariesScreen: View {
             onLibraryClick: { lib in
                 let mode = CategoryListMode.fromCollectionType(lib.collectionType)
                 let sample = homeVM.rowsByViewId[lib.id] ?? []
-                let isLand = ItemCardLayoutPolicy.shouldUseLandscape(sample)
+                let isLand = CardLayoutPolicy.shouldUseLandscape(sample)
                 env.navPath.append(.category(viewId: lib.id, title: lib.name, listMode: mode, initialLandscape: isLand))
             }
         )
@@ -262,7 +262,7 @@ struct LiveSearchScreen: View {
         }
         SearchScreen(
             initialQuery: vm.query,
-            recentQueries: vm.recentQueries,
+            recentSearches: vm.recentQueries,
             results: resultCards,
             onQueryChange: { newText in vm.onQueryChanged(newText) },
             onClearRecent: { vm.clearHistory() },
@@ -355,10 +355,9 @@ struct LivePersonDetailScreen: View {
         }
         PersonDetailScreen(
             personName: vm.personName,
-            totalCountText: vm.items.isEmpty ? nil : "共 \(vm.items.count) 部作品",
-            items: cards,
+            works: cards,
             onBack: { env.pop() },
-            onItemClick: { card in
+            onWorkClick: { card in
                 if let item = vm.items.first(where: { $0.id == card.id }) {
                     env.navigateToItem(item)
                 }
@@ -436,14 +435,15 @@ struct LiveDetailScreen: View {
         // 导演排最前，其余演职员紧随
         let castList: [DetailCastUi] = {
             guard let people = item?.people else { return [] }
-            let directors = people.filter { $0.type.caseInsensitiveCompare("Director") == .orderedSame }
-            let others = people.filter { $0.type.caseInsensitiveCompare("Director") != .orderedSame }
+            let directors = people.filter { $0.type?.caseInsensitiveCompare("Director") == .orderedSame }
+            let others = people.filter { $0.type?.caseInsensitiveCompare("Director") != .orderedSame }
             return (directors + others).prefix(20).map { p in
-                let isDir = p.type.caseInsensitiveCompare("Director") == .orderedSame
+                let isDir = p.type?.caseInsensitiveCompare("Director") == .orderedSame
+                let roleStr = p.role ?? ""
                 return DetailCastUi(
                     id: p.id,
                     name: p.name,
-                    role: isDir ? "导演" : (p.role.isEmpty ? "演员" : p.role),
+                    role: isDir ? "导演" : (roleStr.isEmpty ? "演员" : roleStr),
                     isDirector: isDir,
                     imageURL: env.apiClient.imageURL(itemId: p.id, maxWidth: 180, imageType: "Primary", tag: p.primaryImageTag),
                     placeholderColor: LgColors.placeholderTone(forKey: p.id)
@@ -833,7 +833,7 @@ struct PlayerPlaceholderScreen: View {
             VStack(spacing: 14) {
                 Image(systemName: "play.rectangle.fill")
                     .font(.system(size: 48))
-                    .foregroundColor(LgColors.accent)
+                    .foregroundColor(.white)
                 Text(title)
                     .lgTextStyle(LgType.sectionTitle)
                     .foregroundColor(.white)

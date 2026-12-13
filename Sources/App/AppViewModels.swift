@@ -68,7 +68,7 @@ final class AppEnvironment: ObservableObject {
         if selectedTab == tab {
             scrollToTopToken[tab, default: 0] += 1
         } else {
-            withAnimation(LgMotion.tabCrossfade) {
+            withAnimation(LgMotion.fadeFast) {
                 selectedTab = tab
             }
         }
