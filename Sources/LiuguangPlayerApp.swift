@@ -4,10 +4,14 @@ import SwiftUI
 @main
 struct LiuguangPlayerApp: App {
     private let snapshotScene: SnapshotScene?
+    private let isSnapshotTour: Bool
     @StateObject private var appEnv: AppEnvironment
 
     init() {
-        let scene = SnapshotRouter.resolveLaunchScene()
+        let tourMode = CommandLine.arguments.contains("-ui-snapshot-tour")
+            || ProcessInfo.processInfo.environment["LG_UI_SNAPSHOT_TOUR"] == "1"
+        self.isSnapshotTour = tourMode
+        let scene = tourMode ? nil : SnapshotRouter.resolveLaunchScene()
         self.snapshotScene = scene
         let resetForE2E = CommandLine.arguments.contains("-e2e-reset")
             || ProcessInfo.processInfo.environment["LG_E2E_RESET"] == "1"
@@ -16,7 +20,7 @@ struct LiuguangPlayerApp: App {
         #if DEBUG
         let shouldProbeMpv = true
         #else
-        let shouldProbeMpv = (scene != nil)
+        let shouldProbeMpv = (scene != nil || tourMode)
         #endif
 
         if shouldProbeMpv {
@@ -28,7 +32,9 @@ struct LiuguangPlayerApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
-                if let scene = snapshotScene {
+                if isSnapshotTour {
+                    SnapshotTourRootView()
+                } else if let scene = snapshotScene {
                     SnapshotRouter.view(for: scene)
                 } else {
                     AppRootView(env: appEnv)

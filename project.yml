@@ -107,3 +107,15 @@ schemes:
       config: Debug
       targets:
         - LiuguangPlayerUITests
+
+  LiuguangPlayerAllTests:
+    build:
+      targets:
+        LiuguangPlayer: all
+        LiuguangPlayerTests: [test]
+        LiuguangPlayerUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - LiuguangPlayerTests
+        - LiuguangPlayerUITests

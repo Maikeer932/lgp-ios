@@ -108,13 +108,22 @@ jobs:
             --wifiBars 3 \
             --cellularBars 4 || true
 
-          xcodebuild test \
+          xcodebuild build-for-testing \
             -project LiuguangPlayer.xcodeproj \
-            -scheme LiuguangPlayer \
+            -scheme LiuguangPlayerAllTests \
             -configuration Debug \
             -destination "platform=iOS Simulator,id=${SIM_UDID}" \
             -derivedDataPath "$RUNNER_TEMP/SimDerivedData" \
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/xcodebuild_test.log"
+          test "${PIPESTATUS[0]}" -eq 0
+
+          xcodebuild test-without-building \
+            -project LiuguangPlayer.xcodeproj \
+            -scheme LiuguangPlayerAllTests \
+            -only-testing:LiuguangPlayerTests \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -derivedDataPath "$RUNNER_TEMP/SimDerivedData" \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee -a "$RUNNER_TEMP/xcodebuild_test.log"
           test "${PIPESTATUS[0]}" -eq 0
 
           if [ "${NEED_SHOTS}" != "true" ]; then
@@ -122,70 +131,23 @@ jobs:
             exit 0
           fi
 
-          SIM_APP="$RUNNER_TEMP/SimDerivedData/Build/Products/Debug-iphonesimulator/LiuguangPlayer.app"
-          test -d "$SIM_APP"
-          xcrun simctl install "$SIM_UDID" "$SIM_APP"
-
           SHOT_DIR="$RUNNER_TEMP/screenshots"
           rm -rf "$SHOT_DIR"
           mkdir -p "$SHOT_DIR"
 
-          SCENES=(
-            "01_welcome"
-            "01b_login"
-            "02_home_gallery"
-            "03_detail_hero"
-            "03_detail_hero_nologo"
-            "03_detail_info"
-            "03_detail_mid"
-            "03_detail_scrolled"
-            "03b_detail_minimal"
-            "04_series"
-            "05_server_sheet"
-            "06_settings"
-            "07_all_libraries"
-            "08_icon"
-            "09_search"
-            "10_favorites"
-            "14_lines_line2"
-            "14b_lines_main_only"
-            "15_genre_list"
-            "16_photo_viewer"
-            "17_home_landscape_row"
-            "18_player_controls"
-            "18b_player_aspect_toast"
-            "19_player_subtitle_sheet"
-            "20_watch_party_overlay"
-            "21_update_dialog_and_states"
-            "components"
-          )
+          TEST_RUNNER_LG_SHOT_DIR="$SHOT_DIR" \
+          xcodebuild test-without-building \
+            -project LiuguangPlayer.xcodeproj \
+            -scheme LiuguangPlayerAllTests \
+            -only-testing:LiuguangPlayerUITests/SnapshotTourTests \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -derivedDataPath "$RUNNER_TEMP/SimDerivedData" \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/xcodebuild_shots.log" | grep -E '\[SHOT\]|Test Case|error:' || true
 
-          for scene in "${SCENES[@]}"; do
-            xcrun simctl terminate "$SIM_UDID" com.liuguang.player 2>/dev/null || true
-            sleep 0.6
-            SIMCTL_CHILD_LG_UI_SNAPSHOT="$scene" xcrun simctl launch --terminate-running-process "$SIM_UDID" com.liuguang.player -ui-snapshot "$scene"
-            sleep 1.8
-            xcrun simctl io "$SIM_UDID" screenshot --type=png "$SHOT_DIR/${scene}.png"
-            SHOT_SIZE=$(stat -f%z "$SHOT_DIR/${scene}.png" 2>/dev/null || echo 0)
-            if [ "$SHOT_SIZE" -gt 1500000 ]; then
-              echo "Detected possible SpringBoard wallpaper on ${scene} (${SHOT_SIZE}B), retrying once..."
-              SIMCTL_CHILD_LG_UI_SNAPSHOT="$scene" xcrun simctl launch --terminate-running-process "$SIM_UDID" com.liuguang.player -ui-snapshot "$scene"
-              sleep 2.5
-              xcrun simctl io "$SIM_UDID" screenshot --type=png "$SHOT_DIR/${scene}.png"
-              SHOT_SIZE2=$(stat -f%z "$SHOT_DIR/${scene}.png" 2>/dev/null || echo 0)
-              if [ "$SHOT_SIZE2" -gt 1500000 ]; then
-                LATEST_CRASH=$(ls -t "$HOME/Library/Logs/DiagnosticReports"/LiuguangPlayer* 2>/dev/null | head -n 1 || true)
-                if [ -n "$LATEST_CRASH" ]; then
-                  head -n 120 "$LATEST_CRASH" > "$SHOT_DIR/crash_${scene}.txt" || true
-                fi
-              fi
-            fi
-            test -s "$SHOT_DIR/${scene}.png"
-            echo "Captured ${scene}.png"
-          done
-
-          xcrun simctl terminate "$SIM_UDID" com.liuguang.player 2>/dev/null || true
           ls -lh "$SHOT_DIR"
+          SHOT_COUNT=$(ls -1 "$SHOT_DIR"/*.png 2>/dev/null | wc -l | tr -d ' ')
+          echo "Captured screenshot count: $SHOT_COUNT"
+          test "$SHOT_COUNT" -ge 27
 
       - name: Run E2E smoke tests
         id: e2e
@@ -205,10 +167,10 @@ jobs:
           fi
           E2E_LOG="$RUNNER_TEMP/xcodebuild_e2e.log"
           set +e
-          xcodebuild test \
+          xcodebuild test-without-building \
             -project LiuguangPlayer.xcodeproj \
-            -scheme LiuguangPlayerE2E \
-            -configuration Debug \
+            -scheme LiuguangPlayerAllTests \
+            -only-testing:LiuguangPlayerUITests/E2ESmokeTests \
             -destination "platform=iOS Simulator,id=${SIM_UDID}" \
             -derivedDataPath "$RUNNER_TEMP/SimDerivedData" \
             CODE_SIGNING_ALLOWED=NO > "$E2E_LOG" 2>&1

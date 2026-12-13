@@ -400,3 +400,53 @@ enum SnapshotRouter {
         }
     }
 }
+
+/// 1c 一次启动、连续切换截图巡游宿主视图（禁用装饰动画，支持由 SnapshotTourTests 逐场景推进，崩溃可从指定下标恢复）。
+struct SnapshotTourRootView: View {
+    private let scenes: [SnapshotScene] = SnapshotScene.allCases
+    @State private var currentIndex: Int
+
+    init() {
+        let args = CommandLine.arguments
+        var startIdx = 0
+        if let idx = args.firstIndex(of: "-ui-snapshot-tour-start"),
+           idx + 1 < args.count,
+           let parsed = Int(args[idx + 1]) {
+            startIdx = max(0, min(parsed, SnapshotScene.allCases.count - 1))
+        }
+        _currentIndex = State(initialValue: startIdx)
+    }
+
+    var body: some View {
+        let scene = scenes[min(currentIndex, scenes.count - 1)]
+        ZStack(alignment: .topLeading) {
+            SnapshotRouter.view(for: scene)
+                .id(scene.rawValue)
+                .environment(\.lgDecorativeMotionEnabled, false)
+                .transaction { txn in
+                    txn.animation = nil
+                }
+
+            // 极小透明切换控件，供 SnapshotTourTests 零重启切场景，不遮挡视觉内容
+            HStack(spacing: 0) {
+                Text(scene.rawValue)
+                    .font(.system(size: 1))
+                    .opacity(0.01)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityIdentifier("lg_shot_current_scene")
+                    .accessibilityValue(scene.rawValue)
+
+                Button(action: {
+                    if currentIndex + 1 < scenes.count {
+                        currentIndex += 1
+                    }
+                }) {
+                    Color.clear.frame(width: 2, height: 2)
+                }
+                .opacity(0.02)
+                .accessibilityIdentifier("lg_shot_next_button")
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
