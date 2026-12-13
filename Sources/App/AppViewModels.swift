@@ -308,7 +308,7 @@ enum HomeShowcasePolicy {
 
     /// 只要竖版高清封面：必须有 Primary 图且 PrimaryImageAspectRatio 在 0.45...0.88 之间。
     static func isPortraitHdCover(_ item: EmbyItem) -> Bool {
-        guard let tag = item.primaryImageTag, !tag.isEmpty else { return false }
+        guard let tag = item.imageTags["Primary"], !tag.isEmpty else { return false }
         guard let ar = item.primaryImageAspectRatio else { return false }
         return ar >= 0.45 && ar <= 0.88
     }

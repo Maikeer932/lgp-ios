@@ -437,7 +437,7 @@ final class E2EFrameHitchMonitor: ObservableObject {
 }
 
 /// 仅在 -e2e-reset 下挂载的只读请求计数探针，供 E2ESmokeTests 在任意页面读取实时请求数、掉帧统计与轨迹日志。
-private struct E2EDiagnosticsProbeView: View {
+struct E2EDiagnosticsProbeView: View {
     @ObservedObject var env: AppEnvironment
     @StateObject private var hitchMonitor = E2EFrameHitchMonitor()
     @State private var probeValue: String = "total=0;max1m=0;latestDistinct=0;latestMaxPerParent=0;activeMpv=0;hitches=0;worstMs=0;frames=0;catCount=-1;catPath=none;path="
