@@ -545,7 +545,7 @@ struct LiveDetailScreen: View {
                     )
                 },
                 onWatchTogether: {
-                    env.bannerState.show("一起看将在 T10 接入", tone: .info)
+                    env.bannerState.show("一起看暂未开放", tone: .info)
                 },
                 onToggleFavorite: {
                     Task {
@@ -762,8 +762,8 @@ struct RoomsPlaceholderScreen: View {
             LgAmbientBackdrop(preset: .home)
             VStack(spacing: 16) {
                 LgEmptyState(
-                    title: "一起看大厅",
-                    description: "房间大厅与实时同步将在 T10 接入",
+                    title: "一起看",
+                    description: "",
                     systemImage: "person.2.fill"
                 )
             }
@@ -971,62 +971,5 @@ struct SettingsPlaceholderScreen: View {
         .onChange(of: env.selectedTab) { tab in
             if tab == .settings { reloadDiagnostics() }
         }
-    }
-}
-
-// MARK: - 播放占位页（T6 替换为真 libmpv 播放器）
-
-struct PlayerPlaceholderScreen: View {
-    let itemId: String
-    let title: String
-    let resumeTicks: Int64
-    let seriesId: String?
-    var onBack: () -> Void
-
-    private var resumeSeconds: Int {
-        Int(max(0, resumeTicks) / TimeTicks.ticksPerSecond)
-    }
-
-    var body: some View {
-        ZStack(alignment: .topLeading) {
-            Color.black.ignoresSafeArea()
-
-            VStack(spacing: 14) {
-                Image(systemName: "play.rectangle.fill")
-                    .font(.system(size: 48))
-                    .foregroundColor(.white)
-                Text(title)
-                    .lgTextStyle(LgType.title3)
-                    .foregroundColor(.white)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
-                Text("itemId: \(itemId) · 续播位置: \(resumeSeconds) 秒")
-                    .lgTextStyle(LgType.footnote, tabularNums: true)
-                    .foregroundColor(LgColors.label2)
-                if let seriesId, !seriesId.isEmpty {
-                    Text("seriesId: \(seriesId)")
-                        .lgTextStyle(LgType.caption1, tabularNums: true)
-                        .foregroundColor(LgColors.label3)
-                }
-                Text("T6 将接入 libmpv 播放内核")
-                    .lgTextStyle(LgType.caption1)
-                    .foregroundColor(LgColors.label3)
-                    .padding(.top, 4)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            LgLiquidGlassIconButton(
-                systemName: "chevron.left",
-                size: 42,
-                iconSize: 20,
-                iconTint: .white,
-                darkScrim: true,
-                useMaterial: false,
-                action: onBack
-            )
-            .padding(.leading, 16)
-            .padding(.top, 10)
-        }
-        .lgHideNavBarWithSwipeBack()
     }
 }

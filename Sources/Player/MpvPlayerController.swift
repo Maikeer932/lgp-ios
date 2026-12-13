@@ -97,14 +97,10 @@ final class MpvPlayerController: ObservableObject {
     @Published var e2eDiagDump: String = ""
 
     // M1-P5 诊断浮层扩展字段（仅浮层开启时采样）
-    @Published var diagDisplayFps: String = "-"
-    @Published var diagEstDisplayFps: String = "-"
     @Published var diagEstVfFps: String = "-"
     @Published var diagContainerFps: String = "-"
-    @Published var diagVsyncJitter: String = "-"
     @Published var diagAvsync: String = "-"
     @Published var diagVoDelayedFrames: String = "-"
-    @Published var diagMistimedFrames: String = "-"
     @Published var diagVideoSync: String = "-"
     @Published var diagCurrentVo: String = "-"
     @Published var diagGpuApi: String = "-"

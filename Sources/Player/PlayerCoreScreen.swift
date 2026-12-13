@@ -8,6 +8,7 @@ struct PlayerCoreScreen: View {
 
     @State private var showOverlay: Bool = true
     @State private var showDiagOverlay: Bool = false
+    @State private var showTrackSheet: Bool = false
     @State private var draggingProgress: Double? = nil
     @State private var storedRenderPreset: PlayerRenderPreset = PlayerRenderPreset.stored
 
@@ -114,6 +115,19 @@ struct PlayerCoreScreen: View {
                                 }
                             }
                         Spacer()
+                        if !controller.audioTracks.isEmpty || !controller.subtitleTracks.isEmpty {
+                            LgLiquidGlassIconButton(
+                                systemName: "captions.bubble",
+                                size: 40,
+                                iconSize: 18,
+                                iconTint: .white,
+                                darkScrim: true,
+                                useMaterial: false
+                            ) {
+                                showTrackSheet = true
+                            }
+                            .accessibilityIdentifier("player_tracks_button")
+                        }
                     }
                     .padding(.horizontal, 20)
                     .padding(.top, 16)
@@ -162,6 +176,70 @@ struct PlayerCoreScreen: View {
                     }
                 }
                 .transition(.opacity)
+            }
+
+            // M2-E：音轨与字幕切换弹层（直接调用 controller.selectAudioTrack / selectSubtitleTrack）
+            LgBottomSheet(
+                isPresented: $showTrackSheet,
+                title: "音轨与字幕",
+                fitContent: true,
+                maxHeightRatio: 0.78
+            ) {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if !controller.audioTracks.isEmpty {
+                            Text("音轨")
+                                .lgTextStyle(LgType.footnote.withWeight(.semibold))
+                                .foregroundColor(LgColors.label2)
+                                .padding(.horizontal, 16)
+                            LgGroupedSection {
+                                ForEach(Array(controller.audioTracks.enumerated()), id: \.element.id) { idx, track in
+                                    LgGroupedRow(
+                                        title: track.displayLabel(),
+                                        leadingSystemImage: track.isSelected ? "checkmark.circle.fill" : "speaker.wave.2",
+                                        showDivider: idx < controller.audioTracks.count - 1,
+                                        onClick: {
+                                            controller.selectAudioTrack(id: track.id)
+                                            showTrackSheet = false
+                                        }
+                                    )
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                        }
+
+                        if !controller.subtitleTracks.isEmpty {
+                            Text("字幕")
+                                .lgTextStyle(LgType.footnote.withWeight(.semibold))
+                                .foregroundColor(LgColors.label2)
+                                .padding(.horizontal, 16)
+                            LgGroupedSection {
+                                LgGroupedRow(
+                                    title: "关闭字幕",
+                                    leadingSystemImage: controller.activeSubtitleId == "no" ? "checkmark.circle.fill" : "nosign",
+                                    showDivider: true,
+                                    onClick: {
+                                        controller.selectSubtitleTrack(id: nil)
+                                        showTrackSheet = false
+                                    }
+                                )
+                                ForEach(Array(controller.subtitleTracks.enumerated()), id: \.element.id) { idx, track in
+                                    LgGroupedRow(
+                                        title: track.displayLabel(),
+                                        leadingSystemImage: track.isSelected ? "checkmark.circle.fill" : "captions.bubble",
+                                        showDivider: idx < controller.subtitleTracks.count - 1,
+                                        onClick: {
+                                            controller.selectSubtitleTrack(id: track.id)
+                                            showTrackSheet = false
+                                        }
+                                    )
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                        }
+                    }
+                    .padding(.vertical, 8)
+                }
             }
 
             // 问题 D.2 + M1-P5：播放诊断浮层（三指单击或长按左上角标题 2 秒切换；不显示 URL 和 token）

@@ -439,14 +439,6 @@ struct LgDetailDynamicAmbientBackground: View {
     }
 }
 
-/// 滚动内容顶部 Y 偏移 PreferenceKey（用于详情页 / 番剧页跟踪已上滑距离，下拉回弹时保持背景固定）。
-struct LgScrollOffsetPreferenceKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
-
 /// 详情页单层满宽延伸封面背景（1:1 照抄安卓 LgDetailExtendedPosterBackdrop.kt 210-301 行）。
 struct LgDetailExtendedPosterBackdrop: View {
     let posterURL: URL?
