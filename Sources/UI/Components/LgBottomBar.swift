@@ -29,7 +29,7 @@ struct LgBottomBarItem: Identifiable, Equatable {
 
 /// 底部悬浮液态玻璃胶囊导航栏（1:1 照抄安卓 LgBottomBar.kt & §4.1）：
 /// - 底部 130pt 渐暗
-/// - 60pt 高圆角 30 玻璃胶囊 + 独立水滴指示器（弹簧滑动 + 横向拖动跟手拉伸 + 顶部 1pt 白 26% 高光线）
+/// - 60pt 高圆角 30 玻璃胶囊 + 独立水滴指示器（弹簧滑动 + 横向拖动跟手拉伸）
 /// - 右侧独立 60×60 搜索玻璃圆钮
 struct LgBottomBar: View {
     let items: [LgBottomBarItem]
@@ -113,12 +113,6 @@ struct LgBottomBar: View {
                 if tabWidth > 0 {
                     RoundedRectangle(cornerRadius: 25, style: .continuous)
                         .fill(LgColors.glassFillActive)
-                        .overlay(alignment: .top) {
-                            Rectangle()
-                                .fill(Color.white.opacity(0.26))
-                                .frame(height: 1)
-                                .padding(.horizontal, min(14, tabWidth * 0.25))
-                        }
                         .frame(width: tabWidth, height: 50)
                         .scaleEffect(x: dropletScaleX, y: dropletScaleY)
                         .offset(x: 6 + effectivePos * tabWidth)

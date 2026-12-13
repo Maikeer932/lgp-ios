@@ -4,6 +4,8 @@ enum SnapshotScene: String, CaseIterable {
     case welcome = "01_welcome"
     case login = "01b_login"
     case homeGallery = "02_home_gallery"
+    case tabRoomsSelected = "02b_tab_rooms_selected"
+    case tabSettingsSelected = "02c_tab_settings_selected"
     case detailHero = "03_detail_hero"
     case detailHeroNoLogo = "03_detail_hero_nologo"
     case detailInfo = "03_detail_info"
@@ -208,6 +210,48 @@ enum SnapshotRouter {
                 LgBottomBar(
                     items: galleryTabs,
                     selectedId: "home",
+                    onSelect: { _ in },
+                    onSearchClick: {}
+                )
+            }
+            .environment(\.lgDecorativeMotionOverride, false)
+        case .tabRoomsSelected:
+            ZStack(alignment: .bottom) {
+                LgAmbientBackdrop(preset: .home)
+                VStack(spacing: 12) {
+                    Spacer()
+                    Image(systemName: "person.2.fill")
+                        .font(.system(size: 40))
+                        .foregroundColor(Color.white.opacity(0.6))
+                    Text("一起看房间")
+                        .lgTextStyle(LgType.headline)
+                        .foregroundColor(.white)
+                    Spacer()
+                }
+                LgBottomBar(
+                    items: galleryTabs,
+                    selectedId: "rooms",
+                    onSelect: { _ in },
+                    onSearchClick: {}
+                )
+            }
+            .environment(\.lgDecorativeMotionOverride, false)
+        case .tabSettingsSelected:
+            ZStack(alignment: .bottom) {
+                LgAmbientBackdrop(preset: .home)
+                VStack(spacing: 12) {
+                    Spacer()
+                    Image(systemName: "gearshape.fill")
+                        .font(.system(size: 40))
+                        .foregroundColor(Color.white.opacity(0.6))
+                    Text("设置")
+                        .lgTextStyle(LgType.headline)
+                        .foregroundColor(.white)
+                    Spacer()
+                }
+                LgBottomBar(
+                    items: galleryTabs,
+                    selectedId: "settings",
                     onSelect: { _ in },
                     onSearchClick: {}
                 )
