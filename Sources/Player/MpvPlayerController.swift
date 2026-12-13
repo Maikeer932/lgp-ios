@@ -18,7 +18,7 @@ enum PlayerRenderPreset: Int, CaseIterable {
     case preset11 = 11
 
     private static let storageKey = "lg_player_render_preset"
-    private static let migratedTo8Key = "lg_player_render_preset_migrated_v8"
+    private static let migratedP11Key = "lg_player_render_preset_migrated_p11"
 
     var label: String {
         switch self {
@@ -29,7 +29,7 @@ enum PlayerRenderPreset: Int, CaseIterable {
         case .preset5: return "预设 5：hwdec=videotoolbox-copy"
         case .preset6: return "预设 6：video-sync=display-resample"
         case .preset7: return "预设 7：不手设 drawableSize"
-        case .preset8: return "预设 8：整数防抖+首帧锁定 drawableSize（默认）"
+        case .preset8: return "预设 8：整数防抖+首帧锁定+VP9硬解（默认）"
         case .preset10: return "预设 10：预设 8 + vd-lavc-dr=no"
         case .preset11: return "预设 11：预设 8 + VP9 硬解试验"
         }
@@ -37,12 +37,9 @@ enum PlayerRenderPreset: Int, CaseIterable {
 
     static var stored: PlayerRenderPreset {
         let ud = UserDefaults.standard
-        if !ud.bool(forKey: migratedTo8Key) {
-            let oldRaw = ud.integer(forKey: storageKey)
-            if oldRaw == 0 || (1...6).contains(oldRaw) || oldRaw == 9 {
-                ud.set(PlayerRenderPreset.preset8.rawValue, forKey: storageKey)
-            }
-            ud.set(true, forKey: migratedTo8Key)
+        if !ud.bool(forKey: migratedP11Key) {
+            ud.set(PlayerRenderPreset.preset8.rawValue, forKey: storageKey)
+            ud.set(true, forKey: migratedP11Key)
         }
         let raw = ud.integer(forKey: storageKey)
         if raw == 9 {
@@ -586,7 +583,7 @@ final class MpvPlayerController: ObservableObject {
             let hwdec: String = {
                 if decodeMode == .software { return "no" }
                 if renderPreset == .preset5 { return "videotoolbox-copy" }
-                if renderPreset == .preset11 { return "videotoolbox" }
+                if renderPreset == .preset8 || renderPreset == .preset11 { return "videotoolbox" }
                 return "videotoolbox,videotoolbox-copy"
             }()
             #endif

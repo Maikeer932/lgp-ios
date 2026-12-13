@@ -128,7 +128,7 @@ struct HomeScreenContent: View {
                         // 2. 精选展台（有数据时显示）
                         if !showcaseItems.isEmpty {
                             showcaseSection
-                                .overlay {
+                                .background {
                                     Color.clear
                                         .allowsHitTesting(false)
                                         .accessibilityElement()
@@ -159,7 +159,7 @@ struct HomeScreenContent: View {
                         // 4. 继续观看
                         if !resumeItems.isEmpty {
                             resumeSection
-                                .overlay {
+                                .background {
                                     Color.clear
                                         .allowsHitTesting(false)
                                         .accessibilityElement()
@@ -170,7 +170,7 @@ struct HomeScreenContent: View {
                         // 5. 媒体库
                         if !libraries.isEmpty {
                             librariesSection
-                                .overlay {
+                                .background {
                                     Color.clear
                                         .allowsHitTesting(false)
                                         .accessibilityElement()
@@ -182,7 +182,7 @@ struct HomeScreenContent: View {
                         LazyVStack(alignment: .leading, spacing: 18) {
                             ForEach(Array(categoryRows.enumerated()), id: \.element.id) { idx, row in
                                 categoryRowSection(row, isFirst: idx == 0)
-                                    .overlay {
+                                    .background {
                                         if idx < 3 {
                                             Color.clear
                                                 .allowsHitTesting(false)
