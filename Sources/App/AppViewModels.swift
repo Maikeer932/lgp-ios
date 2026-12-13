@@ -209,7 +209,13 @@ final class AppEnvironment: ObservableObject {
         E2ETraceBuffer.record("advanceQueue(\(nextId))")
         let key = "\(apiClient.activeServerId())::\(nextId)"
         detailVMs.removeValue(forKey: key)
-        navPath = [.detail(itemId: nextId, preview: nil)]
+        navPath = []
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard let self else { return }
+            self.navPath.append(.detail(itemId: nextId, preview: nil))
+            E2ETraceBuffer.record("advanceQueue.pushed(\(nextId))")
+        }
     }
 
     func pop() {

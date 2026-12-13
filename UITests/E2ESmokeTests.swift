@@ -497,9 +497,34 @@ final class E2ESmokeTests: XCTestCase {
         for (seqIdx, itemId) in itemIds.enumerated() {
             let isManualHighBitrate = isFullSuite && E2EThresholds.manualHighBitrateItemIds.contains(itemId)
 
-            // 等待详情页播放按钮出现
+            // 等待详情页确认显示目标 itemId 且播放按钮出现可点
             let playBtn = element(in: app, id: "detail_play_button")
-            guard playBtn.waitForExistence(timeout: 25) else {
+            let detailItemProbe = element(in: app, id: "lg_e2e_detail_item_probe")
+            let detailWaitStart = Date()
+            let detailWaitDeadline = Date().addingTimeInterval(25)
+            var shownItemId = "missing"
+            var playExists = 0
+            var playHittable = 0
+            while Date() < detailWaitDeadline {
+                if detailItemProbe.exists {
+                    let v = (detailItemProbe.value as? String) ?? ""
+                    shownItemId = v.isEmpty ? "empty" : v
+                } else {
+                    shownItemId = "missing"
+                }
+                playExists = playBtn.exists ? 1 : 0
+                playHittable = (playExists == 1 && playBtn.isHittable) ? 1 : 0
+                if shownItemId == itemId && playExists == 1 && playHittable == 1 {
+                    break
+                }
+                usleep(200_000)
+            }
+            let waitedMs = Int(Date().timeIntervalSince(detailWaitStart) * 1000.0)
+            NSLog(
+                "[E2E] NEXTDETAIL seq=%d shownItemId=%@ playExists=%d playHittable=%d waitedMs=%d",
+                seqIdx + 1, shownItemId, playExists, playHittable, waitedMs
+            )
+            guard playBtn.exists else {
                 flushPlayerDiagLogs(app)
                 NSLog("[E2E] PLAY id=%@ startup=-1 advanced=-1 downloadedMB=-1 hwdec=none activeMpvAfterExit=-1 result=FAIL err=detail_play_button_missing", itemId)
                 XCTFail("[E2E] PLAY id=\(itemId) (seq=\(seqIdx + 1)) 详情页未显示播放按钮 (detail_play_button)")
@@ -508,7 +533,11 @@ final class E2ESmokeTests: XCTestCase {
 
             let diagBeforePlay = requireDiagnostics(app, step: "detail_\(itemId)_\(seqIdx)")
             let playerOpenStart = Date()
-            playBtn.tap()
+            if playBtn.isHittable {
+                playBtn.tap()
+            } else {
+                playBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            }
 
             // 等待播放页探针出现并在 30 秒内 restart=1
             let probe = element(in: app, id: "lg_e2e_player_probe")

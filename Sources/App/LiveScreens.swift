@@ -594,6 +594,17 @@ struct LiveDetailScreen: View {
                 }
             }
         }
+        .overlay(alignment: .topLeading) {
+            if CommandLine.arguments.contains("-e2e-reset") {
+                Text("d")
+                    .font(.system(size: 1))
+                    .opacity(0.01)
+                    .allowsHitTesting(false)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityIdentifier("lg_e2e_detail_item_probe")
+                    .accessibilityValue(vm.itemId)
+            }
+        }
         .task(id: vm.itemId) {
             await vm.ensureLoaded()
         }
