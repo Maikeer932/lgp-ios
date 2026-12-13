@@ -211,7 +211,10 @@ struct SettingsPlaceholderScreen: View {
             onRefreshDiagnostics: { reloadDiagnostics() },
             onClearDiskCache: {
                 LgImageCache.shared.clearAll()
-                env.bannerState.show("已清空图片缓存", tone: .success)
+                ShortTermRangeCache.shared.clearAll()
+                ResumeByteCache.shared.clearAll()
+                PlaybackPrewarmer.shared.redirectCache.clearAll()
+                env.bannerState.show("已清空全部缓存", tone: .success)
             },
             onLogout: { env.logoutActiveServer() }
         )

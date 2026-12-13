@@ -260,6 +260,8 @@ final class MpvPlayerController: ObservableObject {
         guard !isShuttingDown else { return }
         isShuttingDown = true
         LocalStreamProxy.shared.abortActiveUpstreams()
+        ShortTermRangeCache.shared.pruneExpired()
+        ResumeByteCache.shared.enforceCaps()
         E2ETraceBuffer.record("mpv.shutdownStart(\(itemId),rep=\(didReportPlaying ? 1 : 0))")
 
         progressTimerTask?.cancel()
