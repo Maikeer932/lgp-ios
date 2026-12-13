@@ -53,6 +53,7 @@ final class MpvPlayerController: ObservableObject {
     private var alreadyRetried403: Bool = false
     private var lastUpstreamStatusCode: Int? = nil
     private var lastMpvErrorCode: Int32 = 0
+    private var lastMpvErrorDetail: String = ""
     private var appliedDefaultSubtitle: Bool = false
 
     private let progressPolicy = ProgressReportPolicy()
@@ -349,6 +350,9 @@ final class MpvPlayerController: ObservableObject {
 
         mpv_set_option_string(handle, "network-timeout", "20")
         mpv_set_option_string(handle, "tls-verify", "yes")
+        if let caPath = Bundle.main.path(forResource: "cacert", ofType: "pem") {
+            mpv_set_option_string(handle, "tls-ca-file", caPath)
+        }
         mpv_set_option_string(handle, "audio-pitch-correction", "yes")
 
         mpv_set_option_string(handle, "sub-auto", "no")
@@ -434,10 +438,23 @@ final class MpvPlayerController: ObservableObject {
 
                 case MPV_EVENT_LOG_MESSAGE:
                     if let msgPtr = event.data?.assumingMemoryBound(to: mpv_event_log_message.self) {
+                        let prefix = msgPtr.pointee.prefix.map { String(cString: $0) } ?? ""
                         let text = msgPtr.pointee.text.map { String(cString: $0) } ?? ""
+                        let lvl = msgPtr.pointee.log_level
                         if text.contains("403") {
                             Task { @MainActor [weak self] in
                                 self?.lastUpstreamStatusCode = 403
+                            }
+                        }
+                        if lvl.rawValue <= MPV_LOG_LEVEL_ERROR.rawValue {
+                            let clean = text
+                                .replacingOccurrences(of: #"https?://\S+"#, with: "<url>", options: .regularExpression)
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !clean.isEmpty {
+                                let detail = "\(prefix): \(clean)"
+                                Task { @MainActor [weak self] in
+                                    self?.lastMpvErrorDetail = String(detail.prefix(120))
+                                }
                             }
                         }
                     }
@@ -531,7 +548,11 @@ final class MpvPlayerController: ObservableObject {
         isLoading = false
         isBuffering = false
         let errStr = mpv_error_string(lastMpvErrorCode).map { String(cString: $0) } ?? "unknown"
-        errorMessage = "mpv_error(\(lastMpvErrorCode)): \(errStr)"
+        if lastMpvErrorDetail.isEmpty {
+            errorMessage = "mpv_error(\(lastMpvErrorCode)): \(errStr)"
+        } else {
+            errorMessage = "mpv_error(\(lastMpvErrorCode)): \(errStr) [\(lastMpvErrorDetail)]"
+        }
     }
 
     // MARK: - 轨道与默认字幕选择
