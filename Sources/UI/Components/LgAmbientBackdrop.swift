@@ -355,13 +355,8 @@ struct LgDetailDynamicAmbientBackground: View {
 
     @State private var palette: LgCinemaAmbientPalette?
 
-    private var activePalette: LgCinemaAmbientPalette {
-        palette ?? fallbackPalette ?? LgCinemaAmbientPalette(
-            top: Color(hex: 0x1A1E2E),
-            mid: Color(hex: 0x141722),
-            bottom: LgColors.detailDarkMatteBg,
-            glow: Color(hex: 0x3D4C78)
-        )
+    private var activePalette: LgCinemaAmbientPalette? {
+        palette ?? fallbackPalette
     }
 
     var body: some View {
@@ -370,10 +365,11 @@ struct LgDetailDynamicAmbientBackground: View {
             let w = size.width
             let h = size.height
             let maxDim = max(w, h)
-            let p = activePalette
 
-            // 纯暗哑底色 #111215
+            // 纯暗哑底色 #111215（无封面或取色失败时只画纯底色，不加默认光晕）
             context.fill(Path(rect), with: .color(LgColors.detailDarkMatteBg))
+
+            guard let p = activePalette else { return }
 
             // 垂直氛围过渡
             context.fill(

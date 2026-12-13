@@ -594,20 +594,57 @@ struct DetailScreenContent: View {
             Text(row.label)
                 .lgTextStyle(LgType.caption2)
                 .foregroundColor(Color.white.opacity(0.48))
-            if row.label == "片商" {
+            if row.label == "类型" {
+                let tags = row.value.split(separator: "·").map { $0.trimmingCharacters(in: .whitespaces) }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(tags, id: \.self) { tag in
+                            Text(tag)
+                                .lgTextStyle(LgType.footnote)
+                                .foregroundColor(Color.white.opacity(0.90))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .lgLiquidGlassButton(
+                                    shape: Capsule(style: .continuous),
+                                    fill: Color.white.opacity(0.10),
+                                    rim: 0.85,
+                                    useMaterial: false
+                                ) {
+                                    onGenreClick(tag)
+                                }
+                        }
+                    }
+                }
+            } else if row.label == "片商" {
                 let studios = row.value.split(separator: "·").map { $0.trimmingCharacters(in: .whitespaces) }
                 HStack(spacing: 10) {
                     ForEach(studios, id: \.self) { studio in
                         Text(studio)
                             .lgTextStyle(LgType.subhead)
                             .foregroundColor(Color.white.opacity(0.92))
+                            .padding(.vertical, 2)
                             .onTapGesture { onStudioClick(studio) }
+                    }
+                }
+            } else if row.label == "导演" {
+                let names = row.value.split(separator: "·").map { $0.trimmingCharacters(in: .whitespaces) }
+                HStack(spacing: 10) {
+                    ForEach(names, id: \.self) { dirName in
+                        Text(dirName)
+                            .lgTextStyle(LgType.subhead)
+                            .foregroundColor(Color.white.opacity(0.92))
+                            .padding(.vertical, 2)
+                            .onTapGesture {
+                                if let matched = cast.first(where: { $0.name == dirName }) {
+                                    onCastClick(matched)
+                                }
+                            }
                     }
                 }
             } else {
                 Text(row.value)
-                    .lgTextStyle(LgType.footnote.withWeight(.medium), tabularNums: true)
-                    .foregroundColor(Color.white.opacity(0.90))
+                    .lgTextStyle(LgType.subhead)
+                    .foregroundColor(Color.white.opacity(0.85))
             }
         }
         .padding(.horizontal, 12)

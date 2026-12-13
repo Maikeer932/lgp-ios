@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// -9° 斜铺竖版海报墙（1:1 照抄安卓 WelcomeScreen.kt 的 AnimatedTmdbPosterWall）。
 struct AnimatedPosterWall: View {
@@ -15,6 +16,10 @@ struct AnimatedPosterWall: View {
     ]
 
     var body: some View {
+        let wallWidth = max(UIScreen.main.bounds.width, 320)
+        let tileWidth = (wallWidth - 5 * 12) / 6
+        let tileHeight = tileWidth * 1.5
+
         Color.clear
             .overlay(alignment: .topLeading) {
                 VStack(spacing: 12) {
@@ -34,16 +39,16 @@ struct AnimatedPosterWall: View {
                                         LgCachedImage(url: url, contentMode: .fill)
                                     }
                                 }
-                                .frame(width: 110, height: 165)
+                                .frame(width: tileWidth, height: tileHeight)
                                 .clipped()
-                                .clipShape(LgShapes.s)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                             }
                         }
-                        .frame(width: 720, alignment: .leading)
+                        .frame(width: wallWidth, alignment: .leading)
                         .offset(x: shift)
                     }
                 }
-                .frame(width: 720, alignment: .topLeading)
+                .frame(width: wallWidth, alignment: .topLeading)
                 .offset(x: -140, y: -65)
                 .rotationEffect(.degrees(-9))
                 .opacity(wallOpacity)
