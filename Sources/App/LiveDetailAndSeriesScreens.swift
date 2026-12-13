@@ -1,0 +1,368 @@
+import SwiftUI
+
+// MARK: - 详情页 Live 容器（预览先行 + 异步补全 + 全屏剧照查看器）
+
+struct LiveDetailScreen: View {
+    @ObservedObject var env: AppEnvironment
+    @ObservedObject var vm: DetailViewModel
+    var containerWidth: CGFloat = 393
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var photoViewerIndex: Int? = nil
+    @State private var pushTransitionSettled: Bool = false
+
+    var body: some View {
+        let item = vm.item
+        let preview = vm.preview
+
+        let rawTitle = item?.name ?? preview?.name ?? "加载中..."
+        let code = DetailPolicies.extractCode(from: rawTitle)
+        let displayTitle = DetailPolicies.stripLeadingCode(rawTitle, code: code)
+
+        // M2-C：push 动画进行期间优先复用列表卡片 360px 内存缓存图，避免解码大图阻塞动画；动画落定后切 720px 高清图
+        let posterMaxWidth = pushTransitionSettled ? 720 : 360
+        let posterURL: URL? = {
+            if let item {
+                return env.apiClient.primaryImageURL(for: item, maxWidth: posterMaxWidth, preferThumb: false)
+            }
+            if let preview, let tag = preview.primaryImageTag {
+                return env.apiClient.imageURL(itemId: preview.id, maxWidth: posterMaxWidth, imageType: "Primary", tag: tag)
+            }
+            return nil
+        }()
+
+        // M2-C：push 动画期间延迟动态取色，动画结束后再计算氛围光晕
+        let ambientSampleURL: URL? = {
+            guard pushTransitionSettled else { return nil }
+            if let item {
+                return env.apiClient.primaryImageURL(for: item, maxWidth: 180, preferThumb: false)
+            }
+            if let preview, let tag = preview.primaryImageTag {
+                return env.apiClient.imageURL(itemId: preview.id, maxWidth: 180, imageType: "Primary", tag: tag)
+            }
+            return nil
+        }()
+
+        let aspectRatio = item?.primaryImageAspectRatio ?? preview?.primaryImageAspectRatio
+        let runtimeTicks = item?.runTimeTicks ?? preview?.runTimeTicks ?? 0
+        let posTicks = vm.localResumeTicksOverride ?? item?.userData?.playbackPositionTicks ?? preview?.playbackPositionTicks ?? 0
+        let progressFraction: CGFloat = runtimeTicks > 0 ? CGFloat(min(max(Double(posTicks) / Double(runtimeTicks), 0), 1)) : 0
+        let playButtonText: String = {
+            if posTicks >= TimeTicks.ticksPerSecond && runtimeTicks > 0 {
+                let remMin = max(1, Int((max(runtimeTicks - posTicks, 0)) / (TimeTicks.ticksPerSecond * 60)))
+                return "继续播放 · 剩余 \(remMin) 分钟"
+            }
+            return "播放"
+        }()
+
+        let durationText: String? = runtimeTicks > 0 ? DetailPolicies.formatChineseDuration(runtimeTicks) : nil
+        let dateText: String? = {
+            if let pd = item?.premiereDate, pd.count >= 10 {
+                return String(pd.prefix(10))
+            }
+            if let y = item?.productionYear ?? preview?.productionYear {
+                return String(y)
+            }
+            return nil
+        }()
+
+        let techSummary: String? = item.flatMap { DetailPolicies.buildTechSummary(for: $0) }
+        let overview = DetailPolicies.cleanOverview(item?.overview)
+
+        // 导演排最前，其余演职员紧随
+        let castList: [DetailCastUi] = {
+            guard let people = item?.people else { return [] }
+            let directors = people.filter { $0.type?.caseInsensitiveCompare("Director") == .orderedSame }
+            let others = people.filter { $0.type?.caseInsensitiveCompare("Director") != .orderedSame }
+            return (directors + others).prefix(20).map { p in
+                let isDir = p.type?.caseInsensitiveCompare("Director") == .orderedSame
+                let roleStr = p.role ?? ""
+                return DetailCastUi(
+                    id: p.id,
+                    name: p.name,
+                    role: isDir ? "导演" : (roleStr.isEmpty ? "演员" : roleStr),
+                    isDirector: isDir,
+                    imageURL: env.apiClient.imageURL(itemId: p.id, maxWidth: 180, imageType: "Primary", tag: p.primaryImageTag),
+                    placeholderColor: LgColors.placeholderTone(forKey: p.id)
+                )
+            }
+        }()
+
+        let stillsList: [DetailStillUi] = {
+            guard let item else { return [] }
+            return item.backdropImageTags.enumerated().map { idx, tag in
+                DetailStillUi(
+                    index: idx,
+                    thumbURL: env.apiClient.backdropImageURL(itemId: item.id, index: idx, tag: tag, maxWidth: 360),
+                    fullURL: env.apiClient.backdropImageURL(itemId: item.id, index: idx, tag: tag, maxWidth: 1440),
+                    placeholderColor: LgColors.placeholderTone(forKey: "\(item.id)_still_\(idx)")
+                )
+            }
+        }()
+
+        let similarList: [DetailSimilarUi] = vm.similarItems.map { sim in
+            DetailSimilarUi(
+                id: sim.id,
+                title: sim.name,
+                year: sim.productionYear.map(String.init) ?? "",
+                rating: (sim.communityRating ?? 0) > 0 ? String(format: "%.1f", sim.communityRating!) : nil,
+                imageURL: env.apiClient.primaryImageURL(for: sim, maxWidth: 360),
+                placeholderColor: LgColors.placeholderTone(forKey: sim.id)
+            )
+        }
+
+        let infoTable: DetailInfoTableUi = item.map { DetailPolicies.buildInfoTable(for: $0) } ?? DetailInfoTableUi()
+        let showWatchTogether = GalleryFeatureGate.enableWatchParty(env.activeServer)
+
+        ZStack {
+            DetailScreenContent(
+                title: displayTitle,
+                code: code,
+                date: dateText,
+                duration: durationText,
+                techSummary: techSummary,
+                communityRating: item?.communityRating ?? preview?.communityRating,
+                criticRating: item?.criticRating,
+                genres: item?.genres ?? [],
+                playButtonText: playButtonText,
+                progressFraction: progressFraction,
+                canPlay: true,
+                showWatchTogether: showWatchTogether,
+                isFavorite: vm.isFavorite,
+                isPlayed: vm.isPlayed,
+                overview: overview,
+                cast: pushTransitionSettled ? castList : [],
+                stills: pushTransitionSettled ? stillsList : [],
+                similarItems: pushTransitionSettled ? similarList : [],
+                infoTable: pushTransitionSettled ? infoTable : DetailInfoTableUi(),
+                posterURL: posterURL,
+                ambientSampleURL: ambientSampleURL,
+                posterAspectRatio: aspectRatio,
+                containerWidth: containerWidth,
+                onBack: {
+                    let beforeCount = env.navPath.count
+                    E2ETraceBuffer.record("back.dismiss")
+                    dismiss()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        if env.navPath.count >= beforeCount && !env.navPath.isEmpty {
+                            E2ETraceBuffer.record("back.fallbackPop")
+                            env.pop()
+                        }
+                    }
+                },
+                onPlay: {
+                    env.openPlayer(
+                        itemId: vm.itemId,
+                        title: displayTitle,
+                        resumeTicks: posTicks,
+                        seriesId: item?.seriesId ?? preview?.seriesId
+                    )
+                },
+                onWatchTogether: {
+                    env.bannerState.show("一起看暂未开放", tone: .info)
+                },
+                onToggleFavorite: {
+                    Task {
+                        if let newState = await vm.toggleFavorite() {
+                            env.bannerState.show(newState ? "已加入收藏" : "已取消收藏", tone: .success)
+                        } else {
+                            env.bannerState.show("操作失败，请稍后重试", tone: .danger)
+                        }
+                    }
+                },
+                onTogglePlayed: {
+                    Task {
+                        if let newState = await vm.togglePlayed() {
+                            env.bannerState.show(newState ? "已标记为已看" : "已标记为未看", tone: .success)
+                        } else {
+                            env.bannerState.show("操作失败，请稍后重试", tone: .danger)
+                        }
+                    }
+                },
+                onRefreshMetadata: {
+                    Task {
+                        await vm.refresh()
+                        env.bannerState.show("详情已刷新", tone: .info)
+                    }
+                },
+                onGenreClick: { genre in
+                    env.navPath.append(.category(viewId: genre, title: genre, listMode: CategoryListMode.genre, initialLandscape: false))
+                },
+                onStudioClick: { studio in
+                    env.navPath.append(.category(viewId: studio, title: studio, listMode: CategoryListMode.studio, initialLandscape: false))
+                },
+                onCastClick: { person in
+                    env.navPath.append(.person(personId: person.id, name: person.name))
+                },
+                onStillClick: { idx in
+                    photoViewerIndex = idx
+                },
+                onSimilarClick: { sim in
+                    if let raw = vm.similarItems.first(where: { $0.id == sim.id }) {
+                        env.navigateToItem(raw)
+                    } else {
+                        env.navPath.append(.detail(itemId: sim.id, preview: nil))
+                    }
+                },
+                onCopyCode: { code in
+                    env.bannerState.show("已复制番号：\(code)", tone: .success)
+                }
+            )
+        }
+        .fullScreenCover(isPresented: Binding(
+            get: { photoViewerIndex != nil },
+            set: { if !$0 { photoViewerIndex = nil } }
+        )) {
+            if let idx = photoViewerIndex {
+                DetailPhotoViewer(stills: stillsList, initialIndex: idx) {
+                    photoViewerIndex = nil
+                }
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if CommandLine.arguments.contains("-e2e-reset") {
+                VStack(spacing: 0) {
+                    Text("d")
+                        .font(.system(size: 1))
+                        .opacity(0.01)
+                        .allowsHitTesting(false)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityIdentifier("lg_e2e_detail_item_probe")
+                        .accessibilityValue(vm.itemId)
+                    if vm.item != nil {
+                        Text("r")
+                            .font(.system(size: 1))
+                            .opacity(0.01)
+                            .allowsHitTesting(false)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityIdentifier("lg_e2e_detail_content_ready")
+                    }
+                }
+            }
+        }
+        .onAppear {
+            E2ETraceBuffer.record("detail.appear(\(vm.itemId))")
+        }
+        .onDisappear {
+            E2ETraceBuffer.record("detail.disappear(\(vm.itemId))")
+        }
+        .task(id: vm.itemId) {
+            pushTransitionSettled = false
+            async let loadTask: Void = vm.ensureLoaded()
+            try? await Task.sleep(nanoseconds: 320_000_000)
+            if !Task.isCancelled {
+                pushTransitionSettled = true
+            }
+            await loadTask
+        }
+        .id(vm.itemId)
+        .lgHideNavBarWithSwipeBack()
+    }
+}
+
+// MARK: - 番剧页 Live 容器
+
+struct LiveSeriesScreen: View {
+    @ObservedObject var env: AppEnvironment
+    @ObservedObject var vm: SeriesViewModel
+    var containerWidth: CGFloat = 393
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let series = vm.series
+        let preview = vm.preview
+        let title = series?.name ?? preview?.name ?? "加载中..."
+
+        let sortedAll = EpisodeNavigation.sortEpisodes(vm.allEpisodes)
+        let seasonNumbers = Array(Set(sortedAll.compactMap { $0.parentIndexNumber ?? 1 })).sorted()
+        let seasons: [(Int, String)] = seasonNumbers.map { ($0, "第 \($0) 季") }
+
+        let currentSeasonEpisodes = sortedAll.filter { ($0.parentIndexNumber ?? 1) == vm.selectedSeason }
+        let primaryAction = SeriesEpisodePickerPolicy.resolvePrimaryAction(sortedAll)
+
+        let metaParts: [String] = [
+            (series?.productionYear ?? preview?.productionYear).map(String.init),
+            sortedAll.isEmpty ? nil : "共 \(sortedAll.count) 集",
+        ].compactMap { $0 }
+
+        let episodeCells: [SeriesEpisodeCellUi] = currentSeasonEpisodes.enumerated().map { idx, ep in
+            let ticks = ep.userData?.playbackPositionTicks ?? 0
+            let total = max(ep.runTimeTicks ?? 0, 1)
+            let frac = CGFloat(min(max(Double(ticks) / Double(total), 0), 1))
+            let dur = (ep.runTimeTicks ?? 0) > 0 ? DetailPolicies.formatChineseDuration(ep.runTimeTicks!) : ""
+            return SeriesEpisodeCellUi(
+                id: ep.id,
+                numberText: String(ep.indexNumber ?? (idx + 1)),
+                title: ep.name,
+                durationText: dur,
+                overview: DetailPolicies.cleanOverview(ep.overview),
+                isCurrent: ep.id == primaryAction?.episode.id,
+                isWatched: ep.userData?.played == true,
+                progressFraction: frac,
+                imageURL: env.apiClient.primaryImageURL(for: ep, maxWidth: 360, preferThumb: true),
+                placeholderColor: LgColors.placeholderTone(forKey: ep.id)
+            )
+        }
+
+        let posterURL: URL? = series.flatMap { env.apiClient.primaryImageURL(for: $0, maxWidth: 720) }
+            ?? preview.flatMap { p in p.primaryImageTag.flatMap { env.apiClient.imageURL(itemId: p.id, maxWidth: 720, imageType: "Primary", tag: $0) } }
+        let ambientURL: URL? = series.flatMap { env.apiClient.primaryImageURL(for: $0, maxWidth: 180) }
+            ?? preview.flatMap { p in p.primaryImageTag.flatMap { env.apiClient.imageURL(itemId: p.id, maxWidth: 180, imageType: "Primary", tag: $0) } }
+
+        SeriesScreenContent(
+            title: title,
+            metaLine: metaParts.joined(separator: " · "),
+            primaryButtonText: primaryAction?.label ?? "播放第 1 集",
+            overview: DetailPolicies.cleanOverview(series?.overview),
+            seasons: seasons,
+            selectedSeason: vm.selectedSeason,
+            episodes: episodeCells,
+            isPlayed: vm.isPlayed,
+            posterURL: posterURL,
+            ambientSampleURL: ambientURL,
+            posterAspectRatio: series?.primaryImageAspectRatio ?? preview?.primaryImageAspectRatio,
+            containerWidth: containerWidth,
+            onBack: {
+                let beforeCount = env.navPath.count
+                E2ETraceBuffer.record("back.dismiss")
+                dismiss()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    if env.navPath.count >= beforeCount && !env.navPath.isEmpty {
+                        E2ETraceBuffer.record("back.fallbackPop")
+                        env.pop()
+                    }
+                }
+            },
+            onPrimaryPlay: {
+                if let ep = primaryAction?.episode ?? sortedAll.first {
+                    env.openPlayer(
+                        itemId: ep.id,
+                        title: "\(title) · \(ep.name)",
+                        resumeTicks: ep.userData?.playbackPositionTicks ?? 0,
+                        seriesId: vm.seriesId
+                    )
+                }
+            },
+            onTogglePlayed: {
+                Task { await vm.togglePlayed() }
+            },
+            onSelectSeason: { seasonNum in
+                vm.selectedSeason = seasonNum
+            },
+            onEpisodeClick: { cell in
+                let ep = currentSeasonEpisodes.first(where: { $0.id == cell.id })
+                env.openPlayer(
+                    itemId: cell.id,
+                    title: "\(title) · \(cell.title.isEmpty ? "第 \(cell.numberText) 集" : cell.title)",
+                    resumeTicks: ep?.userData?.playbackPositionTicks ?? 0,
+                    seriesId: vm.seriesId
+                )
+            }
+        )
+        .task {
+            await vm.ensureLoaded()
+        }
+        .lgHideNavBarWithSwipeBack()
+    }
+}
+
