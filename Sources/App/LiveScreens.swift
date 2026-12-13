@@ -106,7 +106,7 @@ struct LiveHomeScreen: View {
                 HomeScreenContent(
                     serverName: serverName,
                     serverInitial: serverInitial.isEmpty ? "L" : serverInitial,
-                    serverAvatarColor: isGallery ? LgColors.galleryAvatar : LgColors.customAvatar,
+                    serverAvatarColor: isGallery ? LgColors.galleryAvatar : LgColors.otherServerAvatar,
                     showcaseItems: showcaseItems,
                     countsText: countsText,
                     resumeItems: resumeCards,
@@ -135,7 +135,7 @@ struct LiveHomeScreen: View {
                     onResumeDelete: { card in
                         Task {
                             let ok = await vm.removeFromResume(itemId: card.id)
-                            env.bannerState.show(ok ? "已从继续观看移除" : "移除失败", tone: ok ? .success : .error)
+                            env.bannerState.show(ok ? "已从继续观看移除" : "移除失败", tone: ok ? .success : .danger)
                         }
                     },
                     onCategoryAllClick: { row in
@@ -517,7 +517,7 @@ struct LiveDetailScreen: View {
                         if let newState = await vm.toggleFavorite() {
                             env.bannerState.show(newState ? "已加入收藏" : "已取消收藏", tone: .success)
                         } else {
-                            env.bannerState.show("操作失败，请稍后重试", tone: .error)
+                            env.bannerState.show("操作失败，请稍后重试", tone: .danger)
                         }
                     }
                 },
@@ -526,7 +526,7 @@ struct LiveDetailScreen: View {
                         if let newState = await vm.togglePlayed() {
                             env.bannerState.show(newState ? "已标记为已看" : "已标记为未看", tone: .success)
                         } else {
-                            env.bannerState.show("操作失败，请稍后重试", tone: .error)
+                            env.bannerState.show("操作失败，请稍后重试", tone: .danger)
                         }
                     }
                 },
@@ -835,7 +835,7 @@ struct PlayerPlaceholderScreen: View {
                     .font(.system(size: 48))
                     .foregroundColor(.white)
                 Text(title)
-                    .lgTextStyle(LgType.sectionTitle)
+                    .lgTextStyle(LgType.title3)
                     .foregroundColor(.white)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 24)
