@@ -1015,4 +1015,13 @@ enum MpvHeaderPropertyHelper {
         }
         return result
     }
+
+    /// 供单元测试验证：创建真实 libmpv 实例设置单条含逗号 HTTP 头再读回数组。
+    static func testRoundTripSingleHttpHeader(_ headerLine: String) -> [String]? {
+        guard let handle = mpv_create() else { return nil }
+        defer { mpv_terminate_destroy(handle) }
+        guard mpv_initialize(handle) >= 0 else { return nil }
+        guard setSingleHttpHeader(handle, headerLine: headerLine) >= 0 else { return nil }
+        return readHttpHeaders(handle)
+    }
 }
