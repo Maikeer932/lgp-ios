@@ -56,6 +56,9 @@ final class MpvPlayerController: ObservableObject {
     private var recentMpvErrors: [String] = []
     private var appliedDefaultSubtitle: Bool = false
 
+    private var lastPositionUiPublishTime: TimeInterval = 0
+    private var latestRawPositionSeconds: Double = 0
+
     private let progressPolicy = ProgressReportPolicy()
     private var progressTimerTask: Task<Void, Never>?
     private var transcodeSeekTask: Task<Void, Never>?
@@ -403,6 +406,7 @@ final class MpvPlayerController: ObservableObject {
 
     private func startEventLoop(handle: OpaquePointer) {
         mpvQueue.async { [weak self] in
+            var lastTimePosDispatch: TimeInterval = 0
             while true {
                 guard let eventPtr = mpv_wait_event(handle, 0.25) else { continue }
                 let event = eventPtr.pointee
@@ -417,6 +421,13 @@ final class MpvPlayerController: ObservableObject {
                     if let propPtr = event.data?.assumingMemoryBound(to: mpv_event_property.self) {
                         let prop = propPtr.pointee
                         let name = prop.name.map { String(cString: $0) } ?? ""
+                        if name == "time-pos" {
+                            let now = ProcessInfo.processInfo.systemUptime
+                            if (now - lastTimePosDispatch) < 0.45 {
+                                continue
+                            }
+                            lastTimePosDispatch = now
+                        }
                         let fmt = prop.format
                         var doubleVal: Double? = nil
                         var flagVal: Bool? = nil
@@ -489,7 +500,13 @@ final class MpvPlayerController: ObservableObject {
         switch name {
         case "time-pos":
             if let v = doubleVal, v.isFinite {
-                positionSeconds = isTranscoding ? (transcodeStartOffsetSec + v) : v
+                let effective = isTranscoding ? (transcodeStartOffsetSec + v) : v
+                latestRawPositionSeconds = effective
+                let now = ProcessInfo.processInfo.systemUptime
+                if abs(effective - positionSeconds) >= 0.45 || (now - lastPositionUiPublishTime) >= 0.5 {
+                    lastPositionUiPublishTime = now
+                    positionSeconds = effective
+                }
             }
         case "duration":
             if let v = doubleVal, v.isFinite, v > 0 {
@@ -637,7 +654,7 @@ final class MpvPlayerController: ObservableObject {
             itemId: itemId,
             mediaSourceId: activeMediaSourceId,
             playSessionId: activePlaySessionId,
-            positionTicks: TimeTicks.secondsToTicks(positionSeconds),
+            positionTicks: TimeTicks.secondsToTicks(max(positionSeconds, latestRawPositionSeconds)),
             isPaused: paused
         )
     }
