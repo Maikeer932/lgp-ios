@@ -111,4 +111,21 @@ final class PlaybackCoreTests: XCTestCase {
         // 受本次播放最高流畅倍速限制
         XCTAssertEqual(LongPressSpeedPolicy.resolvedSpeed(preferredSpeed: 2.0, horizontalDragPt: 60, maxSmoothSpeed: 2.0), 2.0)
     }
+
+    func testHttpHeaderFieldsPreservesCommaInDeviceName() {
+        let authHeader = EmbyAuthHeader.build(
+            device: "iPhone17,1",
+            deviceId: "dev-test-1",
+            version: "0.5.0",
+            token: "tok-abc"
+        )
+        let expectedLine = "X-Emby-Authorization: \(authHeader)"
+        guard let headers = MpvHeaderPropertyHelper.testRoundTripSingleHttpHeader(expectedLine) else {
+            XCTFail("MpvHeaderPropertyHelper.testRoundTripSingleHttpHeader failed")
+            return
+        }
+        XCTAssertEqual(headers.count, 1, "带逗号的 Device 头必须保持为完整 1 行，实际被拆成 \(headers.count) 行")
+        XCTAssertEqual(headers.first, expectedLine)
+        XCTAssertTrue(headers.first?.contains("Device=\"iPhone17,1\"") == true)
+    }
 }
