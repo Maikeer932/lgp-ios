@@ -16,7 +16,18 @@ final class MpvPlayerController: ObservableObject {
     @Published var videoHeight: Int = 0
     @Published var audioTracks: [TrackOption] = []
     @Published var subtitleTracks: [TrackOption] = []
+    @Published var playbackRestarted: Bool = false
+    @Published var startupElapsedSeconds: Double = 0
+    @Published var activeSubtitleId: String = "no"
+    @Published var isChineseSubtitleSelected: Bool = false
     @Published var errorMessage: String? = nil
+
+    var probeStateString: String {
+        if errorMessage != nil { return "error" }
+        if playbackRestarted { return "playing" }
+        if isLoading { return "loading" }
+        return "idle"
+    }
 
     private let apiClient: EmbyApiClient
     private let sessionStore: SessionStore
@@ -41,6 +52,7 @@ final class MpvPlayerController: ObservableObject {
     private var usedResumeZeroReadahead: Bool = false
     private var alreadyRetried403: Bool = false
     private var lastUpstreamStatusCode: Int? = nil
+    private var lastMpvErrorCode: Int32 = 0
     private var appliedDefaultSubtitle: Bool = false
 
     private let progressPolicy = ProgressReportPolicy()
@@ -346,13 +358,17 @@ final class MpvPlayerController: ObservableObject {
         mpv_set_option_string(handle, "keep-open", "yes")
         mpv_set_option_string(handle, "save-position-on-quit", "no")
 
-        // iOS Metal / MoltenVK + VideoToolbox 硬解
+        // iOS Metal / MoltenVK；模拟器用软解 hwdec=no，真机照常用 videotoolbox
         var wid = Int64(Int(bitPattern: Unmanaged.passUnretained(layer).toOpaque()))
         mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &wid)
         mpv_set_option_string(handle, "vo", "gpu-next")
         mpv_set_option_string(handle, "gpu-api", "vulkan")
         mpv_set_option_string(handle, "gpu-context", "moltenvk")
+        #if targetEnvironment(simulator)
+        let hwdec = "no"
+        #else
         let hwdec = (sessionStore.decodeMode == .software) ? "no" : "videotoolbox"
+        #endif
         mpv_set_option_string(handle, "hwdec", hwdec)
         mpv_set_option_string(handle, "hwdec-codecs", "all")
 
@@ -429,8 +445,10 @@ final class MpvPlayerController: ObservableObject {
                 case MPV_EVENT_END_FILE:
                     if let endPtr = event.data?.assumingMemoryBound(to: mpv_event_end_file.self) {
                         let reason = endPtr.pointee.reason
+                        let errCode = endPtr.pointee.error
                         if reason == MPV_END_FILE_REASON_ERROR {
                             Task { @MainActor [weak self] in
+                                self?.lastMpvErrorCode = errCode
                                 self?.handleEndFileError()
                             }
                         }
@@ -487,8 +505,10 @@ final class MpvPlayerController: ObservableObject {
 
         if !firstFrameReported {
             firstFrameReported = true
+            playbackRestarted = true
             let elapsed = max(0, ProcessInfo.processInfo.systemUptime - startupBeginTime)
-            NSLog("[Player] First frame itemId=%@ elapsed=%.2fs transcoding=%@", itemId, elapsed, isTranscoding ? "yes" : "no")
+            startupElapsedSeconds = elapsed
+            NSLog("[Player] 起播 %.2f 秒 itemId=%@ transcoding=%@", elapsed, itemId, isTranscoding ? "yes" : "no")
             reportStartNonBlocking()
             startPeriodicProgressTimer()
         }
@@ -510,7 +530,8 @@ final class MpvPlayerController: ObservableObject {
         }
         isLoading = false
         isBuffering = false
-        errorMessage = "播放出错，点击重试"
+        let errStr = mpv_error_string(lastMpvErrorCode).map { String(cString: $0) } ?? "unknown"
+        errorMessage = "mpv_error(\(lastMpvErrorCode)): \(errStr)"
     }
 
     // MARK: - 轨道与默认字幕选择
@@ -551,6 +572,7 @@ final class MpvPlayerController: ObservableObject {
         }
         audioTracks = audios
         subtitleTracks = subs
+        syncActiveSubtitleState()
     }
 
     private func applySubtitlePreferenceIfNeeded() {
@@ -565,6 +587,18 @@ final class MpvPlayerController: ObservableObject {
             }
         case .original:
             break
+        }
+        syncActiveSubtitleState()
+    }
+
+    private func syncActiveSubtitleState() {
+        let rawSid = getMpvString("sid") ?? "no"
+        activeSubtitleId = rawSid.isEmpty ? "no" : rawSid
+        if let sidInt = Int(activeSubtitleId),
+           let track = subtitleTracks.first(where: { $0.id == sidInt }) {
+            isChineseSubtitleSelected = SubtitleSelector.isChineseSubtitle(track)
+        } else {
+            isChineseSubtitleSelected = false
         }
     }
 

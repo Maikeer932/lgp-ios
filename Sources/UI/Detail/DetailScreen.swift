@@ -357,6 +357,7 @@ struct DetailScreenContent: View {
                     useMaterial: false,
                     action: onPlay
                 )
+                .accessibilityIdentifier("detail_play_button")
                 .padding(.horizontal, 36)
             }
 

@@ -19,6 +19,8 @@ final class AppEnvironment: ObservableObject {
     @Published var scrollToTopToken: [LgBottomTab: Int] = [.home: 0, .rooms: 0, .settings: 0]
     @Published var activeServerVersion: Int = 0
 
+    private var e2ePendingDetailItemId: String? = nil
+
     // 根 tab ViewModels（常驻保活）
     let homeViewModel: HomeViewModel
     let favoritesViewModel: FavoritesViewModel
@@ -34,6 +36,14 @@ final class AppEnvironment: ObservableObject {
         let store = SessionStore()
         if resetForE2E {
             store.clearAllForTesting()
+            let args = CommandLine.arguments
+            if let idx = args.firstIndex(of: "-e2e-open-detail"), idx + 1 < args.count {
+                let target = args[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !target.isEmpty { self.e2ePendingDetailItemId = target }
+            } else if let envTarget = ProcessInfo.processInfo.environment["LG_E2E_OPEN_DETAIL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !envTarget.isEmpty {
+                self.e2ePendingDetailItemId = envTarget
+            }
         }
         let counter = RequestCounter()
         let certStore = ServerCertTrustStore()
@@ -78,10 +88,17 @@ final class AppEnvironment: ObservableObject {
         clearSecondaryViewModels()
         homeViewModel.resetForServerSwitch()
         favoritesViewModel.reset()
-        navPath = []
         selectedTab = .home
         enteredMainShell = true
         activeServerVersion += 1
+
+        if let targetItemId = e2ePendingDetailItemId {
+            e2ePendingDetailItemId = nil
+            navPath = [.detail(itemId: targetItemId, preview: nil)]
+            return
+        }
+
+        navPath = []
         Task {
             if sessionStore.activeServer?.isGallery == true {
                 _ = await apiClient.refreshGalleryLine2Entitlement()

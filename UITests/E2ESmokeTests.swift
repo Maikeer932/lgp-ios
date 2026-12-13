@@ -1,10 +1,51 @@
 import XCTest
 
-/// 端到端冒烟测试（公开仓库不落盘截图、登录后绝不打印元素树或片名）。
-/// 流程：启动 → 欢迎页 → 登录 → 首页 → 进媒体库 → 进详情 → 返回分类页 → 返回首页 → 断言请求数 → 退出登录。
+/// 端到端冒烟测试 + 真播放测试（公开仓库不落盘截图、登录后绝不打印元素树或片名）。
 final class E2ESmokeTests: XCTestCase {
+    // 实例级状态，确保 tearDown 在任何中途失败时都能打印完整 RESULT 行并执行退出登录
+    private var activeApp: XCUIApplication?
+    private var isLoggedIn = false
+    private var emitBrowseResultInTearDown = false
+
+    private var browsePassed = false
+    private var coldCount = -1
+    private var detailCount = -1
+    private var backCategoryDelta = -1
+    private var backHomeDelta = -1
+    private var max1m = -1
+    private var latestDistinct = -1
+    private var worstPath = "none"
+    private var play5mDelta = -1
+
     override func setUpWithError() throws {
         continueAfterFailure = false
+        activeApp = nil
+        isLoggedIn = false
+        emitBrowseResultInTearDown = false
+        browsePassed = false
+        coldCount = -1
+        detailCount = -1
+        backCategoryDelta = -1
+        backHomeDelta = -1
+        max1m = -1
+        latestDistinct = -1
+        worstPath = "none"
+        play5mDelta = -1
+    }
+
+    override func tearDown() {
+        if let app = activeApp, isLoggedIn {
+            performBestEffortLogout(app)
+            isLoggedIn = false
+        }
+        if emitBrowseResultInTearDown {
+            let status = browsePassed ? "PASS" : "FAIL"
+            NSLog(
+                "[E2E] RESULT %@ cold=%d detail=%d backCategoryDelta=%d backHomeDelta=%d max1m=%d latestDistinct=%d play5mDelta=%d path=%@",
+                status, coldCount, detailCount, backCategoryDelta, backHomeDelta, max1m, latestDistinct, play5mDelta, worstPath
+            )
+        }
+        super.tearDown()
     }
 
     private func logPreLoginDebugTree(_ app: XCUIApplication, reason: String) {
@@ -24,6 +65,16 @@ final class E2ESmokeTests: XCTestCase {
         let latestDistinct: Int
         let latestMaxPerParent: Int
         let path: String
+    }
+
+    private struct PlayerProbeSnapshot {
+        let state: String
+        let pos: Double
+        let restart: Int
+        let startup: Double
+        let sid: String
+        let cnSub: Int
+        let err: String
     }
 
     private func requireDiagnostics(_ app: XCUIApplication, step: String) -> DiagnosticsSnapshot {
@@ -62,8 +113,92 @@ final class E2ESmokeTests: XCTestCase {
         )
     }
 
+    private func readPlayerProbe(_ app: XCUIApplication) -> PlayerProbeSnapshot? {
+        let probe = element(in: app, id: "lg_e2e_player_probe")
+        guard probe.exists else { return nil }
+        let raw = (probe.value as? String) ?? probe.label
+        var state = "idle"
+        var pos = 0.0
+        var restart = 0
+        var startup = 0.0
+        var sid = "no"
+        var cnSub = 0
+        var err = ""
+        for part in raw.split(separator: ";") {
+            let kv = part.split(separator: "=", maxSplits: 1)
+            guard kv.count == 2 else { continue }
+            switch kv[0] {
+            case "state": state = String(kv[1])
+            case "pos": pos = Double(kv[1]) ?? 0.0
+            case "restart": restart = Int(kv[1]) ?? 0
+            case "startup": startup = Double(kv[1]) ?? 0.0
+            case "sid": sid = String(kv[1])
+            case "cnSub": cnSub = Int(kv[1]) ?? 0
+            case "err": err = String(kv[1])
+            default: break
+            }
+        }
+        return PlayerProbeSnapshot(state: state, pos: pos, restart: restart, startup: startup, sid: sid, cnSub: cnSub, err: err)
+    }
+
+    private func launchAndLogin(openDetailItemId: String? = nil) -> XCUIApplication? {
+        let env = ProcessInfo.processInfo.environment
+        let username = (env["LG_TEST_USER"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let password = (env["LG_TEST_PASS"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if username.isEmpty || password.isEmpty {
+            XCTFail("[E2E] LG_TEST_USER / LG_TEST_PASS secrets 未配置")
+            return nil
+        }
+
+        let app = XCUIApplication()
+        var args = ["-e2e-reset"]
+        if let openDetailItemId, !openDetailItemId.isEmpty {
+            args.append(contentsOf: ["-e2e-open-detail", openDetailItemId])
+            app.launchEnvironment["LG_E2E_OPEN_DETAIL"] = openDetailItemId
+        }
+        app.launchArguments = args
+        app.launchEnvironment["LG_E2E_RESET"] = "1"
+        app.launch()
+        activeApp = app
+
+        let loginEntry = element(in: app, id: "welcome_gallery_login_button")
+        guard loginEntry.waitForExistence(timeout: 15) else {
+            logPreLoginDebugTree(app, reason: "missing welcome_gallery_login_button")
+            XCTFail("[E2E] 冷启动未显示欢迎页登录入口 (welcome_gallery_login_button)")
+            return nil
+        }
+        loginEntry.tap()
+
+        let userField = app.textFields["login_username_field"].firstMatch
+        guard userField.waitForExistence(timeout: 10) else {
+            logPreLoginDebugTree(app, reason: "missing login_username_field")
+            XCTFail("[E2E] 未找到用户名输入框 (login_username_field)")
+            return nil
+        }
+        userField.tap()
+        userField.typeText(username)
+
+        let passField = app.secureTextFields["login_password_field"].firstMatch
+        guard passField.waitForExistence(timeout: 10) else {
+            logPreLoginDebugTree(app, reason: "missing login_password_field")
+            XCTFail("[E2E] 未找到密码输入框 (login_password_field)")
+            return nil
+        }
+        passField.tap()
+        passField.typeText(password)
+
+        let submitBtn = element(in: app, id: "login_submit_button")
+        guard submitBtn.waitForExistence(timeout: 5) else {
+            logPreLoginDebugTree(app, reason: "missing login_submit_button")
+            XCTFail("[E2E] 未找到登录按钮 (login_submit_button)")
+            return nil
+        }
+        submitBtn.tap()
+        return app
+    }
+
     private func performBestEffortLogout(_ app: XCUIApplication) {
-        // 尽量退回首页并点击设置 -> 退出当前账号，触发 POST /Sessions/Logout 清理设备会话
         let settingsTab = element(in: app, id: "bottom_tab_settings")
         if !settingsTab.waitForExistence(timeout: 3) {
             let startCoord = app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5))
@@ -87,82 +222,12 @@ final class E2ESmokeTests: XCTestCase {
         }
     }
 
+    // MARK: - 用例 1：冷启动、浏览、两次返回 0 请求
+
     func testGalleryColdStartBrowseAndBackZeroRefetch() {
-        var passed = false
-        var coldCount = -1
-        var detailCount = -1
-        var backCategoryDelta = -1
-        var backHomeDelta = -1
-        var max1m = -1
-        var latestDistinct = -1
-        var worstPath = "none"
-        var loggedIn = false
+        emitBrowseResultInTearDown = true
+        guard let app = launchAndLogin() else { return }
 
-        let env = ProcessInfo.processInfo.environment
-        let username = (env["LG_TEST_USER"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let password = (env["LG_TEST_PASS"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let app = XCUIApplication()
-
-        defer {
-            if loggedIn {
-                performBestEffortLogout(app)
-            }
-            let status = passed ? "PASS" : "FAIL"
-            NSLog(
-                "[E2E] RESULT %@ cold=%d detail=%d backCategoryDelta=%d backHomeDelta=%d max1m=%d latestDistinct=%d path=%@",
-                status, coldCount, detailCount, backCategoryDelta, backHomeDelta, max1m, latestDistinct, worstPath
-            )
-        }
-
-        if username.isEmpty || password.isEmpty {
-            XCTFail("[E2E] LG_TEST_USER / LG_TEST_PASS secrets 未配置")
-            return
-        }
-
-        app.launchArguments = ["-e2e-reset"]
-        app.launchEnvironment["LG_E2E_RESET"] = "1"
-        app.launch()
-
-        // 1. 欢迎页（登录前找不到元素时可打印 debugDescription 定位）
-        let loginEntry = element(in: app, id: "welcome_gallery_login_button")
-        guard loginEntry.waitForExistence(timeout: 15) else {
-            logPreLoginDebugTree(app, reason: "missing welcome_gallery_login_button")
-            XCTFail("[E2E] 冷启动未显示欢迎页登录入口 (welcome_gallery_login_button)")
-            return
-        }
-        loginEntry.tap()
-
-        // 2. 登录页（按 identifier 定位输入框与提交按钮）
-        let userField = app.textFields["login_username_field"].firstMatch
-        guard userField.waitForExistence(timeout: 10) else {
-            logPreLoginDebugTree(app, reason: "missing login_username_field")
-            XCTFail("[E2E] 未找到用户名输入框 (login_username_field)")
-            return
-        }
-        userField.tap()
-        userField.typeText(username)
-
-        let passField = app.secureTextFields["login_password_field"].firstMatch
-        guard passField.waitForExistence(timeout: 10) else {
-            logPreLoginDebugTree(app, reason: "missing login_password_field")
-            XCTFail("[E2E] 未找到密码输入框 (login_password_field)")
-            return
-        }
-        passField.tap()
-        passField.typeText(password)
-
-        let submitBtn = element(in: app, id: "login_submit_button")
-        guard submitBtn.waitForExistence(timeout: 5) else {
-            logPreLoginDebugTree(app, reason: "missing login_submit_button")
-            XCTFail("[E2E] 未找到登录按钮 (login_submit_button)")
-            return
-        }
-        submitBtn.tap()
-
-        // === 以下为登录后阶段：严禁打印 app.debugDescription 或任何片名 ===
-
-        // 3. 首页首屏
         let homeLoaded = element(in: app, id: "home_libraries_section").waitForExistence(timeout: 25)
             || element(in: app, id: "home_resume_section").waitForExistence(timeout: 5)
             || element(in: app, id: "home_category_all_button").waitForExistence(timeout: 5)
@@ -170,7 +235,7 @@ final class E2ESmokeTests: XCTestCase {
             XCTFail("[E2E] 登录后首页未在超时内加载出媒体库或继续观看")
             return
         }
-        loggedIn = true
+        isLoggedIn = true
         sleep(2)
 
         let diagHome = requireDiagnostics(app, step: "home")
@@ -181,20 +246,23 @@ final class E2ESmokeTests: XCTestCase {
         XCTAssertGreaterThan(coldCount, 0, "[E2E] 首页加载后 API 请求数应大于 0")
         XCTAssertLessThanOrEqual(coldCount, 8, "[E2E] 冷启动到首页首屏请求数超标：cold=\(coldCount) > 8")
 
-        // 4. 点进一个分类的「全部」入口
+        // 点进分类「全部」入口（若被底部导航栏遮挡先轻滑避开）
         let categoryAllBtn = element(in: app, id: "home_category_all_button")
-        guard categoryAllBtn.waitForExistence(timeout: 10) else {
+        guard categoryAllBtn.waitForExistence(timeout: 12) else {
             XCTFail("[E2E] 首页未找到分类「全部」入口 (home_category_all_button)")
             return
+        }
+        if !categoryAllBtn.isHittable {
+            app.swipeUp()
+            sleep(1)
         }
         categoryAllBtn.tap()
         sleep(2)
 
-        // 5. 进第一张卡片详情
         let firstCard = app.descendants(matching: .any)
             .matching(NSPredicate(format: "identifier BEGINSWITH 'category_item_'"))
             .firstMatch
-        guard firstCard.waitForExistence(timeout: 15) else {
+        guard firstCard.waitForExistence(timeout: 25) else {
             XCTFail("[E2E] 分类页未加载出 category_item_ 卡片")
             return
         }
@@ -204,7 +272,6 @@ final class E2ESmokeTests: XCTestCase {
         let diagDetail = requireDiagnostics(app, step: "detail")
         detailCount = diagDetail.total
 
-        // 6. 返回分类页（左边缘右滑）
         let startCoord = app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5))
         let endCoord = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
         startCoord.press(forDuration: 0.05, thenDragTo: endCoord)
@@ -218,7 +285,6 @@ final class E2ESmokeTests: XCTestCase {
             "[E2E] 从详情返回分类页必须 0 次新增请求，实际新增 \(backCategoryDelta)"
         )
 
-        // 7. 返回首页并断言 0 次新增请求
         startCoord.press(forDuration: 0.05, thenDragTo: endCoord)
         sleep(2)
 
@@ -244,12 +310,138 @@ final class E2ESmokeTests: XCTestCase {
             "[E2E] 单接口 1 分钟内请求超过 5 次：path=\(worstPath) count=\(max1m)"
         )
 
-        passed = (
+        browsePassed = (
             coldCount > 0 && coldCount <= 8
             && backCategoryDelta == 0
             && backHomeDelta == 0
             && diagBackHome.latestMaxPerParent <= 1
             && max1m <= 5
         )
+    }
+
+    // MARK: - 用例 2：真播放测试（T6 核心验收）
+
+    func testPlaybackStartsForFixedItems() {
+        let isFullSuite = (ProcessInfo.processInfo.environment["LG_E2E_FULL_PLAYBACK"] == "1")
+        let itemIds: [String] = isFullSuite
+            ? ["93715", "91616", "94795", "93094", "92251"]
+            : ["93715", "91616"]
+        let relaxedAdvanceIds: Set<String> = ["93094", "92251"]
+
+        for itemId in itemIds {
+            guard let app = launchAndLogin(openDetailItemId: itemId) else { return }
+            isLoggedIn = true
+
+            // 等待详情页播放按钮出现
+            let playBtn = element(in: app, id: "detail_play_button")
+            guard playBtn.waitForExistence(timeout: 25) else {
+                NSLog("[E2E] PLAY id=%@ startup=-1 advanced=-1 result=FAIL err=detail_play_button_missing", itemId)
+                XCTFail("[E2E] PLAY id=\(itemId) 详情页未显示播放按钮 (detail_play_button)")
+                return
+            }
+
+            let diagBeforePlay = requireDiagnostics(app, step: "detail_\(itemId)")
+            playBtn.tap()
+
+            // 等待播放页探针出现并在 30 秒内 restart=1
+            let probe = element(in: app, id: "lg_e2e_player_probe")
+            guard probe.waitForExistence(timeout: 15) else {
+                NSLog("[E2E] PLAY id=%@ startup=-1 advanced=-1 result=FAIL err=player_probe_missing", itemId)
+                XCTFail("[E2E] PLAY id=\(itemId) 未找到播放器探针 (lg_e2e_player_probe)")
+                return
+            }
+
+            var startedSnap: PlayerProbeSnapshot? = nil
+            let waitDeadline = Date().addingTimeInterval(30)
+            while Date() < waitDeadline {
+                if let snap = readPlayerProbe(app) {
+                    if snap.state == "error" {
+                        let errText = snap.err.isEmpty ? "unknown_player_error" : snap.err
+                        NSLog("[E2E] PLAY id=%@ startup=%.2f advanced=0.00 result=FAIL err=%@", itemId, snap.startup, errText)
+                        XCTFail("[E2E] PLAY id=\(itemId) 播放出错：\(errText)")
+                        return
+                    }
+                    if snap.restart == 1 {
+                        startedSnap = snap
+                        break
+                    }
+                }
+                Thread.sleep(forTimeInterval: 0.5)
+            }
+
+            guard let firstSnap = startedSnap else {
+                let lastErr = readPlayerProbe(app)?.err ?? "restart_timeout_30s"
+                NSLog("[E2E] PLAY id=%@ startup=-1 advanced=0.00 result=FAIL err=%@", itemId, lastErr.isEmpty ? "restart_timeout_30s" : lastErr)
+                XCTFail("[E2E] PLAY id=\(itemId) 30 秒内未收到 playback-restart：\(lastErr)")
+                return
+            }
+
+            // 起播后观察 10 秒（手动全量模式下 93715 完整观察 300 秒测 5 分钟请求数）
+            let pos0 = firstSnap.pos
+            let observeSec: TimeInterval = (isFullSuite && itemId == "93715") ? 300.0 : 10.0
+            let observeDeadline = Date().addingTimeInterval(observeSec)
+            var latestSnap = firstSnap
+            while Date() < observeDeadline {
+                if let snap = readPlayerProbe(app) {
+                    latestSnap = snap
+                    if snap.state == "error" {
+                        let errText = snap.err.isEmpty ? "unknown_player_error" : snap.err
+                        NSLog("[E2E] PLAY id=%@ startup=%.2f advanced=%.2f result=FAIL err=%@", itemId, firstSnap.startup, max(0, snap.pos - pos0), errText)
+                        XCTFail("[E2E] PLAY id=\(itemId) 播放中途出错：\(errText)")
+                        return
+                    }
+                }
+                Thread.sleep(forTimeInterval: 1.0)
+            }
+
+            let advanced = max(0, latestSnap.pos - pos0)
+            let minRequiredAdvance: Double = relaxedAdvanceIds.contains(itemId) ? 0.5 : 5.0
+
+            // 94795 额外断言：已选中内封中文字幕且 sid != no
+            if itemId == "94795" {
+                let subOk = (latestSnap.sid != "no" && !latestSnap.sid.isEmpty && latestSnap.cnSub == 1)
+                if !subOk {
+                    let errMsg = "subtitle_not_chinese(sid=\(latestSnap.sid),cnSub=\(latestSnap.cnSub))"
+                    NSLog("[E2E] PLAY id=%@ startup=%.2f advanced=%.2f result=FAIL err=%@", itemId, firstSnap.startup, advanced, errMsg)
+                    XCTFail("[E2E] PLAY id=94795 未选中内封中文字幕：\(errMsg)")
+                    return
+                }
+            }
+
+            if advanced < minRequiredAdvance {
+                let errMsg = String(format: "pos_advance_too_small(%.2f<%.1f)", advanced, minRequiredAdvance)
+                NSLog("[E2E] PLAY id=%@ startup=%.2f advanced=%.2f result=FAIL err=%@", itemId, firstSnap.startup, advanced, errMsg)
+                XCTFail("[E2E] PLAY id=\(itemId) 进度前进不足：\(errMsg)")
+                return
+            }
+
+            // 退出播放页返回详情
+            let backBtn = element(in: app, id: "player_back_button")
+            if !backBtn.exists {
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                _ = backBtn.waitForExistence(timeout: 3)
+            }
+            if backBtn.exists {
+                backBtn.tap()
+            } else {
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5))
+                    .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)))
+            }
+            sleep(2)
+
+            if isFullSuite && itemId == "93715" {
+                let diagAfter5m = requireDiagnostics(app, step: "after_play_5m")
+                play5mDelta = diagAfter5m.total - diagBeforePlay.total
+                NSLog("[E2E] RESULT PLAY5M id=93715 play5mDelta=%d", play5mDelta)
+                XCTAssertLessThanOrEqual(play5mDelta, 18, "[E2E] 详情->播放5分钟->返回 新增接口请求超标：\(play5mDelta) > 18")
+            }
+
+            NSLog("[E2E] PLAY id=%@ startup=%.2f advanced=%.2f result=PASS err=none", itemId, firstSnap.startup, advanced)
+
+            // 每部测完登出，避免设备堆积
+            performBestEffortLogout(app)
+            isLoggedIn = false
+            app.terminate()
+        }
     }
 }

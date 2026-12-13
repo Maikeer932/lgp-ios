@@ -77,6 +77,7 @@ struct PlayerCoreScreen: View {
                         ) {
                             exitPlayer()
                         }
+                        .accessibilityIdentifier("player_back_button")
                         Text(controller.title)
                             .lgTextStyle(LgType.headline)
                             .foregroundColor(.white)
@@ -128,6 +129,30 @@ struct PlayerCoreScreen: View {
                     .padding(.bottom, 20)
                 }
                 .transition(.opacity)
+            }
+
+            // 仅在 -e2e-reset 模式下挂载播放器状态探针（不输出片名）
+            if CommandLine.arguments.contains("-e2e-reset") {
+                let errClean = (controller.errorMessage ?? "")
+                    .replacingOccurrences(of: ";", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
+                let probe = String(
+                    format: "state=%@;pos=%.2f;restart=%d;startup=%.2f;sid=%@;cnSub=%d;err=%@",
+                    controller.probeStateString,
+                    controller.positionSeconds,
+                    controller.playbackRestarted ? 1 : 0,
+                    controller.startupElapsedSeconds,
+                    controller.activeSubtitleId,
+                    controller.isChineseSubtitleSelected ? 1 : 0,
+                    errClean
+                )
+                Text(probe)
+                    .font(.system(size: 1))
+                    .opacity(0.01)
+                    .allowsHitTesting(false)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityIdentifier("lg_e2e_player_probe")
+                    .accessibilityValue(probe)
             }
         }
         .statusBarHidden(true)

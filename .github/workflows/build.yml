@@ -16,7 +16,7 @@ permissions:
 jobs:
   build-ios-player:
     runs-on: macos-15
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -195,10 +195,11 @@ jobs:
           LG_TEST_PASS: ${{ secrets.LG_TEST_PASS }}
           TEST_RUNNER_LG_TEST_USER: ${{ secrets.LG_TEST_USER }}
           TEST_RUNNER_LG_TEST_PASS: ${{ secrets.LG_TEST_PASS }}
+          TEST_RUNNER_LG_E2E_FULL_PLAYBACK: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
         run: |
           set -euo pipefail
           if [ -z "${LG_TEST_USER:-}" ] || [ -z "${LG_TEST_PASS:-}" ]; then
-            echo "[E2E] RESULT FAIL cold=-1 detail=-1 backCategoryDelta=-1 backHomeDelta=-1 max1m=-1 latestDistinct=-1 path=secrets_missing" | tee "$RUNNER_TEMP/E2E_RESULT.txt"
+            echo "[E2E] RESULT FAIL cold=-1 detail=-1 backCategoryDelta=-1 backHomeDelta=-1 max1m=-1 latestDistinct=-1 play5mDelta=-1 path=secrets_missing" | tee "$RUNNER_TEMP/E2E_RESULT.txt"
             echo "ERROR: LG_TEST_USER / LG_TEST_PASS secrets 未配置，E2E 失败。"
             exit 1
           fi
@@ -214,7 +215,7 @@ jobs:
           E2E_RC=$?
           set -e
           grep -E '\[E2E\]|Assertion Failure|XCTAssert' "$E2E_LOG" || true
-          grep -E '\[E2E\] RESULT ' "$E2E_LOG" | tail -n 1 > "$RUNNER_TEMP/E2E_RESULT.txt" || true
+          grep -E '\[E2E\] (RESULT |PLAY )' "$E2E_LOG" > "$RUNNER_TEMP/E2E_RESULT.txt" || true
           exit "$E2E_RC"
 
       - name: Shutdown iOS Simulator
