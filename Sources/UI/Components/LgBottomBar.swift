@@ -84,7 +84,12 @@ struct LgBottomBar: View {
                             )
                     }
                 }
-                .accessibilityIdentifier("lg_bottom_bar_pill")
+                .overlay {
+                    Color.clear
+                        .allowsHitTesting(false)
+                        .accessibilityElement()
+                        .accessibilityIdentifier("lg_bottom_bar_pill")
+                }
                 .padding(.horizontal, onSearchClick != nil ? 18 : 32)
                 .padding(.bottom, barBottom)
             }

@@ -115,7 +115,13 @@ struct AppRootView: View {
             }
             .frame(width: w)
             .frame(maxHeight: .infinity)
-            .accessibilityIdentifier("main_tab_shell_root")
+            .overlay {
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .allowsHitTesting(false)
+                    .accessibilityElement()
+                    .accessibilityIdentifier("main_tab_shell_root")
+            }
         }
     }
 

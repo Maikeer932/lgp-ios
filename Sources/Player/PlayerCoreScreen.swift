@@ -37,9 +37,22 @@ struct PlayerCoreScreen: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            MpvVideoViewRepresentable { layer in
-                controller.attachLayerAndStart(layer)
-            }
+            MpvVideoViewRepresentable(
+                renderPreset: controller.activeRenderPreset,
+                lockDrawableAfterFirstFrame: controller.playbackRestarted,
+                onLayoutStats: { count, bounds, drawable, scale, nativeScale in
+                    controller.updateLayoutStats(
+                        count: count,
+                        bounds: bounds,
+                        drawable: drawable,
+                        scale: scale,
+                        nativeScale: nativeScale
+                    )
+                },
+                onLayerReady: { layer in
+                    controller.attachLayerAndStart(layer)
+                }
+            )
             .ignoresSafeArea()
             .contentShape(Rectangle())
             .onTapGesture {
@@ -182,6 +195,8 @@ struct PlayerCoreScreen: View {
                             Text("帧率：disp=\(controller.diagDisplayFps) estDisp=\(controller.diagEstDisplayFps) vf=\(controller.diagEstVfFps) src=\(controller.diagContainerFps)")
                             Text("同步：vsyncJitter=\(controller.diagVsyncJitter) avsync=\(controller.diagAvsync)")
                             Text("掉帧：VO \(controller.frameDropCount) / 解码 \(controller.decoderFrameDropCount) / delayed \(controller.diagVoDelayedFrames) / mistimed \(controller.diagMistimedFrames)")
+                            Text("布局：n=\(controller.diagLayoutCount) bounds=\(controller.diagBoundsText) drawable=\(controller.diagDrawableText) scale=\(controller.diagScaleText)")
+                            Text("swapchain 重建：\(controller.diagSwapchainRebuildCount)")
                             Text(String(format: "缓冲领先：%.1f 秒 · 速度：%@", controller.bufferAheadSeconds, Self.formatSpeed(controller.cacheSpeedBytesPerSec)))
                         }
                         .lgTextStyle(LgType.caption2, tabularNums: true)
@@ -241,6 +256,9 @@ struct PlayerCoreScreen: View {
         .statusBarHidden(true)
         .onChange(of: showDiagOverlay) { visible in
             controller.isDiagOverlayVisible = visible
+            if visible {
+                controller.refreshDiagOverlayNow()
+            }
         }
         .onDisappear {
             controller.shutdown()

@@ -4,7 +4,7 @@ import Libmpv
 import QuartzCore
 import UIKit
 
-/// 真机渲染试验预设（M1-P5：存进 UserDefaults，下次打开播放器生效；E2E 固定预设 1）。
+/// 真机渲染试验预设（M1-P5/P7：存进 UserDefaults，下次打开播放器生效；E2E 固定预设 1）。
 enum PlayerRenderPreset: Int, CaseIterable {
     case preset1 = 1
     case preset2 = 2
@@ -12,6 +12,9 @@ enum PlayerRenderPreset: Int, CaseIterable {
     case preset4 = 4
     case preset5 = 5
     case preset6 = 6
+    case preset7 = 7
+    case preset8 = 8
+    case preset9 = 9
 
     private static let storageKey = "lg_player_render_preset"
 
@@ -23,6 +26,9 @@ enum PlayerRenderPreset: Int, CaseIterable {
         case .preset4: return "预设 4：vulkan-swap-mode=mailbox"
         case .preset5: return "预设 5：hwdec=videotoolbox-copy"
         case .preset6: return "预设 6：video-sync=display-resample"
+        case .preset7: return "预设 7：不手设 drawableSize"
+        case .preset8: return "预设 8：整数防抖+首帧锁定 drawableSize"
+        case .preset9: return "预设 9：预设 8 + 弹出后不调方向更新"
         }
     }
 
@@ -91,9 +97,16 @@ final class MpvPlayerController: ObservableObject {
     @Published var diagCurrentVo: String = "-"
     @Published var diagGpuApi: String = "-"
     @Published var diagHwdecInterop: String = "-"
+    // M1-P7 布局与 swapchain 诊断字段
+    @Published var diagLayoutCount: Int = 0
+    @Published var diagBoundsText: String = "-"
+    @Published var diagDrawableText: String = "-"
+    @Published var diagScaleText: String = "-"
+    @Published var diagSwapchainRebuildCount: Int = 0
 
     var isDiagOverlayVisible: Bool = false
     let activeRenderPreset: PlayerRenderPreset
+    private let swapchainCounter = ThreadSafeIntCounter()
 
     var probeStateString: String {
         if errorMessage != nil { return "error" }
@@ -220,6 +233,18 @@ final class MpvPlayerController: ObservableObject {
         Task {
             await startPlayback(forceFresh: true, reason: .startPlayback)
         }
+    }
+
+    func updateLayoutStats(count: Int, bounds: CGSize, drawable: CGSize, scale: CGFloat, nativeScale: CGFloat) {
+        diagLayoutCount = count
+        diagBoundsText = String(format: "%.1f×%.1f", bounds.width, bounds.height)
+        diagDrawableText = String(format: "%.0f×%.0f", drawable.width, drawable.height)
+        diagScaleText = String(format: "%.2f/%.2f", scale, nativeScale)
+    }
+
+    func refreshDiagOverlayNow() {
+        diagSwapchainRebuildCount = swapchainCounter.value
+        sampleDownloadStatsAsync()
     }
 
     func togglePlayPause() {
@@ -559,9 +584,13 @@ final class MpvPlayerController: ObservableObject {
                 break // 已在上方 hwdec 分支生效
             case .preset6:
                 mpv_set_option_string(handle, "video-sync", "display-resample")
+            case .preset7, .preset8, .preset9:
+                break // 预设 7/8/9 在 MpvMetalLayerView / PlayerWindowPresenter 生效
             }
 
-            mpv_request_log_messages(handle, "warn")
+            // M1-P7：全局保持 warn，仅将 vo 模块提到 v 以便计数 swapchain/resize 重建（只计数，不打印日志）
+            mpv_set_option_string(handle, "msg-level", "all=warn,vo=v")
+            mpv_request_log_messages(handle, "v")
 
             let initStatus = mpv_initialize(handle)
             if initStatus < 0 {
@@ -705,6 +734,12 @@ final class MpvPlayerController: ObservableObject {
                         let prefix = msgPtr.pointee.prefix.map { String(cString: $0) } ?? ""
                         let text = msgPtr.pointee.text.map { String(cString: $0) } ?? ""
                         let lvl = msgPtr.pointee.log_level
+                        if prefix.hasPrefix("vo") {
+                            let lower = text.lowercased()
+                            if lower.contains("swapchain") || lower.contains("resize") || lower.contains("reconfig") {
+                                self.swapchainCounter.increment()
+                            }
+                        }
                         if text.contains("403") {
                             Task { @MainActor [weak self] in
                                 self?.lastUpstreamStatusCode = 403
@@ -1107,12 +1142,19 @@ final class MpvPlayerController: ObservableObject {
             if captureDiagOverlay {
                 func fmtDouble(_ name: String, _ digits: Int) -> String {
                     var v: Double = 0
-                    guard mpv_get_property(handle, name, MPV_FORMAT_DOUBLE, &v) >= 0, v.isFinite else { return "-" }
-                    return String(format: "%.\(digits)f", v)
+                    let rc = mpv_get_property(handle, name, MPV_FORMAT_DOUBLE, &v)
+                    if rc >= 0, v.isFinite {
+                        return String(format: "%.\(digits)f", v)
+                    }
+                    if let s = Self.getStringOnQueue(handle: handle, name: name), let dv = Double(s), dv.isFinite {
+                        return String(format: "%.\(digits)f", dv)
+                    }
+                    return "na(\(rc))"
                 }
                 func fmtInt(_ name: String) -> String {
                     var v: Int64 = 0
-                    guard mpv_get_property(handle, name, MPV_FORMAT_INT64, &v) >= 0 else { return "-" }
+                    let rc = mpv_get_property(handle, name, MPV_FORMAT_INT64, &v)
+                    guard rc >= 0 else { return "na(\(rc))" }
                     return String(v)
                 }
                 func fmtStr(_ name: String) -> String {
@@ -1160,6 +1202,7 @@ final class MpvPlayerController: ObservableObject {
                     self.diagCurrentVo = extDiag["current-vo"] ?? "-"
                     self.diagGpuApi = extDiag["gpu-api"] ?? "-"
                     self.diagHwdecInterop = extDiag["hwdec-interop"] ?? "-"
+                    self.diagSwapchainRebuildCount = self.swapchainCounter.value
                 }
                 if E2ETraceBuffer.isEnabled {
                     self.e2eDiagDump = E2ETraceBuffer.dumpPlayerDiag()
@@ -1241,6 +1284,24 @@ final class MpvPlayerController: ObservableObject {
         guard let ptr = mpv_get_property_string(handle, name) else { return nil }
         defer { mpv_free(ptr) }
         return String(cString: ptr)
+    }
+}
+
+/// 线程安全整数计数器（用于 mpvQueue 统计 vo swapchain/resize 重建次数）。
+final class ThreadSafeIntCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value: Int = 0
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _value
+    }
+
+    func increment() {
+        lock.lock()
+        _value += 1
+        lock.unlock()
     }
 }
 

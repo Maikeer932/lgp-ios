@@ -61,6 +61,28 @@ final class E2ESmokeTests: XCTestCase {
         app.descendants(matching: .any)[id].firstMatch
     }
 
+    /// 一次性从 app.debugDescription 快照提取所有非空 identifier（绝不输出 label/片名，避免逐元素 IPC 报过期快照错）。
+    private func collectVisibleIdentifiers(_ app: XCUIApplication) -> String {
+        let desc = app.debugDescription
+        guard let regex = try? NSRegularExpression(pattern: "identifier: '([^']+)'") else {
+            return ""
+        }
+        let nsRange = NSRange(desc.startIndex..<desc.endIndex, in: desc)
+        var seen = Set<String>()
+        var ids: [String] = []
+        for match in regex.matches(in: desc, range: nsRange) {
+            if let r = Range(match.range(at: 1), in: desc) {
+                let ident = String(desc[r])
+                if !ident.isEmpty && !seen.contains(ident) {
+                    seen.insert(ident)
+                    ids.append(ident)
+                    if ids.count >= 40 { break }
+                }
+            }
+        }
+        return ids.joined(separator: ",")
+    }
+
     // 跨用例记录导航打开耗时，最终在播放用例汇总打印单行 [E2E] NAV
     private static var measuredDetailOpenMs: Int = -1
 
@@ -350,30 +372,35 @@ final class E2ESmokeTests: XCTestCase {
             usleep(400_000)
         }
         guard categoryAllBtn.waitForExistence(timeout: 10) else {
-            var seen = Set<String>()
-            var ids: [String] = []
-            for el in app.descendants(matching: .any).allElementsBoundByIndex {
-                let ident = el.identifier
-                if !ident.isEmpty && !seen.contains(ident) {
-                    seen.insert(ident)
-                    ids.append(ident)
-                    if ids.count >= 40 { break }
-                }
-            }
-            NSLog("[E2E] MISSING id=home_category_all_button visibleIds=%@", ids.joined(separator: ","))
+            NSLog("[E2E] MISSING id=home_category_all_button visibleIds=%@", collectVisibleIdentifiers(app))
             XCTFail("[E2E] 首页未找到分类「全部」入口 (home_category_all_button)")
             return
         }
+        let diagBeforeCat = requireDiagnostics(app, step: "before_cat_tap")
+        let catBtnFrame = categoryAllBtn.frame
+        let catBtnHittable = categoryAllBtn.isHittable ? 1 : 0
+        NSLog(
+            "[E2E] CAT_TAP_BEFORE navCount=%d hittable=%d frame=%.0f,%.0f,%.0f,%.0f visibleIds=%@",
+            diagBeforeCat.navCount,
+            catBtnHittable,
+            catBtnFrame.minX,
+            catBtnFrame.minY,
+            catBtnFrame.width,
+            catBtnFrame.height,
+            collectVisibleIdentifiers(app)
+        )
         categoryAllBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
 
         let categoryRoot = element(in: app, id: "category_screen_root")
-        if !categoryRoot.waitForExistence(timeout: 8) {
-            // 若首次点击被手势或底栏吞掉，再重试一次点中心
-            if categoryAllBtn.exists {
-                categoryAllBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-            }
-            _ = categoryRoot.waitForExistence(timeout: 8)
-        }
+        let enteredCat = categoryRoot.waitForExistence(timeout: 8)
+        let diagAfterCat = requireDiagnostics(app, step: "after_cat_tap")
+        NSLog(
+            "[E2E] CAT_TAP_AFTER navCount=%d entered=%d visibleIds=%@",
+            diagAfterCat.navCount,
+            enteredCat ? 1 : 0,
+            enteredCat ? "entered" : collectVisibleIdentifiers(app)
+        )
+        NSLog("[E2E] NAVSTACK before=%d after=%d", diagBeforeCat.navCount, diagAfterCat.navCount)
 
         let firstCard = app.descendants(matching: .any)
             .matching(NSPredicate(format: "identifier BEGINSWITH 'category_item_'"))
@@ -872,17 +899,7 @@ final class E2ESmokeTests: XCTestCase {
                 "[E2E] 退出播放器后底部导航栏距底过大：barBottomGap=\(barBottomGap) > \(E2EThresholds.barBottomGapMaxPt)"
             )
         } else {
-            var seen = Set<String>()
-            var ids: [String] = []
-            for el in app.descendants(matching: .any).allElementsBoundByIndex {
-                let ident = el.identifier
-                if !ident.isEmpty && !seen.contains(ident) {
-                    seen.insert(ident)
-                    ids.append(ident)
-                    if ids.count >= 40 { break }
-                }
-            }
-            NSLog("[E2E] MISSING id=main_tab_shell_root visibleIds=%@", ids.joined(separator: ","))
+            NSLog("[E2E] MISSING id=main_tab_shell_root visibleIds=%@", collectVisibleIdentifiers(app))
             XCTFail("[E2E] 退出播放器后未能返回首页验证 LAYOUT")
         }
 
