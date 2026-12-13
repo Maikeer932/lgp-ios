@@ -348,42 +348,20 @@ final class E2ESmokeTests: XCTestCase {
         let scrollFrames = max(0, diagAfterScroll.frames - diagBeforeScroll.frames)
         NSLog("[E2E] SCROLL hitches=%d worstMs=%d frames=%d", scrollHitches, diagAfterScroll.worstMs, scrollFrames)
 
-        // 11.4 记录从点击卡片到详情页探针出现的时间
+        // 11.4 记录从点击卡片到详情页（电影或番剧）探针出现的时间
         let detailTapStart = Date()
         firstCard.tap()
         let detailPlayBtn = element(in: app, id: "detail_play_button")
-        if detailPlayBtn.waitForExistence(timeout: 15) {
-            Self.measuredDetailOpenMs = Int(Date().timeIntervalSince(detailTapStart) * 1000.0)
+        let detailBackdrop = element(in: app, id: "detail_backdrop_layer")
+        let detailDeadline = Date().addingTimeInterval(15)
+        while Date() < detailDeadline {
+            if detailPlayBtn.exists || detailBackdrop.exists {
+                Self.measuredDetailOpenMs = Int(Date().timeIntervalSince(detailTapStart) * 1000.0)
+                break
+            }
+            usleep(100_000)
         }
         sleep(1)
-
-        // B. 详情页下拉 200pt 背景不动 + 上滑 300pt 背景跟随上移验证
-        let backdrop = element(in: app, id: "detail_backdrop_layer")
-        if backdrop.waitForExistence(timeout: 5) {
-            let y0 = backdrop.frame.minY
-            // 向下拖动 200pt（顶部回弹）
-            let pullStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
-            let pullEnd = pullStart.withOffset(CGVector(dx: 0, dy: 200))
-            pullStart.press(forDuration: 0.05, thenDragTo: pullEnd, withVelocity: .slow, thenHoldForDuration: 0.2)
-            let yPull = backdrop.frame.minY
-            let pullDownDelta = abs(yPull - y0)
-
-            // 向上滑 300pt
-            let scrollStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
-            let scrollEnd = scrollStart.withOffset(CGVector(dx: 0, dy: -300))
-            scrollStart.press(forDuration: 0.05, thenDragTo: scrollEnd)
-            usleep(400_000)
-            let yUp = backdrop.frame.minY
-            let scrollUpDelta = y0 - yUp
-
-            NSLog("[E2E] BACKDROP pullDownDelta=%.1f scrollUpDelta=%.1f", pullDownDelta, scrollUpDelta)
-            XCTAssertLessThan(pullDownDelta, 2.0, "[E2E] 详情页下拉回弹时背景不应下移：pullDownDelta=\(pullDownDelta)")
-            XCTAssertGreaterThan(scrollUpDelta, 10.0, "[E2E] 详情页上滑 300pt 后背景应跟随上移：scrollUpDelta=\(scrollUpDelta)")
-
-            // 滑回顶部再测返回
-            app.swipeDown()
-            usleep(300_000)
-        }
 
         let diagDetail = requireDiagnostics(app, step: "detail")
         detailCount = diagDetail.total
@@ -455,6 +433,36 @@ final class E2ESmokeTests: XCTestCase {
                 NSLog("[E2E] PLAY id=%@ startup=-1 advanced=-1 downloadedMB=-1 hwdec=none activeMpvAfterExit=-1 result=FAIL err=detail_play_button_missing", itemId)
                 XCTFail("[E2E] PLAY id=\(itemId) (seq=\(seqIdx + 1)) 详情页未显示播放按钮 (detail_play_button)")
                 return
+            }
+
+            // B. 在首部电影详情页 93715 验证下拉 200pt 背景固定不动 + 上滑 300pt 背景跟随上移
+            if seqIdx == 0 {
+                let backdrop = element(in: app, id: "detail_backdrop_layer")
+                if backdrop.waitForExistence(timeout: 5) {
+                    let y0 = backdrop.frame.minY
+                    let pullStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+                    let pullEnd = pullStart.withOffset(CGVector(dx: 0, dy: 200))
+                    pullStart.press(forDuration: 0.05, thenDragTo: pullEnd, withVelocity: .slow, thenHoldForDuration: 0.2)
+                    let yPull = backdrop.frame.minY
+                    let pullDownDelta = abs(yPull - y0)
+
+                    let scrollStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+                    let scrollEnd = scrollStart.withOffset(CGVector(dx: 0, dy: -300))
+                    scrollStart.press(forDuration: 0.05, thenDragTo: scrollEnd)
+                    usleep(400_000)
+                    let yUp = backdrop.frame.minY
+                    let scrollUpDelta = y0 - yUp
+
+                    NSLog("[E2E] BACKDROP pullDownDelta=%.1f scrollUpDelta=%.1f", pullDownDelta, scrollUpDelta)
+                    XCTAssertLessThan(pullDownDelta, 2.0, "[E2E] 详情页下拉回弹时背景不应下移：pullDownDelta=\(pullDownDelta)")
+                    XCTAssertGreaterThan(scrollUpDelta, 10.0, "[E2E] 详情页上滑 300pt 后背景应跟随上移：scrollUpDelta=\(scrollUpDelta)")
+
+                    // 滑回顶部露出播放按钮
+                    let resetStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.30))
+                    let resetEnd = resetStart.withOffset(CGVector(dx: 0, dy: 360))
+                    resetStart.press(forDuration: 0.05, thenDragTo: resetEnd)
+                    usleep(400_000)
+                }
             }
 
             let diagBeforePlay = requireDiagnostics(app, step: "detail_\(itemId)_\(seqIdx)")

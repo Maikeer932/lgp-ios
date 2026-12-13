@@ -296,13 +296,15 @@ private struct E2EDiagnosticsProbeView: View {
             Button(action: {
                 env.advanceE2EDetailQueue()
             }) {
-                Color.white.opacity(0.005)
-                    .frame(width: 44, height: 28)
+                Color.white.opacity(0.01)
+                    .frame(width: 44, height: 32)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("lg_e2e_next_detail_button")
         }
+        .padding(.top, 56)
+        .padding(.trailing, 8)
         .onAppear {
             hitchMonitor.start()
             refreshProbe()
