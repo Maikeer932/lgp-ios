@@ -6,6 +6,7 @@ enum SnapshotScene: String, CaseIterable {
     case homeGallery = "02_home_gallery"
     case tabRoomsSelected = "02b_tab_rooms_selected"
     case tabSettingsSelected = "02c_tab_settings_selected"
+    case bottomBarLightBg = "02d_bottom_bar_light_bg"
     case detailHero = "03_detail_hero"
     case detailHeroNoLogo = "03_detail_hero_nologo"
     case detailInfo = "03_detail_info"
@@ -252,6 +253,35 @@ enum SnapshotRouter {
                 LgBottomBar(
                     items: galleryTabs,
                     selectedId: "settings",
+                    onSelect: { _ in },
+                    onSearchClick: {}
+                )
+            }
+            .environment(\.lgDecorativeMotionOverride, false)
+        case .bottomBarLightBg:
+            ZStack(alignment: .bottom) {
+                LinearGradient(
+                    colors: [Color(hex: 0xE8EEF5), Color(hex: 0xF7D9C4), Color(hex: 0xD4E4F7)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                .ignoresSafeArea()
+                VStack(spacing: 16) {
+                    Spacer()
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .fill(Color.white.opacity(0.75))
+                        .frame(height: 180)
+                        .overlay {
+                            Text("浅色背景 · 原生液态玻璃折射对比")
+                                .lgTextStyle(LgType.headline)
+                                .foregroundColor(Color(hex: 0x1F2937))
+                        }
+                        .padding(.horizontal, 24)
+                    Spacer()
+                }
+                LgBottomBar(
+                    items: galleryTabs,
+                    selectedId: "rooms",
                     onSelect: { _ in },
                     onSearchClick: {}
                 )

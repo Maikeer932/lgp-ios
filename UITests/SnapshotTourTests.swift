@@ -8,6 +8,7 @@ final class SnapshotTourTests: XCTestCase {
         "02_home_gallery",
         "02b_tab_rooms_selected",
         "02c_tab_settings_selected",
+        "02d_bottom_bar_light_bg",
         "03_detail_hero",
         "03_detail_hero_nologo",
         "03_detail_info",

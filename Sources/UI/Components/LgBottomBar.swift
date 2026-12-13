@@ -68,20 +68,22 @@ struct LgBottomBar: View {
                 .frame(height: 130 + safeBottom)
                 .allowsHitTesting(false)
 
-                HStack(spacing: 12) {
-                    pillBar
-                    if let onSearchClick {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 22, weight: .regular))
-                            .foregroundColor(.white)
-                            .frame(width: 60, height: 60)
-                            .lgLiquidGlassButton(
-                                shape: Circle(),
-                                fill: Color.white.opacity(0.13),
-                                rim: 1.1,
-                                useMaterial: true,
-                                action: onSearchClick
-                            )
+                LgGlassContainer(spacing: 12) {
+                    HStack(spacing: 12) {
+                        pillBar
+                        if let onSearchClick {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 22, weight: .regular))
+                                .foregroundColor(.white)
+                                .frame(width: 60, height: 60)
+                                .lgLiquidGlassButton(
+                                    shape: Circle(),
+                                    fill: Color.white.opacity(0.13),
+                                    rim: 1.1,
+                                    useMaterial: true,
+                                    action: onSearchClick
+                                )
+                        }
                     }
                 }
                 .background {
@@ -109,11 +111,18 @@ struct LgBottomBar: View {
             let tabWidth = innerWidth / CGFloat(max(items.count, 1))
 
             ZStack(alignment: .leading) {
-                // 独立水滴指示器
+                // 独立水滴指示器（iOS 26+ 使用原生液态玻璃）
                 if tabWidth > 0 {
-                    RoundedRectangle(cornerRadius: 25, style: .continuous)
-                        .fill(LgColors.glassFillActive)
+                    Color.clear
                         .frame(width: tabWidth, height: 50)
+                        .lgNativeGlass(
+                            in: RoundedRectangle(cornerRadius: 25, style: .continuous),
+                            tint: Color.white.opacity(0.12),
+                            interactive: true,
+                            fallbackFill: LgColors.glassFillActive,
+                            fallbackBorder: Color.clear,
+                            fallbackUseMaterial: false
+                        )
                         .scaleEffect(x: dropletScaleX, y: dropletScaleY)
                         .offset(x: 6 + effectivePos * tabWidth)
                         .animation(motionEnabled && !isDragging ? LgMotion.springBouncy : nil, value: selectedIndex)

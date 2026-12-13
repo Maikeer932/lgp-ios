@@ -476,22 +476,24 @@ struct DetailScreenContent: View {
             }
 
             // 操作行：一起看 → 收藏 → 已看
-            HStack(spacing: 8) {
-                if showWatchTogether {
-                    actionPill(title: "一起看", systemImage: "person.2", activeColor: nil, action: onWatchTogether)
+            LgGlassContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    if showWatchTogether {
+                        actionPill(title: "一起看", systemImage: "person.2", activeColor: nil, action: onWatchTogether)
+                    }
+                    actionPill(
+                        title: isFavorite ? "已收藏" : "收藏",
+                        systemImage: isFavorite ? "heart.fill" : "heart",
+                        activeColor: isFavorite ? LgColors.favoritePink : nil,
+                        action: onToggleFavorite
+                    )
+                    actionPill(
+                        title: "已看",
+                        systemImage: "checkmark",
+                        activeColor: isPlayed ? LgColors.success : nil,
+                        action: onTogglePlayed
+                    )
                 }
-                actionPill(
-                    title: isFavorite ? "已收藏" : "收藏",
-                    systemImage: isFavorite ? "heart.fill" : "heart",
-                    activeColor: isFavorite ? LgColors.favoritePink : nil,
-                    action: onToggleFavorite
-                )
-                actionPill(
-                    title: "已看",
-                    systemImage: "checkmark",
-                    activeColor: isPlayed ? LgColors.success : nil,
-                    action: onTogglePlayed
-                )
             }
             .padding(.horizontal, 36)
             .padding(.top, 10)

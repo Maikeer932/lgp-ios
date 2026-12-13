@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build-ios-player:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -24,16 +24,50 @@ jobs:
           persist-credentials: true
           fetch-depth: 0
 
-      - name: Determine whether UI screenshots are needed
+      - name: Select Xcode 26+
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app
+          BEST_XCODE=$(python3 - <<'PY'
+          import glob, plistlib, os, sys
+          candidates = []
+          for app in glob.glob("/Applications/Xcode*.app"):
+              plist_path = os.path.join(app, "Contents", "Info.plist")
+              if not os.path.exists(plist_path):
+                  continue
+              with open(plist_path, "rb") as f:
+                  info = plistlib.load(f)
+              ver = str(info.get("CFBundleShortVersionString", "0"))
+              parts = tuple(int(p) for p in ver.split(".") if p.isdigit())
+              if parts and parts[0] >= 26:
+                  candidates.append((parts, ver, app))
+          if not candidates:
+              sys.stderr.write("ERROR: No Xcode >= 26 found in /Applications\n")
+              sys.exit(1)
+          candidates.sort(reverse=True)
+          print(candidates[0][2])
+          PY
+          )
+          echo "Selected Xcode: $BEST_XCODE"
+          sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Determine build mode and whether UI screenshots are needed
         id: shot_check
         run: |
           set -euo pipefail
+          QUICK_MODE="false"
           NEED_SHOTS="false"
           REASON="no UI/Theme/Snapshot/Resources changes"
           BEFORE="${{ github.event.before }}"
           MSG=$(git log -1 --pretty=%B "$GITHUB_SHA")
 
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] && echo "$MSG" | grep -q '\[quick\]'; then
+            QUICK_MODE="true"
+            NEED_SHOTS="false"
+            REASON="commit message contains [quick]"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             NEED_SHOTS="true"
             REASON="workflow_dispatch"
           elif [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
@@ -52,8 +86,11 @@ jobs:
             fi
           fi
 
+          echo "QUICK_MODE=$QUICK_MODE"
           echo "NEED_SHOTS=$NEED_SHOTS ($REASON)"
+          echo "QUICK_MODE=$QUICK_MODE" >> "$GITHUB_ENV"
           echo "NEED_SHOTS=$NEED_SHOTS" >> "$GITHUB_ENV"
+          echo "quick_mode=$QUICK_MODE" >> "$GITHUB_OUTPUT"
           echo "need_shots=$NEED_SHOTS" >> "$GITHUB_OUTPUT"
 
       - name: Install XcodeGen
@@ -133,6 +170,11 @@ jobs:
             --batteryLevel 100 \
             --wifiBars 3 \
             --cellularBars 4 || true
+
+          if [ "${QUICK_MODE:-false}" = "true" ]; then
+            echo "QUICK_MODE=true: skipping unit tests and UI screenshots (Simulator booted for E2E)."
+            exit 0
+          fi
 
           T1=$(date +%s)
           xcodebuild test-without-building \
@@ -218,6 +260,7 @@ jobs:
           path: ${{ runner.temp }}/screenshots/*.png
 
       - name: Build unsigned Release app (arm64)
+        if: steps.shot_check.outputs.quick_mode != 'true'
         run: |
           set -euo pipefail
           xcodebuild build \
@@ -232,6 +275,7 @@ jobs:
             ARCHS=arm64
 
       - name: Package unsigned IPA
+        if: steps.shot_check.outputs.quick_mode != 'true'
         run: |
           set -euo pipefail
           APP_BUNDLE="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/LiuguangPlayer.app"
@@ -248,12 +292,14 @@ jobs:
           echo "OUT_NAME=$OUT_NAME" >> "$GITHUB_ENV"
 
       - name: Upload IPA artifact
+        if: steps.shot_check.outputs.quick_mode != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: liuguang-player-ios-ipa
           path: ${{ runner.temp }}/${{ env.OUT_NAME }}
 
       - name: Publish unsigned IPA and screenshots to transfer branch
+        if: steps.shot_check.outputs.quick_mode != 'true'
         run: |
           set -euo pipefail
           git config user.name 'Liuguang Build Relay'

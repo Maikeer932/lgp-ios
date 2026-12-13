@@ -232,7 +232,46 @@ struct LgLiquidGlassButtonModifier<S: InsettableShape>: ViewModifier {
         )
     }
 
+    @ViewBuilder
     func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            nativeGlassBody(content: content)
+        } else {
+            legacyGlassBody(content: content)
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private func nativeGlassBody(content: Content) -> some View {
+        let drawGlass = (style == .glass)
+        let hasColorTint = drawGlass && fillColor != LgLiquidGlassDefaults.clearFill && fillColor != LgLiquidGlassDefaults.darkFill
+        return content
+            .contentShape(shape)
+            .modifier(
+                LgConditionalNativeGlass(
+                    enabled: drawGlass,
+                    shape: shape,
+                    tint: hasColorTint ? fillColor : nil,
+                    interactive: enabled
+                )
+            )
+            .overlay {
+                LgPassthroughTouchObserver(
+                    enabled: enabled,
+                    onBegan: { _ in },
+                    onMoved: { _ in },
+                    onEnded: { shouldTrigger in
+                        if shouldTrigger && enabled {
+                            action()
+                        }
+                    }
+                )
+            }
+            .opacity(enabled ? 1.0 : 0.5)
+            .accessibilityAddTraits(.isButton)
+    }
+
+    private func legacyGlassBody(content: Content) -> some View {
         let transform = LgLiquidGlassMath.stretchTransform(
             press: pressProgress,
             drag: dragOffset,
@@ -242,7 +281,7 @@ struct LgLiquidGlassButtonModifier<S: InsettableShape>: ViewModifier {
         )
         let drawGlass = (style == .glass)
 
-        content
+        return content
             .background {
                 GeometryReader { proxy in
                     Color.clear
@@ -252,19 +291,26 @@ struct LgLiquidGlassButtonModifier<S: InsettableShape>: ViewModifier {
             }
             .background {
                 if drawGlass {
-                    ZStack {
-                        if useMaterial {
-                            shape.fill(.ultraThinMaterial)
+                    Color.clear
+                        .lgNativeGlass(
+                            in: shape,
+                            tint: nil,
+                            interactive: false,
+                            fallbackFill: fillColor,
+                            fallbackBorder: Color.clear,
+                            fallbackUseMaterial: useMaterial
+                        )
+                        .overlay {
+                            ZStack {
+                                if glowProgress > 0 {
+                                    shape.fill(Color.white.opacity(0.07 * Double(glowProgress)))
+                                }
+                                if clampedRim > 0 {
+                                    shape.stroke(Color.white.opacity(0.035 * clampedRim), lineWidth: 7)
+                                    shape.stroke(Color.white.opacity(0.05 * clampedRim), lineWidth: 3)
+                                }
+                            }
                         }
-                        shape.fill(fillColor)
-                        if glowProgress > 0 {
-                            shape.fill(Color.white.opacity(0.07 * Double(glowProgress)))
-                        }
-                        if clampedRim > 0 {
-                            shape.stroke(Color.white.opacity(0.035 * clampedRim), lineWidth: 7)
-                            shape.stroke(Color.white.opacity(0.05 * clampedRim), lineWidth: 3)
-                        }
-                    }
                 }
             }
             .overlay {
@@ -347,6 +393,23 @@ struct LgLiquidGlassButtonModifier<S: InsettableShape>: ViewModifier {
             .offset(x: transform.offsetX, y: transform.offsetY)
             .opacity(enabled ? 1.0 : 0.5)
             .accessibilityAddTraits(.isButton)
+    }
+}
+
+@available(iOS 26.0, *)
+private struct LgConditionalNativeGlass<S: InsettableShape>: ViewModifier {
+    let enabled: Bool
+    let shape: S
+    let tint: Color?
+    let interactive: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.lgNativeGlass(in: shape, tint: tint, interactive: interactive)
+        } else {
+            content
+        }
     }
 }
 

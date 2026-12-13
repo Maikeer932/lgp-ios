@@ -89,9 +89,10 @@ struct PlayerCoreScreen: View {
             }
 
             if showOverlay {
-                VStack {
-                    // 顶栏
-                    HStack(spacing: 12) {
+                LgGlassContainer(spacing: 12) {
+                    VStack {
+                        // 顶栏
+                        HStack(spacing: 12) {
                         LgLiquidGlassIconButton(
                             systemName: "chevron.left",
                             size: 40,
@@ -158,6 +159,7 @@ struct PlayerCoreScreen: View {
                     }
                     .padding(.horizontal, 20)
                     .padding(.bottom, 20)
+                    }
                 }
                 .transition(.opacity)
             }

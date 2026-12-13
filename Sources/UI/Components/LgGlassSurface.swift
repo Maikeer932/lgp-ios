@@ -8,39 +8,16 @@ struct LgGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
     let borderColor: Color
     let useMaterial: Bool
 
-    private var directionalBorderGradient: LinearGradient {
-        let baseAlpha = Double(UIColor(borderColor).cgColor.alpha)
-        let topAlpha = min(max(baseAlpha * 1.65, 0.32), 0.56)
-        let midAlpha = min(max(baseAlpha * 0.45, 0.08), 0.16)
-        let bottomAlpha = min(max(baseAlpha * 0.90, 0.16), 0.28)
-        return LinearGradient(
-            stops: [
-                .init(color: Color.white.opacity(topAlpha), location: 0.0),
-                .init(color: Color.white.opacity(midAlpha), location: 0.45),
-                .init(color: Color.white.opacity(0.06), location: 0.82),
-                .init(color: Color.white.opacity(bottomAlpha), location: 1.0),
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-    }
-
     func body(content: Content) -> some View {
         content
-            .background {
-                ZStack {
-                    if useMaterial {
-                        shape.fill(.ultraThinMaterial)
-                    }
-                    shape.fill(fillColor)
-                }
-            }
-            .clipShape(shape)
-            .overlay {
-                shape
-                    .strokeBorder(directionalBorderGradient, lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
+            .lgNativeGlass(
+                in: shape,
+                tint: nil,
+                interactive: false,
+                fallbackFill: fillColor,
+                fallbackBorder: borderColor,
+                fallbackUseMaterial: useMaterial
+            )
     }
 }
 

@@ -142,22 +142,14 @@ struct LgBottomSheet<Content: View>: View {
                     .frame(height: sheetHeight)
             }
         }
-        .background {
-            if useMaterial {
-                ZStack {
-                    sheetShape.fill(.ultraThinMaterial)
-                    sheetShape.fill(LgColors.glassSheetBg)
-                }
-            } else {
-                sheetShape.fill(LgColors.glassFallbackSheetFill)
-            }
-        }
-        .clipShape(sheetShape)
-        .overlay {
-            sheetShape
-                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
-                .allowsHitTesting(false)
-        }
+        .lgNativeGlass(
+            in: sheetShape,
+            tint: LgColors.glassSheetBg,
+            interactive: false,
+            fallbackFill: useMaterial ? LgColors.glassSheetBg : LgColors.glassFallbackSheetFill,
+            fallbackBorder: Color.white.opacity(0.14),
+            fallbackUseMaterial: useMaterial
+        )
     }
 
     private func dismiss() {
@@ -194,19 +186,13 @@ struct LgBottomSheetCardPreview: View {
         .padding(.horizontal, LgSpacing.pageHorizontal)
         .padding(.bottom, LgSpacing.s16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            if useMaterial {
-                ZStack {
-                    shape.fill(.ultraThinMaterial)
-                    shape.fill(LgColors.glassSheetBg)
-                }
-            } else {
-                shape.fill(LgColors.glassFallbackSheetFill)
-            }
-        }
-        .clipShape(shape)
-        .overlay {
-            shape.strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
-        }
+        .lgNativeGlass(
+            in: shape,
+            tint: LgColors.glassSheetBg,
+            interactive: false,
+            fallbackFill: useMaterial ? LgColors.glassSheetBg : LgColors.glassFallbackSheetFill,
+            fallbackBorder: Color.white.opacity(0.12),
+            fallbackUseMaterial: useMaterial
+        )
     }
 }
