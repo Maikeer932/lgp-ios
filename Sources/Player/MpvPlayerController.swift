@@ -4,6 +4,49 @@ import Libmpv
 import QuartzCore
 import UIKit
 
+/// 真机渲染试验预设（M1-P5：存进 UserDefaults，下次打开播放器生效；E2E 固定预设 1）。
+enum PlayerRenderPreset: Int, CaseIterable {
+    case preset1 = 1
+    case preset2 = 2
+    case preset3 = 3
+    case preset4 = 4
+    case preset5 = 5
+    case preset6 = 6
+
+    private static let storageKey = "lg_player_render_preset"
+
+    var label: String {
+        switch self {
+        case .preset1: return "预设 1：现状"
+        case .preset2: return "预设 2：display-fps-override=60"
+        case .preset3: return "预设 3：display-fps-override=120"
+        case .preset4: return "预设 4：vulkan-swap-mode=mailbox"
+        case .preset5: return "预设 5：hwdec=videotoolbox-copy"
+        case .preset6: return "预设 6：video-sync=display-resample"
+        }
+    }
+
+    static var stored: PlayerRenderPreset {
+        let raw = UserDefaults.standard.integer(forKey: storageKey)
+        return PlayerRenderPreset(rawValue: raw) ?? .preset1
+    }
+
+    static var effectiveForNewSession: PlayerRenderPreset {
+        if E2ETraceBuffer.isEnabled { return .preset1 }
+        return stored
+    }
+
+    @discardableResult
+    static func cycleNext() -> PlayerRenderPreset {
+        let all = allCases
+        let current = stored
+        let idx = all.firstIndex(of: current) ?? 0
+        let next = all[(idx + 1) % all.count]
+        UserDefaults.standard.set(next.rawValue, forKey: storageKey)
+        return next
+    }
+}
+
 /// T6 + 第二批 A–D 播放器核心控制器：
 /// - 问题 A：所有 `mpv_` 调用严禁在主线程执行（Debug 断言护栏），设置/命令统一走专用 `mpvCommandQueue` 异步执行，事件循环独占 `mpvQueue`。
 /// - 问题 B：只要上报过 Playing，退出必报 Stopped（不依赖 mpv 返回值，使用缓存位置）；shutdown 仅发异步 quit + 置空 handle，不阻塞 dismiss。
@@ -35,6 +78,23 @@ final class MpvPlayerController: ObservableObject {
     @Published var errorMessage: String? = nil
     @Published var e2eDiagDump: String = ""
 
+    // M1-P5 诊断浮层扩展字段（仅浮层开启时采样）
+    @Published var diagDisplayFps: String = "-"
+    @Published var diagEstDisplayFps: String = "-"
+    @Published var diagEstVfFps: String = "-"
+    @Published var diagContainerFps: String = "-"
+    @Published var diagVsyncJitter: String = "-"
+    @Published var diagAvsync: String = "-"
+    @Published var diagVoDelayedFrames: String = "-"
+    @Published var diagMistimedFrames: String = "-"
+    @Published var diagVideoSync: String = "-"
+    @Published var diagCurrentVo: String = "-"
+    @Published var diagGpuApi: String = "-"
+    @Published var diagHwdecInterop: String = "-"
+
+    var isDiagOverlayVisible: Bool = false
+    let activeRenderPreset: PlayerRenderPreset
+
     var probeStateString: String {
         if errorMessage != nil { return "error" }
         if playbackRestarted { return "playing" }
@@ -52,6 +112,7 @@ final class MpvPlayerController: ObservableObject {
 
     private var ptraceCount: Int = 0
     private var didEmitMpvOpts: Bool = false
+    private var isSamplingStats: Bool = false
     private var cachedInitMpvOpts: (cache: String, cacheSecs: String, maxBytes: String, readahead: String, streamBuf: String, hwdec: String)? = nil
 
     private var mpv: OpaquePointer?
@@ -107,6 +168,7 @@ final class MpvPlayerController: ObservableObject {
         self.initialResumeTicks = resumeTicks
         self.isJoiningWatchRoom = isJoiningWatchRoom
         self.e2ePlaySeq = e2ePlaySeq
+        self.activeRenderPreset = PlayerRenderPreset.effectiveForNewSession
 
         backgroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willResignActiveNotification,
@@ -253,15 +315,12 @@ final class MpvPlayerController: ObservableObject {
         if let handle = mpv {
             mpv = nil
             let playSeq = e2ePlaySeq
-            mpvCommandQueue.async {
-                Self.sendQuitCommand(to: handle)
-                E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .quitSent)
-            }
+            Self.sendQuitCommandDirect(to: handle)
+            E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .quitSent)
         }
     }
 
-    private nonisolated static func sendQuitCommand(to handle: OpaquePointer) {
-        assertNotMainThread("mpv_command_async(quit)")
+    private nonisolated static func sendQuitCommandDirect(to handle: OpaquePointer) {
         var cArgs: [UnsafeMutablePointer<CChar>?] = [strdup("quit"), nil]
         defer {
             if let p = cArgs[0] { free(p) }
@@ -271,6 +330,10 @@ final class MpvPlayerController: ObservableObject {
             _ = mpv_command_async(handle, 0, constPtr)
         }
         mpv_wakeup(handle)
+    }
+
+    private nonisolated static func sendQuitCommand(to handle: OpaquePointer) {
+        sendQuitCommandDirect(to: handle)
     }
 
     // MARK: - 起播流程（§6.1）
@@ -403,6 +466,14 @@ final class MpvPlayerController: ObservableObject {
 
     private func initMpvAsyncAndRunLoop(wid: Int64, decodeMode: DecodeModeOption, caPath: String?) {
         let playSeq = e2ePlaySeq
+        let renderPreset = activeRenderPreset
+        let bundledFontsDir: String? = {
+            if let path = Bundle.main.resourceURL?.appendingPathComponent("Fonts", isDirectory: true).path,
+               FileManager.default.fileExists(atPath: path) {
+                return path
+            }
+            return nil
+        }()
         mpvQueue.async { [weak self] in
             Self.assertNotMainThread("mpv_create/initialize")
             guard let self else { return }
@@ -445,7 +516,12 @@ final class MpvPlayerController: ObservableObject {
             mpv_set_option_string(handle, "audio-pitch-correction", "yes")
 
             mpv_set_option_string(handle, "sub-auto", "no")
-            mpv_set_option_string(handle, "sub-font", "PingFang SC")
+            if let fontsDir = bundledFontsDir {
+                mpv_set_option_string(handle, "sub-fonts-dir", fontsDir)
+                mpv_set_option_string(handle, "sub-font", "Noto Sans SC")
+            } else {
+                mpv_set_option_string(handle, "sub-font", "PingFang SC")
+            }
             mpv_set_option_string(handle, "sub-scale-with-window", "yes")
             mpv_set_option_string(handle, "sub-back-color", "#00000000")
             mpv_set_option_string(handle, "keep-open", "yes")
@@ -460,10 +536,30 @@ final class MpvPlayerController: ObservableObject {
             #if targetEnvironment(simulator)
             let hwdec = "no"
             #else
-            let hwdec = (decodeMode == .software) ? "no" : "videotoolbox,videotoolbox-copy"
+            let hwdec: String = {
+                if decodeMode == .software { return "no" }
+                if renderPreset == .preset5 { return "videotoolbox-copy" }
+                return "videotoolbox,videotoolbox-copy"
+            }()
             #endif
             mpv_set_option_string(handle, "hwdec", hwdec)
             mpv_set_option_string(handle, "hwdec-codecs", "all")
+
+            // M1-P5：真机渲染预设覆盖项（预设 1 为现状，E2E 固定用预设 1）
+            switch renderPreset {
+            case .preset1:
+                break
+            case .preset2:
+                mpv_set_option_string(handle, "display-fps-override", "60")
+            case .preset3:
+                mpv_set_option_string(handle, "display-fps-override", "120")
+            case .preset4:
+                mpv_set_option_string(handle, "vulkan-swap-mode", "mailbox")
+            case .preset5:
+                break // 已在上方 hwdec 分支生效
+            case .preset6:
+                mpv_set_option_string(handle, "video-sync", "display-resample")
+            }
 
             mpv_request_log_messages(handle, "warn")
 
@@ -948,13 +1044,16 @@ final class MpvPlayerController: ObservableObject {
         }
     }
 
-    /// 每秒在 mpvCommandQueue 采样一次 cache-speed 与 demuxer-cache-state/fw-bytes，精确统计 downloadedMB。
+    /// 每秒在 mpvCommandQueue 采样一次 cache-speed 与 demuxer-cache-state/fw-bytes，精确统计 downloadedMB；
+    /// 上一次未完成时直接跳过，杜绝队列堆积。
     private func sampleDownloadStatsAsync() {
-        guard let handle = mpv, !isShuttingDown else { return }
+        guard let handle = mpv, !isShuttingDown, !isSamplingStats else { return }
+        isSamplingStats = true
         let shouldPTrace = E2ETraceBuffer.isEnabled && ptraceCount < 20
         if shouldPTrace {
             ptraceCount += 1
         }
+        let captureDiagOverlay = isDiagOverlayVisible
         let traceItemId = itemId
         let traceSeq = e2ePlaySeq
         let traceStart = startupBeginTime
@@ -1004,8 +1103,41 @@ final class MpvPlayerController: ObservableObject {
                 )
                 E2ETraceBuffer.recordPlayerDiag(line)
             }
+            var extDiag: [String: String]? = nil
+            if captureDiagOverlay {
+                func fmtDouble(_ name: String, _ digits: Int) -> String {
+                    var v: Double = 0
+                    guard mpv_get_property(handle, name, MPV_FORMAT_DOUBLE, &v) >= 0, v.isFinite else { return "-" }
+                    return String(format: "%.\(digits)f", v)
+                }
+                func fmtInt(_ name: String) -> String {
+                    var v: Int64 = 0
+                    guard mpv_get_property(handle, name, MPV_FORMAT_INT64, &v) >= 0 else { return "-" }
+                    return String(v)
+                }
+                func fmtStr(_ name: String) -> String {
+                    let s = Self.getStringOnQueue(handle: handle, name: name) ?? ""
+                    return s.isEmpty ? "-" : s
+                }
+                extDiag = [
+                    "display-fps": fmtDouble("display-fps", 2),
+                    "estimated-display-fps": fmtDouble("estimated-display-fps", 2),
+                    "estimated-vf-fps": fmtDouble("estimated-vf-fps", 2),
+                    "container-fps": fmtDouble("container-fps", 2),
+                    "vsync-jitter": fmtDouble("vsync-jitter", 4),
+                    "avsync": fmtDouble("avsync", 4),
+                    "vo-delayed-frame-count": fmtInt("vo-delayed-frame-count"),
+                    "mistimed-frame-count": fmtInt("mistimed-frame-count"),
+                    "video-sync": fmtStr("video-sync"),
+                    "current-vo": fmtStr("current-vo"),
+                    "gpu-api": fmtStr("gpu-api"),
+                    "hwdec-interop": fmtStr("hwdec-interop"),
+                ]
+            }
             Task { @MainActor [weak self] in
-                guard let self, !self.isShuttingDown else { return }
+                guard let self else { return }
+                self.isSamplingStats = false
+                guard !self.isShuttingDown else { return }
                 let now = ProcessInfo.processInfo.systemUptime
                 let dt = self.lastSpeedSampleTime > 0 ? min(max(now - self.lastSpeedSampleTime, 0), 3.0) : 1.0
                 self.lastSpeedSampleTime = now
@@ -1015,7 +1147,21 @@ final class MpvPlayerController: ObservableObject {
                 }
                 let effectiveBytes = max(self.accumulatedDownloadedBytes, Double(max(0, fwBytes)))
                 self.downloadedMB = effectiveBytes / (1024.0 * 1024.0)
-                if shouldPTrace {
+                if let extDiag {
+                    self.diagDisplayFps = extDiag["display-fps"] ?? "-"
+                    self.diagEstDisplayFps = extDiag["estimated-display-fps"] ?? "-"
+                    self.diagEstVfFps = extDiag["estimated-vf-fps"] ?? "-"
+                    self.diagContainerFps = extDiag["container-fps"] ?? "-"
+                    self.diagVsyncJitter = extDiag["vsync-jitter"] ?? "-"
+                    self.diagAvsync = extDiag["avsync"] ?? "-"
+                    self.diagVoDelayedFrames = extDiag["vo-delayed-frame-count"] ?? "-"
+                    self.diagMistimedFrames = extDiag["mistimed-frame-count"] ?? "-"
+                    self.diagVideoSync = extDiag["video-sync"] ?? "-"
+                    self.diagCurrentVo = extDiag["current-vo"] ?? "-"
+                    self.diagGpuApi = extDiag["gpu-api"] ?? "-"
+                    self.diagHwdecInterop = extDiag["hwdec-interop"] ?? "-"
+                }
+                if E2ETraceBuffer.isEnabled {
                     self.e2eDiagDump = E2ETraceBuffer.dumpPlayerDiag()
                 }
             }

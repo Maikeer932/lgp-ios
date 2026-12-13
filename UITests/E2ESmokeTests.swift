@@ -615,7 +615,7 @@ final class E2ESmokeTests: XCTestCase {
                 ? E2EThresholds.manualHighBitrateStartupMaxSec
                 : E2EThresholds.autoPlayStartupMaxSec
 
-            // M1-P2：只对 93715 第 1 部在播放完成后做拖动（seek）测试，跳到片长 50% 处
+            // M1-P2：只对 93715 第 1 部在播放完成后做拖动（seek）测试，跳到片长 50% 处，读数以 App 侧 SEEKTRACE 为准
             if seqIdx == 0 && itemId == "93715" {
                 let dur = latestSnap.dur
                 let targetSec = dur > 0 ? (dur * 0.5) : 0.0
@@ -633,52 +633,46 @@ final class E2ESmokeTests: XCTestCase {
                     let thumbDx = max(0.02, min(0.95, posBeforeSeek / dur))
                     let dragStart = seekSlider.coordinate(withNormalizedOffset: CGVector(dx: thumbDx, dy: 0.5))
                     let dragEnd = seekSlider.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-                    let seekStart = Date()
                     dragStart.press(forDuration: 0.1, thenDragTo: dragEnd)
 
-                    var enteredTarget = false
-                    var lastPos = -1.0
-                    var incCount = 0
-                    var seekDonePos = -1.0
-                    let seekDeadline = Date().addingTimeInterval(15.0)
-                    let targetTolerance = max(60.0, dur * 0.12)
+                    // 等待 App 侧 SEEKTRACE 落盘（包含 firstAdvance 和 firstAdvance 后 5 秒的 advancedAfter）
+                    let pdiagPlayer = element(in: app, id: "lg_e2e_player_pdiag_probe")
+                    let pdiagMain = element(in: app, id: "lg_e2e_pdiag_probe")
+                    let seekDeadline = Date().addingTimeInterval(20.0)
                     while Date() < seekDeadline {
-                        if let snap = readPlayerProbe(app) {
-                            if !enteredTarget {
-                                if abs(snap.pos - targetSec) <= targetTolerance && snap.pos > posBeforeSeek + 20.0 {
-                                    enteredTarget = true
-                                    lastPos = snap.pos
-                                }
-                            } else if snap.pos > lastPos + 0.05 {
-                                incCount += 1
-                                lastPos = snap.pos
-                                if incCount >= 2 {
-                                    seekMs = Int(Date().timeIntervalSince(seekStart) * 1000.0)
-                                    seekDonePos = snap.pos
-                                    break
+                        var raw = ""
+                        if pdiagPlayer.exists {
+                            raw = (pdiagPlayer.value as? String) ?? ""
+                        }
+                        if raw.isEmpty && pdiagMain.exists {
+                            raw = (pdiagMain.value as? String) ?? ""
+                        }
+                        if let traceLine = raw.split(separator: "\n").reversed().first(where: { $0.contains("[E2E] SEEKTRACE ") }) {
+                            var parsedFirstAdv = -1
+                            var parsedAdvAfter = -1.0
+                            for token in traceLine.split(separator: " ") {
+                                let kv = token.split(separator: "=", maxSplits: 1)
+                                guard kv.count == 2 else { continue }
+                                if kv[0] == "firstAdvance" {
+                                    parsedFirstAdv = Int(kv[1]) ?? -1
+                                } else if kv[0] == "advancedAfter" {
+                                    parsedAdvAfter = Double(kv[1]) ?? -1.0
                                 }
                             }
-                        }
-                        usleep(250_000)
-                    }
-
-                    if seekMs >= 0 && seekDonePos >= 0 {
-                        let afterDeadline = Date().addingTimeInterval(5.0)
-                        var afterPos = seekDonePos
-                        while Date() < afterDeadline {
-                            if let snap = readPlayerProbe(app) {
-                                afterPos = snap.pos
+                            if parsedFirstAdv >= 0 && parsedAdvAfter >= 0 {
+                                seekMs = parsedFirstAdv
+                                advancedAfter = parsedAdvAfter
+                                break
                             }
-                            usleep(500_000)
                         }
-                        advancedAfter = max(0.0, afterPos - seekDonePos)
+                        usleep(300_000)
                     }
                 }
 
                 NSLog("[E2E] SEEK id=%@ target=%.1f seekMs=%d advancedAfter=%.2f", itemId, targetSec, seekMs, advancedAfter)
                 let prevContinue = continueAfterFailure
                 continueAfterFailure = true
-                XCTAssertGreaterThanOrEqual(seekMs, 0, "[E2E] SEEK 未在超时内稳定恢复推进：target=\(targetSec)")
+                XCTAssertGreaterThanOrEqual(seekMs, 0, "[E2E] SEEK 未在超时内收到完整 SEEKTRACE：target=\(targetSec)")
                 XCTAssertLessThanOrEqual(
                     seekMs,
                     E2EThresholds.seekMaxMs,

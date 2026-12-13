@@ -261,6 +261,10 @@ enum E2ETraceBuffer {
         var seekEvt: Int = -1
         var restartEvt: Int = -1
         var firstAdvance: Int = -1
+        var firstAdvancePos: Double? = nil
+        var firstAdvanceTime: TimeInterval? = nil
+        var latestPostAdvancePos: Double? = nil
+        var advancedAfter: Double = -1
         var newReqMs: Int = -1
         var speedKBs: Int64 = 0
         var hrSeek: String = "?"
@@ -268,7 +272,8 @@ enum E2ETraceBuffer {
         var emitted: Bool = false
 
         func formatLine() -> String {
-            "[E2E] SEEKTRACE sent=0 seekEvt=\(seekEvt) restartEvt=\(restartEvt) firstAdvance=\(firstAdvance) newReqMs=\(newReqMs) speedKBs=\(speedKBs) hrSeek=\(hrSeek) cmd=\(cmd)"
+            let advStr = advancedAfter >= 0 ? String(format: "%.2f", advancedAfter) : "-1"
+            return "[E2E] SEEKTRACE sent=0 seekEvt=\(seekEvt) restartEvt=\(restartEvt) firstAdvance=\(firstAdvance) newReqMs=\(newReqMs) speedKBs=\(speedKBs) advancedAfter=\(advStr) hrSeek=\(hrSeek) cmd=\(cmd)"
         }
     }
 
@@ -403,9 +408,23 @@ enum E2ETraceBuffer {
         let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
         if var s = activeSeekTrace, !s.emitted, s.restartEvt >= 0 {
-            if let p0 = s.postRestartPos {
-                if pos > p0 + 0.05 {
-                    s.firstAdvance = max(0, Int(((now - s.sentTime) * 1000.0).rounded()))
+            if s.firstAdvance < 0 {
+                if let p0 = s.postRestartPos {
+                    if pos > p0 + 0.05 {
+                        s.firstAdvance = max(0, Int(((now - s.sentTime) * 1000.0).rounded()))
+                        s.firstAdvancePos = pos
+                        s.firstAdvanceTime = now
+                        s.latestPostAdvancePos = pos
+                        activeSeekTrace = s
+                    }
+                } else {
+                    s.postRestartPos = pos
+                    activeSeekTrace = s
+                }
+            } else if let advPos = s.firstAdvancePos, let advTime = s.firstAdvanceTime {
+                s.latestPostAdvancePos = pos
+                if now - advTime >= 5.0 {
+                    s.advancedAfter = max(0.0, pos - advPos)
                     s.emitted = true
                     let line = s.formatLine()
                     activeSeekTrace = s
@@ -414,8 +433,6 @@ enum E2ETraceBuffer {
                     NSLog("%@", line)
                     return
                 }
-            } else {
-                s.postRestartPos = pos
                 activeSeekTrace = s
             }
         }
@@ -426,6 +443,9 @@ enum E2ETraceBuffer {
         guard isEnabled else { return }
         lock.lock()
         if var s = activeSeekTrace, !s.emitted {
+            if s.advancedAfter < 0, let advPos = s.firstAdvancePos, let lastPos = s.latestPostAdvancePos {
+                s.advancedAfter = max(0.0, lastPos - advPos)
+            }
             s.emitted = true
             let line = s.formatLine()
             activeSeekTrace = s

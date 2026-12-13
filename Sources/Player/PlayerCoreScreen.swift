@@ -9,6 +9,7 @@ struct PlayerCoreScreen: View {
     @State private var showOverlay: Bool = true
     @State private var showDiagOverlay: Bool = false
     @State private var draggingProgress: Double? = nil
+    @State private var storedRenderPreset: PlayerRenderPreset = PlayerRenderPreset.stored
 
     init(
         apiClient: EmbyApiClient,
@@ -148,24 +149,45 @@ struct PlayerCoreScreen: View {
                 .transition(.opacity)
             }
 
-            // 问题 D.2：最小版播放诊断浮层（三指单击或长按左上角标题 2 秒切换；不显示 URL 和 token）
+            // 问题 D.2 + M1-P5：播放诊断浮层（三指单击或长按左上角标题 2 秒切换；不显示 URL 和 token）
             if showDiagOverlay {
                 VStack {
                     HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("播放诊断")
-                                .lgTextStyle(LgType.caption1.withWeight(.semibold))
-                                .foregroundColor(.white)
-                            Text("解码方式：\(controller.hwdecCurrent)")
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 8) {
+                                Text("播放诊断 · #\(controller.activeRenderPreset.rawValue)")
+                                    .lgTextStyle(LgType.caption1.withWeight(.semibold))
+                                    .foregroundColor(.white)
+                                Button {
+                                    storedRenderPreset = PlayerRenderPreset.cycleNext()
+                                } label: {
+                                    Text("渲染预设(#\(storedRenderPreset.rawValue))")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundColor(.black)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Color.white.opacity(0.92))
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            Text("生效：\(controller.activeRenderPreset.label)")
+                            if storedRenderPreset != controller.activeRenderPreset {
+                                Text("下次生效：\(storedRenderPreset.label)")
+                                    .foregroundColor(.yellow)
+                            }
+                            Text("解码：\(controller.hwdecCurrent) · interop=\(controller.diagHwdecInterop)")
                             Text("编码/分辨率：\(controller.videoCodec) · \(controller.videoWidth)×\(controller.videoHeight)")
-                            Text("掉帧数：VO \(controller.frameDropCount) / 解码 \(controller.decoderFrameDropCount)")
-                            Text(String(format: "缓冲领先：%.1f 秒", controller.bufferAheadSeconds))
-                            Text("下载速度：\(Self.formatSpeed(controller.cacheSpeedBytesPerSec))")
+                            Text("VO/GPU：\(controller.diagCurrentVo) / \(controller.diagGpuApi) · sync=\(controller.diagVideoSync)")
+                            Text("帧率：disp=\(controller.diagDisplayFps) estDisp=\(controller.diagEstDisplayFps) vf=\(controller.diagEstVfFps) src=\(controller.diagContainerFps)")
+                            Text("同步：vsyncJitter=\(controller.diagVsyncJitter) avsync=\(controller.diagAvsync)")
+                            Text("掉帧：VO \(controller.frameDropCount) / 解码 \(controller.decoderFrameDropCount) / delayed \(controller.diagVoDelayedFrames) / mistimed \(controller.diagMistimedFrames)")
+                            Text(String(format: "缓冲领先：%.1f 秒 · 速度：%@", controller.bufferAheadSeconds, Self.formatSpeed(controller.cacheSpeedBytesPerSec)))
                         }
                         .lgTextStyle(LgType.caption2, tabularNums: true)
                         .foregroundColor(Color.white.opacity(0.92))
-                        .padding(12)
-                        .background(Color.black.opacity(0.72))
+                        .padding(10)
+                        .background(Color.black.opacity(0.76))
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay {
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -174,10 +196,9 @@ struct PlayerCoreScreen: View {
                         Spacer()
                     }
                     .padding(.leading, 20)
-                    .padding(.top, 64)
+                    .padding(.top, 60)
                     Spacer()
                 }
-                .allowsHitTesting(false)
                 .transition(.opacity)
             }
 
@@ -218,6 +239,9 @@ struct PlayerCoreScreen: View {
             }
         }
         .statusBarHidden(true)
+        .onChange(of: showDiagOverlay) { visible in
+            controller.isDiagOverlayVisible = visible
+        }
         .onDisappear {
             controller.shutdown()
         }
