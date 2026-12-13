@@ -42,8 +42,17 @@ final class LocalStreamProxy: @unchecked Sendable {
         return URLSession(configuration: cfg)
     }()
 
-    init(rangeCache: ShortTermRangeCache = .shared) {
+    init(rangeCache: ShortTermRangeCache = .shared, resumeCache: ResumeByteCache = .shared) {
         self.rangeCache = rangeCache
+        self.extraCacheRead = { key, offset, maxLen in
+            resumeCache.read(cacheKey: key, offset: offset, maxLength: maxLen)
+        }
+        self.extraCacheTotalLength = { key in
+            resumeCache.totalLength(for: key)
+        }
+        self.extraCacheWrite = { key, offset, data, total, etag, lastMod in
+            resumeCache.write(cacheKey: key, offset: offset, data: data, totalLength: total, etag: etag, lastModified: lastMod)
+        }
     }
 
     /// 确保 127.0.0.1 随机端口监听就绪（后台切回若端口被系统收回则自动重建）。

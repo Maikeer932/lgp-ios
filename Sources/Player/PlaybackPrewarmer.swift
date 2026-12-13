@@ -85,7 +85,7 @@ final class PlaybackPrewarmer: @unchecked Sendable {
     }()
 
     private init() {
-        onDirectStreamPrewarmed = { itemId, finalURL, headers, totalLength, etag, lastModified, _, _ in
+        onDirectStreamPrewarmed = { itemId, finalURL, headers, totalLength, etag, lastModified, resumeTicks, runTimeTicks in
             LocalStreamProxy.shared.prewarmHeadAndTail(
                 itemId: itemId,
                 finalURL: finalURL,
@@ -93,6 +93,16 @@ final class PlaybackPrewarmer: @unchecked Sendable {
                 totalLength: totalLength,
                 etag: etag,
                 lastModified: lastModified
+            )
+            ResumeByteCache.shared.prewarmResumeRange(
+                itemId: itemId,
+                finalURL: finalURL,
+                headers: headers,
+                totalLength: totalLength,
+                etag: etag,
+                lastModified: lastModified,
+                resumeTicks: resumeTicks,
+                runTimeTicks: runTimeTicks
             )
         }
     }
@@ -179,6 +189,7 @@ final class PlaybackPrewarmer: @unchecked Sendable {
 
     /// 离开详情页时取消该条目的预取。
     func cancelDetailPrewarm(itemId: String) {
+        ResumeByteCache.shared.cancelPrewarm(itemId: itemId)
         lock.lock()
         if activeDetailItemId == itemId {
             activeDetailTask?.cancel()
@@ -190,6 +201,7 @@ final class PlaybackPrewarmer: @unchecked Sendable {
 
     /// 任何一次真正开始播放时，作废其他条目的旧预取缓存。
     func invalidateAllOnPlaybackStart(exceptItemId: String) {
+        ResumeByteCache.shared.cancelPrewarm()
         lock.lock()
         if activeDetailItemId != exceptItemId {
             activeDetailTask?.cancel()
