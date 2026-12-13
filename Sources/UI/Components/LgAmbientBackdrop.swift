@@ -495,6 +495,8 @@ struct LgDetailExtendedPosterBackdrop: View {
         .offset(y: clampedTranslation)
         .clipped()
         .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityIdentifier("detail_backdrop_layer")
         .ignoresSafeArea(edges: .top)
     }
 }

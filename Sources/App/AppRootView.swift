@@ -21,6 +21,7 @@ struct AppRootView: View {
             // 仅在 E2E 模式下暴露只读请求计数探针（不干扰 UI 渲染与截图）
             if CommandLine.arguments.contains("-e2e-reset") {
                 E2EDiagnosticsProbeView(env: env)
+                    .zIndex(9999)
             }
         }
         .background(PlayerFullScreenPresenter(env: env))
@@ -47,59 +48,71 @@ struct AppRootView: View {
     }
 
     private var mainTabShell: some View {
-        ZStack(alignment: .bottom) {
-            // 三个顶层 tab 同时保活，切 tab 150ms 淡入淡出、不横滑、各自保留滚动位置
-            LiveHomeScreen(env: env, vm: env.homeViewModel)
-                .opacity(env.selectedTab == .home ? 1 : 0)
-                .allowsHitTesting(env.selectedTab == .home)
+        GeometryReader { windowProxy in
+            let w = windowProxy.size.width
+            let h = windowProxy.size.height
+            ZStack(alignment: .bottom) {
+                // 三个顶层 tab 同时保活，切 tab 150ms 淡入淡出、不横滑、各自保留滚动位置，宽度严格跟随当前窗口
+                LiveHomeScreen(env: env, vm: env.homeViewModel)
+                    .frame(width: w, height: h)
+                    .opacity(env.selectedTab == .home ? 1 : 0)
+                    .allowsHitTesting(env.selectedTab == .home)
 
-            RoomsPlaceholderScreen(env: env)
-                .opacity(env.selectedTab == .rooms ? 1 : 0)
-                .allowsHitTesting(env.selectedTab == .rooms)
+                RoomsPlaceholderScreen(env: env)
+                    .frame(width: w, height: h)
+                    .opacity(env.selectedTab == .rooms ? 1 : 0)
+                    .allowsHitTesting(env.selectedTab == .rooms)
 
-            SettingsPlaceholderScreen(env: env)
-                .opacity(env.selectedTab == .settings ? 1 : 0)
-                .allowsHitTesting(env.selectedTab == .settings)
+                SettingsPlaceholderScreen(env: env)
+                    .frame(width: w, height: h)
+                    .opacity(env.selectedTab == .settings ? 1 : 0)
+                    .allowsHitTesting(env.selectedTab == .settings)
 
-            LgBottomBar(
-                items: LgBottomTab.allCases.map(\.barItem),
-                selectedId: env.selectedTab.rawValue,
-                onSelect: { item in
-                    if let tab = LgBottomTab(rawValue: item.id) {
-                        env.switchTab(tab)
+                LgBottomBar(
+                    items: LgBottomTab.allCases.map(\.barItem),
+                    selectedId: env.selectedTab.rawValue,
+                    onSelect: { item in
+                        if let tab = LgBottomTab(rawValue: item.id) {
+                            env.switchTab(tab)
+                        }
+                    },
+                    onSearchClick: {
+                        env.navPath.append(.search)
                     }
-                },
-                onSearchClick: {
-                    env.navPath.append(.search)
-                }
-            )
+                )
+                .frame(width: w)
 
-            // 切换服务器底部弹层（单层 LgBottomSheet 外壳 + ServerSwitchSheetContent）
-            ServerSwitchSheetOverlay(
-                isPresented: $env.showServerSwitchSheet,
-                servers: env.sessionStore.servers.map { s in
-                    ServerSheetItemUi(
-                        id: s.id,
-                        name: s.displayName,
-                        subtitle: s.hasValidSession ? "\(s.username) · \(s.activeUrl)" : s.activeUrl,
-                        avatarLetter: String(s.displayName.prefix(1)).uppercased(),
-                        isGallery: s.isGallery,
-                        isSelected: s.id == env.activeServer?.id,
-                        iconUrl: s.iconUrl
-                    )
-                },
-                onSelect: { picked in
-                    env.switchServer(to: picked.id)
-                },
-                onManage: {
-                    env.showServerSwitchSheet = false
-                    env.navPath.append(.manageServers)
-                },
-                onAddServer: {
-                    env.showServerSwitchSheet = false
-                    env.navPath.append(.addServer)
-                }
-            )
+                // 切换服务器底部弹层（单层 LgBottomSheet 外壳 + ServerSwitchSheetContent）
+                ServerSwitchSheetOverlay(
+                    isPresented: $env.showServerSwitchSheet,
+                    servers: env.sessionStore.servers.map { s in
+                        ServerSheetItemUi(
+                            id: s.id,
+                            name: s.displayName,
+                            subtitle: s.hasValidSession ? "\(s.username) · \(s.activeUrl)" : s.activeUrl,
+                            avatarLetter: String(s.displayName.prefix(1)).uppercased(),
+                            isGallery: s.isGallery,
+                            isSelected: s.id == env.activeServer?.id,
+                            iconUrl: s.iconUrl
+                        )
+                    },
+                    onSelect: { picked in
+                        env.switchServer(to: picked.id)
+                    },
+                    onManage: {
+                        env.showServerSwitchSheet = false
+                        env.navPath.append(.manageServers)
+                    },
+                    onAddServer: {
+                        env.showServerSwitchSheet = false
+                        env.navPath.append(.addServer)
+                    }
+                )
+                .frame(width: w, height: h)
+            }
+            .frame(width: w, height: h)
+            .clipped()
+            .accessibilityIdentifier("main_tab_shell_root")
         }
     }
 
@@ -284,7 +297,8 @@ private struct E2EDiagnosticsProbeView: View {
                 env.advanceE2EDetailQueue()
             }) {
                 Color.white.opacity(0.005)
-                    .frame(width: 24, height: 24)
+                    .frame(width: 44, height: 28)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("lg_e2e_next_detail_button")

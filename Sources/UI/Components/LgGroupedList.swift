@@ -119,20 +119,24 @@ struct LgGroupedRow: View {
                     .lgTextStyle(LgType.headline.withWeight(.medium))
                     .foregroundColor(primaryTextColor)
                     .lineLimit(1)
+                    .truncationMode(.tail)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
                         .lgTextStyle(LgType.footnote)
                         .foregroundColor(secondaryTextColor)
-                        .lineLimit(2)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             trailingView
+                .fixedSize(horizontal: true, vertical: false)
         }
         .frame(maxWidth: .infinity, minHeight: LgSpacing.groupedRowMinHeight)
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
+        .clipped()
         .contentShape(Rectangle())
     }
 

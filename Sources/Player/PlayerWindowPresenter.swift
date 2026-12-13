@@ -114,6 +114,15 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
             }
         }
 
+        private func requestWindowOrientation(_ mask: UIInterfaceOrientationMask, on vc: UIViewController?) {
+            let scene = vc?.view.window?.windowScene
+                ?? (UIApplication.shared.connectedScenes.first as? UIWindowScene)
+            if #available(iOS 16.0, *) {
+                vc?.setNeedsUpdateOfSupportedInterfaceOrientations()
+                scene?.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+            }
+        }
+
         private func present(request: PlaybackLaunchRequest, from anchor: UIViewController) {
             guard let env else { return }
             guard let host = topMostViewController(startingFrom: anchor) else { return }
@@ -139,32 +148,38 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
             vc.view.backgroundColor = .black
             presentedVC = vc
 
-            host.present(vc, animated: true) {
-                if #available(iOS 16.0, *) {
-                    vc.setNeedsUpdateOfSupportedInterfaceOrientations()
-                }
+            host.present(vc, animated: true) { [weak self] in
+                self?.requestWindowOrientation(.landscapeRight, on: vc)
             }
         }
 
         private func dismissIfNeeded(from anchor: UIViewController) {
             guard let vc = presentedVC, !isDismissing else {
                 LgOrientationManager.allowedOrientations = .portrait
+                requestWindowOrientation(.portrait, on: anchor.view.window?.rootViewController ?? anchor)
                 return
             }
             isDismissing = true
             LgOrientationManager.allowedOrientations = .portrait
             let presenter = vc.presentingViewController ?? anchor
+            // 先主动请求 windowScene 转回竖屏，再 dismiss，防止主界面沿用横屏宽度错乱
+            requestWindowOrientation(.portrait, on: presenter)
             vc.dismiss(animated: true) { [weak self] in
                 guard let self else { return }
-                self.isDismissing = false
-                self.presentedVC = nil
-                self.presentedRequestId = nil
-                if #available(iOS 16.0, *) {
-                    presenter.setNeedsUpdateOfSupportedInterfaceOrientations()
-                }
-                if let next = self.pendingRequest {
-                    self.pendingRequest = nil
-                    self.present(request: next, from: anchor)
+                self.requestWindowOrientation(.portrait, on: presenter)
+                // 等待一帧确认竖屏几何更新后再释放关闭状态
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                    guard let self else { return }
+                    self.requestWindowOrientation(.portrait, on: presenter)
+                    presenter.view.setNeedsLayout()
+                    presenter.view.layoutIfNeeded()
+                    self.isDismissing = false
+                    self.presentedVC = nil
+                    self.presentedRequestId = nil
+                    if let next = self.pendingRequest {
+                        self.pendingRequest = nil
+                        self.present(request: next, from: anchor)
+                    }
                 }
             }
         }

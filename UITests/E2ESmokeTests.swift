@@ -357,6 +357,34 @@ final class E2ESmokeTests: XCTestCase {
         }
         sleep(1)
 
+        // B. 详情页下拉 200pt 背景不动 + 上滑 300pt 背景跟随上移验证
+        let backdrop = element(in: app, id: "detail_backdrop_layer")
+        if backdrop.waitForExistence(timeout: 5) {
+            let y0 = backdrop.frame.minY
+            // 向下拖动 200pt（顶部回弹）
+            let pullStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+            let pullEnd = pullStart.withOffset(CGVector(dx: 0, dy: 200))
+            pullStart.press(forDuration: 0.05, thenDragTo: pullEnd, withVelocity: .slow, thenHoldForDuration: 0.2)
+            let yPull = backdrop.frame.minY
+            let pullDownDelta = abs(yPull - y0)
+
+            // 向上滑 300pt
+            let scrollStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+            let scrollEnd = scrollStart.withOffset(CGVector(dx: 0, dy: -300))
+            scrollStart.press(forDuration: 0.05, thenDragTo: scrollEnd)
+            usleep(400_000)
+            let yUp = backdrop.frame.minY
+            let scrollUpDelta = y0 - yUp
+
+            NSLog("[E2E] BACKDROP pullDownDelta=%.1f scrollUpDelta=%.1f", pullDownDelta, scrollUpDelta)
+            XCTAssertLessThan(pullDownDelta, 2.0, "[E2E] 详情页下拉回弹时背景不应下移：pullDownDelta=\(pullDownDelta)")
+            XCTAssertGreaterThan(scrollUpDelta, 10.0, "[E2E] 详情页上滑 300pt 后背景应跟随上移：scrollUpDelta=\(scrollUpDelta)")
+
+            // 滑回顶部再测返回
+            app.swipeDown()
+            usleep(300_000)
+        }
+
         let diagDetail = requireDiagnostics(app, step: "detail")
         detailCount = diagDetail.total
 
@@ -562,6 +590,28 @@ final class E2ESmokeTests: XCTestCase {
                     "[E2E] 退出播放页后切下一部未在 1.5 秒内发出新请求（主线程可能阻塞）：before=\(totalBeforeNext) after=\(diagAfterSwitch.total)"
                 )
             }
+        }
+
+        // A. 退出播放器后回到首页验证主界面宽度与底部导航栏位置（防横屏退出后排版错乱）
+        let backStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5))
+        let backEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
+        let mainShell = element(in: app, id: "main_tab_shell_root")
+        let bottomBar = element(in: app, id: "lg_bottom_bar_pill")
+        for _ in 0..<4 {
+            if mainShell.exists && bottomBar.exists { break }
+            backStart.press(forDuration: 0.05, thenDragTo: backEnd)
+            usleep(600_000)
+        }
+        if mainShell.waitForExistence(timeout: 5) && bottomBar.waitForExistence(timeout: 5) {
+            let screenW = Int(app.frame.width.rounded())
+            let afterW = Int(mainShell.frame.width.rounded())
+            let barBottomGap = Int((app.frame.height - bottomBar.frame.maxY).rounded())
+            NSLog("[E2E] LAYOUT afterPlayerWidth=%d screenWidth=%d barBottomGap=%d", afterW, screenW, barBottomGap)
+            XCTAssertLessThanOrEqual(abs(afterW - screenW), 2, "[E2E] 退出播放器后首页宽度异常：after=\(afterW) screen=\(screenW)")
+            XCTAssertGreaterThanOrEqual(barBottomGap, 0, "[E2E] 底部导航栏超出屏幕底部：barBottomGap=\(barBottomGap)")
+            XCTAssertLessThanOrEqual(barBottomGap, 60, "[E2E] 退出播放器后底部导航栏距底过大：barBottomGap=\(barBottomGap) > 60")
+        } else {
+            XCTFail("[E2E] 退出播放器后未能返回首页验证 LAYOUT")
         }
 
         // 3 部全部连播完后统一登出，避免设备堆积

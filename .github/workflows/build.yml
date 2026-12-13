@@ -200,7 +200,7 @@ jobs:
           E2E_RC=$?
           set -e
           grep -E '\[E2E\]|Assertion Failure|XCTAssert' "$E2E_LOG" || true
-          grep -E '\[E2E\] (RESULT |PLAY |SCROLL |NAV )' "$E2E_LOG" > "$RUNNER_TEMP/E2E_RESULT.txt" || true
+          grep -E '\[E2E\] (RESULT |PLAY |SCROLL |NAV |LAYOUT |BACKDROP )' "$E2E_LOG" > "$RUNNER_TEMP/E2E_RESULT.txt" || true
           exit "$E2E_RC"
 
       - name: Shutdown iOS Simulator

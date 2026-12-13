@@ -55,12 +55,12 @@ struct LgBottomBar: View {
             let safeBottom = LgBottomBarMetrics.safeAreaBottom
             let barBottom = LgBottomBarMetrics.barBottomDistance
             ZStack(alignment: .bottom) {
-                // 底部 130pt + 底部安全区渐暗，铺到屏幕最底，不出现硬边截断
+                // 通透透明渐变，延伸到屏幕最底部（无硬边黑影块）
                 LinearGradient(
                     stops: [
-                        .init(color: scrimBase.opacity(0), location: 0.0),
-                        .init(color: scrimBase.opacity(0.85), location: 0.72),
-                        .init(color: scrimBase.opacity(0.94), location: 1.0),
+                        .init(color: scrimBase.opacity(0.0), location: 0.0),
+                        .init(color: scrimBase.opacity(0.45), location: 0.62),
+                        .init(color: scrimBase.opacity(0.82), location: 1.0),
                     ],
                     startPoint: .top,
                     endPoint: .bottom
@@ -82,9 +82,9 @@ struct LgBottomBar: View {
                                 useMaterial: true,
                                 action: onSearchClick
                             )
-                            .shadow(color: Color.black.opacity(0.35), radius: 14, x: 0, y: 6)
                     }
                 }
+                .accessibilityIdentifier("lg_bottom_bar_pill")
                 .padding(.horizontal, onSearchClick != nil ? 18 : 32)
                 .padding(.bottom, barBottom)
             }
@@ -159,7 +159,6 @@ struct LgBottomBar: View {
             borderColor: Color.white.opacity(0.24),
             useMaterial: true
         )
-        .shadow(color: Color.black.opacity(0.35), radius: 14, x: 0, y: 6)
     }
 
     private func tabButton(item: LgBottomBarItem, selected: Bool) -> some View {

@@ -830,10 +830,39 @@ final class MpvPlayerController: ObservableObject {
     private func startPeriodicProgressTimer() {
         progressTimerTask?.cancel()
         progressTimerTask = Task { [weak self] in
+            var tickCount = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard !Task.isCancelled, let self, !self.isShuttingDown else { return }
-                self.reportProgressIfAllowed(isEvent: false)
+                tickCount += 1
+                self.sampleDownloadStatsAsync()
+                if tickCount % 5 == 0 {
+                    self.reportProgressIfAllowed(isEvent: false)
+                }
+            }
+        }
+    }
+
+    /// 每秒在 mpvCommandQueue 采样一次 cache-speed 与 demuxer-cache-state/fw-bytes，精确统计 downloadedMB。
+    private func sampleDownloadStatsAsync() {
+        guard let handle = mpv, !isShuttingDown else { return }
+        mpvCommandQueue.async { [weak self] in
+            Self.assertNotMainThread("sampleDownloadStats")
+            var speed: Int64 = 0
+            _ = mpv_get_property(handle, "cache-speed", MPV_FORMAT_INT64, &speed)
+            var fwBytes: Int64 = 0
+            _ = mpv_get_property(handle, "demuxer-cache-state/fw-bytes", MPV_FORMAT_INT64, &fwBytes)
+            Task { @MainActor [weak self] in
+                guard let self, !self.isShuttingDown else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                let dt = self.lastSpeedSampleTime > 0 ? min(max(now - self.lastSpeedSampleTime, 0), 3.0) : 1.0
+                self.lastSpeedSampleTime = now
+                if speed > 0 {
+                    self.cacheSpeedBytesPerSec = speed
+                    self.accumulatedDownloadedBytes += Double(speed) * dt
+                }
+                let effectiveBytes = max(self.accumulatedDownloadedBytes, Double(max(0, fwBytes)))
+                self.downloadedMB = effectiveBytes / (1024.0 * 1024.0)
             }
         }
     }

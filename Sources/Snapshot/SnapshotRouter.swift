@@ -489,6 +489,44 @@ enum SnapshotRouter {
                 }
             }
             .environment(\.lgDecorativeMotionOverride, false)
+        case .settings:
+            ZStack(alignment: .bottom) {
+                SettingsScreenContent(
+                    serverName: "客厅超长名字 Emby 媒体中心",
+                    activeUrl: "https://very-long-emby-media-server-subdomain.example-streaming-network.internal:8096/emby/v2/gateway",
+                    username: "viewer01",
+                    isConnected: true,
+                    routes: [
+                        SettingsRouteRowUi(
+                            id: 0,
+                            title: "主线路 1",
+                            url: "https://very-long-emby-media-server-subdomain.example-streaming-network.internal:8096/emby/v2/gateway",
+                            isSelected: true
+                        ),
+                        SettingsRouteRowUi(
+                            id: 1,
+                            title: "流光白线",
+                            url: "https://line2-accelerated-cdn-edge-node-01.example-streaming-network.internal:443/media",
+                            isSelected: false
+                        ),
+                        SettingsRouteRowUi(
+                            id: 2,
+                            title: "主线路 3",
+                            url: "https://backup-fallback-cluster-asia-east.example-streaming-network.internal:8443",
+                            isSelected: false
+                        ),
+                    ],
+                    diskCacheMB: 42.6,
+                    showDiagnostics: false
+                )
+                LgBottomBar(
+                    items: galleryTabs,
+                    selectedId: "settings",
+                    onSelect: { _ in },
+                    onSearchClick: {}
+                )
+            }
+            .environment(\.lgDecorativeMotionOverride, false)
         case .allLibraries:
             AllLibrariesScreen(libraries: sampleLibraries)
                 .environment(\.lgDecorativeMotionOverride, false)
