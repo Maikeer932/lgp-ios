@@ -109,11 +109,13 @@ struct HomeScreenContent: View {
     @State private var autoAdvanceResetKey: Int = 0
 
     var body: some View {
-        ZStack {
-            ScrollViewReader { proxy in
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 18) {
-                        Color.clear.frame(height: 0).id("home_top")
+        GeometryReader { geo in
+            let w = geo.size.width
+            ZStack {
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 18) {
+                            Color.clear.frame(height: 0).id("home_top")
 
                         if isRefreshing {
                             LgLiuguangRefreshIndicator(pullProgress: 1.0, isRefreshing: true)
@@ -160,8 +162,8 @@ struct HomeScreenContent: View {
 
                         // 6. 各分类行（滚到可见时触发懒加载）
                         LazyVStack(alignment: .leading, spacing: 18) {
-                            ForEach(categoryRows) { row in
-                                categoryRowSection(row)
+                            ForEach(Array(categoryRows.enumerated()), id: \.element.id) { idx, row in
+                                categoryRowSection(row, isFirst: idx == 0)
                                     .onAppear {
                                         onCategoryRowAppear?(row.viewId)
                                     }
@@ -170,6 +172,7 @@ struct HomeScreenContent: View {
                     }
                     .padding(.top, 12)
                     .padding(.bottom, LgBottomBarMetrics.homeContentBottomPadding)
+                    .frame(width: w, alignment: .leading)
                 }
                 .refreshable {
                     if let onPullRefresh {
@@ -206,6 +209,9 @@ struct HomeScreenContent: View {
                         .foregroundColor(LgColors.label2)
                 }
             }
+            }
+            .frame(width: w, height: geo.size.height)
+            .clipped()
         }
     }
 
@@ -516,7 +522,7 @@ struct HomeScreenContent: View {
         .clipShape(LgShapes.m)
     }
 
-    private func categoryRowSection(_ row: HomeCategoryRowUi) -> some View {
+    private func categoryRowSection(_ row: HomeCategoryRowUi, isFirst: Bool) -> some View {
         let displayTitle = row.viewName.hasPrefix("最新 · ")
             ? String(row.viewName.dropFirst("最新 · ".count))
             : row.viewName
@@ -529,7 +535,7 @@ struct HomeScreenContent: View {
                     .lineLimit(1)
                 Spacer()
                 sectionPillButton(title: "全部") { onCategoryAllClick(row) }
-                    .accessibilityIdentifier("home_category_all_button")
+                    .accessibilityIdentifier(isFirst ? "home_category_all_button" : "home_section_all_\(row.viewId)")
             }
             .padding(.horizontal, 16)
 

@@ -4,7 +4,7 @@ import Libmpv
 import QuartzCore
 import UIKit
 
-/// 真机渲染试验预设（M1-P5/P7：存进 UserDefaults，下次打开播放器生效；E2E 固定预设 1）。
+/// 真机渲染试验预设（M1-P5/P7/P9：存进 UserDefaults，下次打开播放器生效；默认与 E2E 均使用预设 8）。
 enum PlayerRenderPreset: Int, CaseIterable {
     case preset1 = 1
     case preset2 = 2
@@ -14,9 +14,11 @@ enum PlayerRenderPreset: Int, CaseIterable {
     case preset6 = 6
     case preset7 = 7
     case preset8 = 8
-    case preset9 = 9
+    case preset10 = 10
+    case preset11 = 11
 
     private static let storageKey = "lg_player_render_preset"
+    private static let migratedTo8Key = "lg_player_render_preset_migrated_v8"
 
     var label: String {
         switch self {
@@ -27,18 +29,31 @@ enum PlayerRenderPreset: Int, CaseIterable {
         case .preset5: return "预设 5：hwdec=videotoolbox-copy"
         case .preset6: return "预设 6：video-sync=display-resample"
         case .preset7: return "预设 7：不手设 drawableSize"
-        case .preset8: return "预设 8：整数防抖+首帧锁定 drawableSize"
-        case .preset9: return "预设 9：预设 8 + 弹出后不调方向更新"
+        case .preset8: return "预设 8：整数防抖+首帧锁定 drawableSize（默认）"
+        case .preset10: return "预设 10：预设 8 + vd-lavc-dr=no"
+        case .preset11: return "预设 11：预设 8 + VP9 硬解试验"
         }
     }
 
     static var stored: PlayerRenderPreset {
-        let raw = UserDefaults.standard.integer(forKey: storageKey)
-        return PlayerRenderPreset(rawValue: raw) ?? .preset1
+        let ud = UserDefaults.standard
+        if !ud.bool(forKey: migratedTo8Key) {
+            let oldRaw = ud.integer(forKey: storageKey)
+            if oldRaw == 0 || (1...6).contains(oldRaw) || oldRaw == 9 {
+                ud.set(PlayerRenderPreset.preset8.rawValue, forKey: storageKey)
+            }
+            ud.set(true, forKey: migratedTo8Key)
+        }
+        let raw = ud.integer(forKey: storageKey)
+        if raw == 9 {
+            ud.set(PlayerRenderPreset.preset8.rawValue, forKey: storageKey)
+            return .preset8
+        }
+        return PlayerRenderPreset(rawValue: raw) ?? .preset8
     }
 
     static var effectiveForNewSession: PlayerRenderPreset {
-        if E2ETraceBuffer.isEnabled { return .preset1 }
+        if E2ETraceBuffer.isEnabled { return .preset8 }
         return stored
     }
 
@@ -97,16 +112,22 @@ final class MpvPlayerController: ObservableObject {
     @Published var diagCurrentVo: String = "-"
     @Published var diagGpuApi: String = "-"
     @Published var diagHwdecInterop: String = "-"
-    // M1-P7 布局与 swapchain 诊断字段
+    // M1-P7/P9 布局、swapchain、解码器、VP9 硬解与内存诊断字段
     @Published var diagLayoutCount: Int = 0
     @Published var diagBoundsText: String = "-"
     @Published var diagDrawableText: String = "-"
     @Published var diagScaleText: String = "-"
     @Published var diagSwapchainRebuildCount: Int = 0
+    @Published var diagVideoDecoder: String = "-"
+    @Published var diagVp9HwSupported: Bool = false
+    @Published var diagVp9VtHwaccel: String = "-"
+    @Published var diagMemoryMB: Double = 0
 
     var isDiagOverlayVisible: Bool = false
     let activeRenderPreset: PlayerRenderPreset
     private let swapchainCounter = ThreadSafeIntCounter()
+    private let vdLogLock = NSLock()
+    private var vdHwdecHint: String = ""
 
     var probeStateString: String {
         if errorMessage != nil { return "error" }
@@ -558,19 +579,21 @@ final class MpvPlayerController: ObservableObject {
             mpv_set_option_string(handle, "vo", "gpu-next")
             mpv_set_option_string(handle, "gpu-api", "vulkan")
             mpv_set_option_string(handle, "gpu-context", "moltenvk")
+            LgVideoToolboxProbe.prepareOnce()
             #if targetEnvironment(simulator)
             let hwdec = "no"
             #else
             let hwdec: String = {
                 if decodeMode == .software { return "no" }
                 if renderPreset == .preset5 { return "videotoolbox-copy" }
+                if renderPreset == .preset11 { return "videotoolbox" }
                 return "videotoolbox,videotoolbox-copy"
             }()
             #endif
             mpv_set_option_string(handle, "hwdec", hwdec)
             mpv_set_option_string(handle, "hwdec-codecs", "all")
 
-            // M1-P5：真机渲染预设覆盖项（预设 1 为现状，E2E 固定用预设 1）
+            // M1-P5/P7/P9：真机渲染预设覆盖项（默认与 E2E 均为预设 8）
             switch renderPreset {
             case .preset1:
                 break
@@ -584,12 +607,16 @@ final class MpvPlayerController: ObservableObject {
                 break // 已在上方 hwdec 分支生效
             case .preset6:
                 mpv_set_option_string(handle, "video-sync", "display-resample")
-            case .preset7, .preset8, .preset9:
-                break // 预设 7/8/9 在 MpvMetalLayerView / PlayerWindowPresenter 生效
+            case .preset7, .preset8:
+                break // 预设 7/8 在 MpvMetalLayerView 生效
+            case .preset10:
+                mpv_set_option_string(handle, "vd-lavc-dr", "no")
+            case .preset11:
+                break // 已在上方 hwdec=videotoolbox + VTRegisterSupplementalVideoDecoderIfAvailable 生效
             }
 
-            // M1-P7：全局保持 warn，仅将 vo 模块提到 v 以便计数 swapchain/resize 重建（只计数，不打印日志）
-            mpv_set_option_string(handle, "msg-level", "all=warn,vo=v")
+            // M1-P7/P9：全局保持 warn，仅将 vo/vd 提到 v 以便计数 swapchain 重建与记录 hwdec 探测结果（只计数不刷日志）
+            mpv_set_option_string(handle, "msg-level", "all=warn,vo=v,vd=v")
             mpv_request_log_messages(handle, "v")
 
             let initStatus = mpv_initialize(handle)
@@ -738,6 +765,18 @@ final class MpvPlayerController: ObservableObject {
                             let lower = text.lowercased()
                             if lower.contains("swapchain") || lower.contains("resize") || lower.contains("reconfig") {
                                 self.swapchainCounter.increment()
+                            }
+                        } else if prefix.hasPrefix("vd") {
+                            let lower = text.lowercased()
+                            if lower.contains("videotoolbox") || lower.contains("vp9") || lower.contains("hardware decoding") || lower.contains("hwdec") {
+                                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !trimmed.isEmpty {
+                                    self.vdLogLock.lock()
+                                    if self.vdHwdecHint.isEmpty || lower.contains("vp9") || lower.contains("using hardware") || lower.contains("not found") || lower.contains("failed") {
+                                        self.vdHwdecHint = String(trimmed.prefix(48))
+                                    }
+                                    self.vdLogLock.unlock()
+                                }
                             }
                         }
                         if text.contains("403") {
@@ -1161,19 +1200,19 @@ final class MpvPlayerController: ObservableObject {
                     let s = Self.getStringOnQueue(handle: handle, name: name) ?? ""
                     return s.isEmpty ? "-" : s
                 }
+                let decoderDesc = fmtStr("current-tracks/video/decoder-desc")
+                let videoFmt = fmtStr("video-format")
+                let resolvedDecoder = (decoderDesc != "-") ? decoderDesc : videoFmt
                 extDiag = [
-                    "display-fps": fmtDouble("display-fps", 2),
-                    "estimated-display-fps": fmtDouble("estimated-display-fps", 2),
                     "estimated-vf-fps": fmtDouble("estimated-vf-fps", 2),
                     "container-fps": fmtDouble("container-fps", 2),
-                    "vsync-jitter": fmtDouble("vsync-jitter", 4),
                     "avsync": fmtDouble("avsync", 4),
                     "vo-delayed-frame-count": fmtInt("vo-delayed-frame-count"),
-                    "mistimed-frame-count": fmtInt("mistimed-frame-count"),
                     "video-sync": fmtStr("video-sync"),
                     "current-vo": fmtStr("current-vo"),
                     "gpu-api": fmtStr("gpu-api"),
                     "hwdec-interop": fmtStr("hwdec-interop"),
+                    "video-decoder": resolvedDecoder,
                 ]
             }
             Task { @MainActor [weak self] in
@@ -1190,19 +1229,23 @@ final class MpvPlayerController: ObservableObject {
                 let effectiveBytes = max(self.accumulatedDownloadedBytes, Double(max(0, fwBytes)))
                 self.downloadedMB = effectiveBytes / (1024.0 * 1024.0)
                 if let extDiag {
-                    self.diagDisplayFps = extDiag["display-fps"] ?? "-"
-                    self.diagEstDisplayFps = extDiag["estimated-display-fps"] ?? "-"
                     self.diagEstVfFps = extDiag["estimated-vf-fps"] ?? "-"
                     self.diagContainerFps = extDiag["container-fps"] ?? "-"
-                    self.diagVsyncJitter = extDiag["vsync-jitter"] ?? "-"
                     self.diagAvsync = extDiag["avsync"] ?? "-"
                     self.diagVoDelayedFrames = extDiag["vo-delayed-frame-count"] ?? "-"
-                    self.diagMistimedFrames = extDiag["mistimed-frame-count"] ?? "-"
                     self.diagVideoSync = extDiag["video-sync"] ?? "-"
                     self.diagCurrentVo = extDiag["current-vo"] ?? "-"
                     self.diagGpuApi = extDiag["gpu-api"] ?? "-"
                     self.diagHwdecInterop = extDiag["hwdec-interop"] ?? "-"
+                    self.diagVideoDecoder = extDiag["video-decoder"] ?? "-"
                     self.diagSwapchainRebuildCount = self.swapchainCounter.value
+                    self.diagVp9HwSupported = LgVideoToolboxProbe.vp9HardwareSupported
+                    self.vdLogLock.lock()
+                    let vdHint = self.vdHwdecHint
+                    self.vdLogLock.unlock()
+                    let symFlag = LgVideoToolboxProbe.ffmpegHasVp9VtSymbol ? "sym=有" : "sym=无"
+                    self.diagVp9VtHwaccel = vdHint.isEmpty ? symFlag : "\(symFlag) · \(vdHint)"
+                    self.diagMemoryMB = LgMemoryMetrics.currentPhysFootprintMB()
                 }
                 if E2ETraceBuffer.isEnabled {
                     self.e2eDiagDump = E2ETraceBuffer.dumpPlayerDiag()

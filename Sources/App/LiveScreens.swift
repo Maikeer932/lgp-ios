@@ -843,7 +843,7 @@ struct SettingsScreenContent: View {
                         }
                         .padding(.horizontal, LgSpacing.pageHorizontal)
                         .padding(.top, 16)
-                        .padding(.bottom, LgBottomBarMetrics.homeContentBottomPadding)
+                        .padding(.bottom, LgBottomBarMetrics.homeContentBottomPadding + 24)
                         .frame(width: w, alignment: .leading)
                     }
                     .onChange(of: scrollToTopToken) { _ in

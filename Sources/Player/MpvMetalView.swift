@@ -12,7 +12,7 @@ final class MpvMetalLayerView: UIView {
         layer as! CAMetalLayer
     }
 
-    var renderPreset: PlayerRenderPreset = .preset1
+    var renderPreset: PlayerRenderPreset = .preset8
     var lockDrawableAfterFirstFrame: Bool = false
     private(set) var layoutCount: Int = 0
     private var lastRoundedBounds: (w: Int, h: Int)? = nil
@@ -50,8 +50,8 @@ final class MpvMetalLayerView: UIView {
         case .preset7:
             // 预设 7：不再手动设置 drawableSize，交给 MoltenVK 自己处理
             break
-        case .preset8, .preset9:
-            // 预设 8/9：仅在 bounds 四舍五入到整数后真的变了才更新，且首帧之后锁定不再改动
+        case .preset8, .preset10, .preset11:
+            // 预设 8/10/11：仅在 bounds 四舍五入到整数后真的变了才更新，且首帧之后锁定不再改动
             if !lockDrawableAfterFirstFrame {
                 let rw = max(1, Int(bounds.width.rounded()))
                 let rh = max(1, Int(bounds.height.rounded()))
@@ -78,7 +78,7 @@ final class MpvMetalLayerView: UIView {
 }
 
 struct MpvVideoViewRepresentable: UIViewRepresentable {
-    var renderPreset: PlayerRenderPreset = .preset1
+    var renderPreset: PlayerRenderPreset = .preset8
     var lockDrawableAfterFirstFrame: Bool = false
     var onLayoutStats: ((Int, CGSize, CGSize, CGFloat, CGFloat) -> Void)? = nil
     let onLayerReady: (CAMetalLayer) -> Void

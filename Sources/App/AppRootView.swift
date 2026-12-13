@@ -4,6 +4,26 @@ import SwiftUI
 /// 真实应用根视图（替代 BlankRootView：NavigationStack + 三 tab 保活 + 底部胶囊导航栏 + 服务器切换弹层 + 全局顶部横幅）。
 struct AppRootView: View {
     @ObservedObject var env: AppEnvironment
+    @ObservedObject private var crashMonitor = LgCrashAndSessionMonitor.shared
+
+    private var currentPageName: String {
+        if env.presentedPlayback != nil { return "player" }
+        if let last = env.navPath.last {
+            switch last {
+            case .login: return "login"
+            case .addServer: return "addServer"
+            case .manageServers: return "manageServers"
+            case .search: return "search"
+            case .allLibraries: return "allLibraries"
+            case .favorites: return "favorites"
+            case .category: return "category"
+            case .series: return "series"
+            case .detail: return "detail"
+            case .person: return "person"
+            }
+        }
+        return env.enteredMainShell ? "tab_\(env.selectedTab.rawValue)" : "welcome"
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -26,6 +46,43 @@ struct AppRootView: View {
         }
         .background(PlayerFullScreenPresenter(env: env))
         .preferredColorScheme(.dark)
+        .onAppear {
+            crashMonitor.setPageProvider { [weak env] in
+                guard let env else { return "deinit" }
+                if env.presentedPlayback != nil { return "player" }
+                if let last = env.navPath.last {
+                    switch last {
+                    case .login: return "login"
+                    case .addServer: return "addServer"
+                    case .manageServers: return "manageServers"
+                    case .search: return "search"
+                    case .allLibraries: return "allLibraries"
+                    case .favorites: return "favorites"
+                    case .category: return "category"
+                    case .series: return "series"
+                    case .detail: return "detail"
+                    case .person: return "person"
+                    }
+                }
+                return env.enteredMainShell ? "tab_\(env.selectedTab.rawValue)" : "welcome"
+            }
+        }
+        .alert(
+            "上次闪退信息",
+            isPresented: Binding(
+                get: { crashMonitor.pendingReportText != nil },
+                set: { if !$0 { crashMonitor.dismissPendingReport() } }
+            )
+        ) {
+            Button("复制并关闭") {
+                crashMonitor.copyAndDismissPendingReport()
+            }
+            Button("忽略", role: .cancel) {
+                crashMonitor.dismissPendingReport()
+            }
+        } message: {
+            Text(crashMonitor.pendingReportText ?? "")
+        }
     }
 
     @ViewBuilder
@@ -619,7 +676,9 @@ private struct E2EDiagnosticsProbeView: View {
         let frameStats = hitchMonitor.snapshot()
         let cat = E2ECategoryDiagTracker.snapshot()
         let navCount = env.navPath.count
-        probeValue = "total=\(total);max1m=\(worst.count);latestDistinct=\(latest.distinctCount);latestMaxPerParent=\(latest.maxPerParent);activeMpv=\(activeMpv);hitches=\(frameStats.hitches);worstMs=\(frameStats.worstMs);frames=\(frameStats.frames);catCount=\(cat.count);catPath=\(cat.path);navCount=\(navCount);path=\(worst.path)"
+        let memMB = LgMemoryMetrics.currentPhysFootprintMB()
+        let memStr = String(format: "%.1f", memMB)
+        probeValue = "total=\(total);max1m=\(worst.count);latestDistinct=\(latest.distinctCount);latestMaxPerParent=\(latest.maxPerParent);activeMpv=\(activeMpv);hitches=\(frameStats.hitches);worstMs=\(frameStats.worstMs);frames=\(frameStats.frames);catCount=\(cat.count);catPath=\(cat.path);navCount=\(navCount);memMB=\(memStr);path=\(worst.path)"
         traceValue = E2ETraceBuffer.dumpTraces()
         hitchValue = E2ETraceBuffer.dumpHitches()
         pdiagValue = E2ETraceBuffer.dumpPlayerDiag()

@@ -45,4 +45,7 @@ enum E2EThresholds {
     // MARK: - BACKDROP
     static let backdropPullDownMaxDeltaPt: Double = 2.0
     static let backdropScrollUpMinDeltaPt: Double = 10.0
+
+    // MARK: - 内存（M1-P9，Claude 授权：连播 3 部后第 3 部退出比第 1 部退出增长不超过 50MB）
+    static let memGrowthMaxMB: Double = 50.0
 }

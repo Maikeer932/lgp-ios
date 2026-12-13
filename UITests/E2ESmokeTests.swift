@@ -98,6 +98,7 @@ final class E2ESmokeTests: XCTestCase {
         let catCount: Int
         let catPath: String
         let navCount: Int
+        let footprintMB: Double
         let path: String
     }
 
@@ -118,7 +119,7 @@ final class E2ESmokeTests: XCTestCase {
         let probe = element(in: app, id: "lg_e2e_diag_probe")
         guard probe.waitForExistence(timeout: 8) else {
             XCTFail("[E2E] 无法读取请求计数探针（步骤：\(step)）")
-            return DiagnosticsSnapshot(total: -1, max1m: -1, latestDistinct: -1, latestMaxPerParent: -1, activeMpv: -1, hitches: 0, worstMs: 0, frames: 0, catCount: -1, catPath: "none", navCount: -1, path: "probe_missing")
+            return DiagnosticsSnapshot(total: -1, max1m: -1, latestDistinct: -1, latestMaxPerParent: -1, activeMpv: -1, hitches: 0, worstMs: 0, frames: 0, catCount: -1, catPath: "none", navCount: -1, footprintMB: -1, path: "probe_missing")
         }
         let raw = (probe.value as? String) ?? probe.label
         var total = -1
@@ -132,6 +133,7 @@ final class E2ESmokeTests: XCTestCase {
         var catCount = -1
         var catPath = "none"
         var navCount = -1
+        var footprintMB = -1.0
         var worstPath = ""
         for part in raw.split(separator: ";") {
             let kv = part.split(separator: "=", maxSplits: 1)
@@ -148,6 +150,7 @@ final class E2ESmokeTests: XCTestCase {
             case "catCount": catCount = Int(kv[1]) ?? -1
             case "catPath": catPath = String(kv[1])
             case "navCount": navCount = Int(kv[1]) ?? -1
+            case "memMB": footprintMB = Double(kv[1]) ?? -1.0
             case "path": worstPath = String(kv[1])
             default: break
             }
@@ -167,6 +170,7 @@ final class E2ESmokeTests: XCTestCase {
             catCount: catCount,
             catPath: catPath,
             navCount: navCount,
+            footprintMB: footprintMB,
             path: worstPath
         )
     }
@@ -314,11 +318,19 @@ final class E2ESmokeTests: XCTestCase {
         settingsTab.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
 
         let logoutBtn = element(in: app, id: "settings_logout_button")
-        if !logoutBtn.waitForExistence(timeout: 4) {
+        for _ in 0..<2 {
+            if logoutBtn.waitForExistence(timeout: 3) && logoutBtn.isHittable {
+                break
+            }
             app.swipeUp()
+            usleep(400_000)
         }
-        if logoutBtn.waitForExistence(timeout: 4) {
-            logoutBtn.tap()
+        if logoutBtn.exists {
+            if logoutBtn.isHittable {
+                logoutBtn.tap()
+            } else {
+                logoutBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            }
             _ = element(in: app, id: "welcome_gallery_login_button").waitForExistence(timeout: 6)
             sleep(1)
         }
@@ -359,17 +371,26 @@ final class E2ESmokeTests: XCTestCase {
             app.swipeDown(velocity: .fast)
         }
 
-        // 首页有展台+继续观看+媒体库，首个分类行在 LazyVStack 首屏下方：向上滚动直到 home_category_all_button 可点击（最多 4 次）
+        // 首页有展台+继续观看+媒体库，首个分类行在 LazyVStack 首屏下方：每次向上滑 0.3 屏并逐次检查 frame 与可点击性（最多 8 次）
         let categoryAllBtn = element(in: app, id: "home_category_all_button")
         let screenHeight = app.frame.height
-        for _ in 0..<4 {
-            if categoryAllBtn.exists && categoryAllBtn.isHittable {
-                break
+        let screenWidth = app.frame.width
+        for _ in 0..<8 {
+            if categoryAllBtn.exists {
+                let f = categoryAllBtn.frame
+                if f.maxX > screenWidth + 1.0 {
+                    NSLog("[E2E] OVERFLOW id=home_category_all_button frame=%.0f,%.0f,%.0f,%.0f screenW=%.0f", f.minX, f.minY, f.width, f.height, screenWidth)
+                    XCTFail("[E2E] 首页分类「全部」按钮横向溢出屏幕：maxX=\(Int(f.maxX.rounded())) > screenW=\(Int(screenWidth.rounded()))")
+                    return
+                }
+                if f.minY >= 0 && f.maxY <= screenHeight && categoryAllBtn.isHittable {
+                    break
+                }
             }
-            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
-            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
             start.press(forDuration: 0.02, thenDragTo: end)
-            usleep(500_000)
+            usleep(450_000)
         }
         guard categoryAllBtn.waitForExistence(timeout: 10) else {
             NSLog("[E2E] MISSING id=home_category_all_button visibleIds=%@", collectVisibleIdentifiers(app))
@@ -378,6 +399,11 @@ final class E2ESmokeTests: XCTestCase {
         }
         let diagBeforeCat = requireDiagnostics(app, step: "before_cat_tap")
         let catBtnFrame = categoryAllBtn.frame
+        if catBtnFrame.maxX > screenWidth + 1.0 {
+            NSLog("[E2E] OVERFLOW id=home_category_all_button frame=%.0f,%.0f,%.0f,%.0f screenW=%.0f", catBtnFrame.minX, catBtnFrame.minY, catBtnFrame.width, catBtnFrame.height, screenWidth)
+            XCTFail("[E2E] 首页分类「全部」按钮横向溢出屏幕：maxX=\(Int(catBtnFrame.maxX.rounded())) > screenW=\(Int(screenWidth.rounded()))")
+            return
+        }
         let catBtnHittable = categoryAllBtn.isHittable ? 1 : 0
         NSLog(
             "[E2E] CAT_TAP_BEFORE navCount=%d hittable=%d frame=%.0f,%.0f,%.0f,%.0f visibleIds=%@",
@@ -525,6 +551,7 @@ final class E2ESmokeTests: XCTestCase {
         let queueArg = itemIds.joined(separator: ",")
         guard let app = launchAndLogin(openDetailItemId: queueArg) else { return }
         isLoggedIn = true
+        var memAfterExitMB: [Double] = []
 
         for (seqIdx, itemId) in itemIds.enumerated() {
             let isManualHighBitrate = isFullSuite && E2EThresholds.manualHighBitrateItemIds.contains(itemId)
@@ -723,9 +750,11 @@ final class E2ESmokeTests: XCTestCase {
                 NSLog("[E2E] NAV detailOpenMs=%d playerOpenMs=%d playerCloseMs=%d", Self.measuredDetailOpenMs, playerOpenMs, playerCloseMs)
             }
 
-            // 退出播放页 3 秒后检查存活 mpv 实例数并输出完整 MPVOPTS / PTRACE / PSTAGE
+            // 退出播放页 3 秒后检查存活 mpv 实例数并输出完整 MPVOPTS / PTRACE / PSTAGE / MEM
             sleep(3)
             let diagAfterExit3s = requireDiagnostics(app, step: "after_exit_3s_\(itemId)_\(seqIdx)")
+            NSLog("[E2E] MEM id=%@ footprintMB=%.1f activeMpv=%d", itemId, diagAfterExit3s.footprintMB, diagAfterExit3s.activeMpv)
+            memAfterExitMB.append(diagAfterExit3s.footprintMB)
             flushPlayerDiagLogs(app)
 
             // 按 E2EThresholds 统一判定（仅 simSpecLimitedItemIds 与手动高码率集合豁免 advanced 判定，其余照常）
@@ -901,6 +930,31 @@ final class E2ESmokeTests: XCTestCase {
         } else {
             NSLog("[E2E] MISSING id=main_tab_shell_root visibleIds=%@", collectVisibleIdentifiers(app))
             XCTFail("[E2E] 退出播放器后未能返回首页验证 LAYOUT")
+        }
+
+        // M1-P9：连播 3 部后内存增长校验（第 3 部退出比第 1 部退出增长不超过 memGrowthMaxMB）
+        if memAfterExitMB.count >= 3, memAfterExitMB[0] > 0, memAfterExitMB[2] > 0 {
+            let memGrowth = memAfterExitMB[2] - memAfterExitMB[0]
+            NSLog("[E2E] MEM_GROWTH first=%.1f third=%.1f delta=%.1f max=%.1f", memAfterExitMB[0], memAfterExitMB[2], memGrowth, E2EThresholds.memGrowthMaxMB)
+            XCTAssertLessThanOrEqual(
+                memGrowth,
+                E2EThresholds.memGrowthMaxMB,
+                String(format: "[E2E] 连播 3 部后内存增长超标：delta=%.1fMB > %.1fMB", memGrowth, E2EThresholds.memGrowthMaxMB)
+            )
+        }
+
+        // M1-P9：播放退出后依次切「房间」和「设置」tab，确认不闪退
+        let roomsTab = element(in: app, id: "bottom_tab_rooms")
+        if roomsTab.waitForExistence(timeout: 5) {
+            roomsTab.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            sleep(1)
+            XCTAssertEqual(app.state, .runningForeground, "[E2E] 退出播放器后切到「房间」tab 时 App 闪退")
+        }
+        let settingsTabCheck = element(in: app, id: "bottom_tab_settings")
+        if settingsTabCheck.waitForExistence(timeout: 5) {
+            settingsTabCheck.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            sleep(1)
+            XCTAssertEqual(app.state, .runningForeground, "[E2E] 退出播放器后切到「设置」tab 时 App 闪退")
         }
 
         // 3 部全部连播完后统一登出，避免设备堆积

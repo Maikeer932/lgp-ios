@@ -237,17 +237,13 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
             presentedVC = vc
 
             let playSeq = request.e2ePlaySeq
-            let activePreset = PlayerRenderPreset.effectiveForNewSession
             E2ETraceBuffer.record("presentStart(\(request.itemId))")
             host.present(vc, animated: true) { [weak self] in
                 guard let self else { return }
                 self.isPresenting = false
                 E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .presentDone)
                 E2ETraceBuffer.record("presentDone(\(request.itemId))")
-                // 预设 9：播放页出现之后不再调用 requestGeometryUpdate 和 setNeedsUpdateOfSupportedInterfaceOrientations
-                if activePreset != .preset9 {
-                    self.requestWindowOrientation(.landscapeRight, on: vc)
-                }
+                self.requestWindowOrientation(.landscapeRight, on: vc)
             }
         }
 

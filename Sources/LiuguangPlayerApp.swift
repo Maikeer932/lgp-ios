@@ -16,6 +16,8 @@ struct LiuguangPlayerApp: App {
         self.snapshotScene = scene
         let resetForE2E = CommandLine.arguments.contains("-e2e-reset")
             || ProcessInfo.processInfo.environment["LG_E2E_RESET"] == "1"
+        LgVideoToolboxProbe.prepareOnce()
+        LgCrashAndSessionMonitor.shared.installIfNeeded(suppressAlert: resetForE2E || tourMode || scene != nil)
         _appEnv = StateObject(wrappedValue: AppEnvironment(resetForE2E: resetForE2E))
 
         #if DEBUG

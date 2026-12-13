@@ -190,13 +190,14 @@ struct PlayerCoreScreen: View {
                                     .foregroundColor(.yellow)
                             }
                             Text("解码：\(controller.hwdecCurrent) · interop=\(controller.diagHwdecInterop)")
+                            Text("解码器：\(controller.diagVideoDecoder)")
                             Text("编码/分辨率：\(controller.videoCodec) · \(controller.videoWidth)×\(controller.videoHeight)")
+                            Text("VP9硬解：\(controller.diagVp9HwSupported ? "是" : "否") · vp9_vt=\(controller.diagVp9VtHwaccel)")
                             Text("VO/GPU：\(controller.diagCurrentVo) / \(controller.diagGpuApi) · sync=\(controller.diagVideoSync)")
-                            Text("帧率：disp=\(controller.diagDisplayFps) estDisp=\(controller.diagEstDisplayFps) vf=\(controller.diagEstVfFps) src=\(controller.diagContainerFps)")
-                            Text("同步：vsyncJitter=\(controller.diagVsyncJitter) avsync=\(controller.diagAvsync)")
-                            Text("掉帧：VO \(controller.frameDropCount) / 解码 \(controller.decoderFrameDropCount) / delayed \(controller.diagVoDelayedFrames) / mistimed \(controller.diagMistimedFrames)")
+                            Text("帧率：vf=\(controller.diagEstVfFps) src=\(controller.diagContainerFps) · avsync=\(controller.diagAvsync)")
+                            Text("掉帧：VO \(controller.frameDropCount) / 解码 \(controller.decoderFrameDropCount) / delayed \(controller.diagVoDelayedFrames)")
                             Text("布局：n=\(controller.diagLayoutCount) bounds=\(controller.diagBoundsText) drawable=\(controller.diagDrawableText) scale=\(controller.diagScaleText)")
-                            Text("swapchain 重建：\(controller.diagSwapchainRebuildCount)")
+                            Text(String(format: "swapchain 重建：%d · 内存：%.1f MB", controller.diagSwapchainRebuildCount, controller.diagMemoryMB))
                             Text(String(format: "缓冲领先：%.1f 秒 · 速度：%@", controller.bufferAheadSeconds, Self.formatSpeed(controller.cacheSpeedBytesPerSec)))
                         }
                         .lgTextStyle(LgType.caption2, tabularNums: true)
