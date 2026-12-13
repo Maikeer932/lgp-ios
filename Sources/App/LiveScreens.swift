@@ -399,6 +399,7 @@ struct LiveDetailScreen: View {
     @ObservedObject var env: AppEnvironment
     @ObservedObject var vm: DetailViewModel
     var containerWidth: CGFloat = 393
+    @Environment(\.dismiss) private var dismiss
 
     @State private var photoViewerIndex: Int? = nil
 
@@ -526,7 +527,17 @@ struct LiveDetailScreen: View {
                 ambientSampleURL: ambientSampleURL,
                 posterAspectRatio: aspectRatio,
                 containerWidth: containerWidth,
-                onBack: { env.pop() },
+                onBack: {
+                    let beforeCount = env.navPath.count
+                    E2ETraceBuffer.record("back.dismiss")
+                    dismiss()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        if env.navPath.count >= beforeCount && !env.navPath.isEmpty {
+                            E2ETraceBuffer.record("back.fallbackPop")
+                            env.pop()
+                        }
+                    }
+                },
                 onPlay: {
                     env.openPlayer(
                         itemId: vm.itemId,
@@ -627,6 +638,7 @@ struct LiveSeriesScreen: View {
     @ObservedObject var env: AppEnvironment
     @ObservedObject var vm: SeriesViewModel
     var containerWidth: CGFloat = 393
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         let series = vm.series
@@ -682,7 +694,17 @@ struct LiveSeriesScreen: View {
             ambientSampleURL: ambientURL,
             posterAspectRatio: series?.primaryImageAspectRatio ?? preview?.primaryImageAspectRatio,
             containerWidth: containerWidth,
-            onBack: { env.pop() },
+            onBack: {
+                let beforeCount = env.navPath.count
+                E2ETraceBuffer.record("back.dismiss")
+                dismiss()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    if env.navPath.count >= beforeCount && !env.navPath.isEmpty {
+                        E2ETraceBuffer.record("back.fallbackPop")
+                        env.pop()
+                    }
+                }
+            },
             onPrimaryPlay: {
                 if let ep = primaryAction?.episode ?? sortedAll.first {
                     env.openPlayer(

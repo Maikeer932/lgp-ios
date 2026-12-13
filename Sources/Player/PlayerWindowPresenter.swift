@@ -22,7 +22,7 @@ final class LgAppDelegate: NSObject, UIApplicationDelegate {
 final class LandscapePlayerHostingController<Content: View>: UIHostingController<Content> {
     override init(rootView: Content) {
         super.init(rootView: rootView)
-        modalPresentationStyle = .fullScreen
+        modalPresentationStyle = .overFullScreen
         modalTransitionStyle = .crossDissolve
     }
 

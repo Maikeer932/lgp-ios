@@ -540,6 +540,17 @@ enum E2ETraceBuffer {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let lower = trimmed.lowercased()
+        // 安全与噪音过滤：绝不记录含认证头/令牌/本机路径的行
+        if lower.contains("http-header-fields")
+            || lower.contains("authorization")
+            || lower.contains("token")
+            || lower.contains("api_key")
+            || prefix == "bdmv/bluray"
+            || prefix == "file"
+            || trimmed.contains("/Users/")
+            || trimmed.contains("/var/mobile/") {
+            return
+        }
         guard lower.contains("http")
             || lower.contains("range")
             || lower.contains("seek")
