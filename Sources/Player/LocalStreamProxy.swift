@@ -371,41 +371,112 @@ final class LocalStreamProxy: @unchecked Sendable {
         sendAndClose(Data(resp.utf8), on: conn)
     }
 
+    private func readFromAnyCache(cacheKey: String, offset: Int64, maxLength: Int) -> Data? {
+        if let d = rangeCache.read(cacheKey: cacheKey, offset: offset, maxLength: maxLength), !d.isEmpty {
+            return d
+        }
+        if let d = extraCacheRead?(cacheKey, offset, maxLength), !d.isEmpty {
+            return d
+        }
+        return nil
+    }
+
     private func handleGet(session: SessionConfig, rangeHeader: String?, on conn: NWConnection) async {
         let parsedRange = Self.parseByteRange(rangeHeader)
-        let reqStart = parsedRange?.start ?? 0
-        let reqEnd = parsedRange?.end
+        // 不带 Range 的请求一律当作 bytes=0- 处理（不返回截断的 200）
+        let reqStart: Int64 = parsedRange?.start ?? 0
+        let reqEnd: Int64? = parsedRange?.end
 
-        // 1. 优先命中本地缓存（ShortTermRangeCache -> ResumeByteCache）
         let knownTotal = rangeCache.totalLength(for: session.cacheKey)
             ?? extraCacheTotalLength?(session.cacheKey)
             ?? PlaybackPrewarmer.shared.redirectCache.get(key: session.upstreamURL.absoluteString)?.totalLength
 
-        let maxServe = reqEnd.map { Int(min(Int64(2 * 1024 * 1024), $0 - reqStart + 1)) } ?? (2 * 1024 * 1024)
-        if let cached = rangeCache.read(cacheKey: session.cacheKey, offset: reqStart, maxLength: maxServe)
-            ?? extraCacheRead?(session.cacheKey, reqStart, maxServe),
-           !cached.isEmpty {
-            let endByte = reqStart + Int64(cached.count) - 1
-            var header: String
-            if parsedRange != nil {
-                let totalPart = knownTotal.map(String.init) ?? "*"
-                header = "HTTP/1.1 206 Partial Content\r\n"
-                header += "Content-Range: bytes \(reqStart)-\(endByte)/\(totalPart)\r\n"
-            } else {
-                header = "HTTP/1.1 200 OK\r\n"
-            }
-            header += "Accept-Ranges: bytes\r\n"
-            header += "Content-Type: application/octet-stream\r\n"
-            header += "Content-Length: \(cached.count)\r\n"
-            header += "Connection: close\r\n\r\n"
-            var payload = Data(header.utf8)
-            payload.append(cached)
-            sendAndClose(payload, on: conn)
+        // total 未知时不走缓存，直接走上游（避免返回未知总长 /* 或截断响应导致 ffmpeg 无法拖动）
+        guard let total = knownTotal, total > 0, reqStart < total else {
+            E2ETraceBuffer.recordPlayerDiag("[E2E] OPENTRACE proxy hit=0 start=\(reqStart) len=0")
+            await streamFromUpstream(
+                session: session,
+                reqStart: reqStart,
+                reqEnd: reqEnd,
+                hasRangeHeader: parsedRange != nil,
+                sendResponseHeaders: true,
+                on: conn
+            )
             return
         }
 
-        // 2. 缓存未命中：走上游 URLSession（带 302 缓存、401/403 刷新、429/5xx 重试、断流续传）
-        await streamFromUpstream(session: session, reqStart: reqStart, reqEnd: reqEnd, hasRangeHeader: parsedRange != nil, on: conn)
+        let targetEnd: Int64 = min(reqEnd ?? (total - 1), total - 1)
+        guard targetEnd >= reqStart else {
+            sendSimpleResponse(status: "416 Range Not Satisfiable", on: conn)
+            return
+        }
+        let totalToSend: Int64 = targetEnd - reqStart + 1
+
+        // 探测缓存是否命中起始位置
+        let probeMax = Int(min(totalToSend, Int64(2 * 1024 * 1024)))
+        if let firstChunk = readFromAnyCache(cacheKey: session.cacheKey, offset: reqStart, maxLength: probeMax),
+           !firstChunk.isEmpty {
+            E2ETraceBuffer.recordPlayerDiag("[E2E] OPENTRACE proxy hit=1 start=\(reqStart) len=\(firstChunk.count)")
+
+            // 响应头声明完整的剩余区间（206 + 完整 Content-Range + 完整 Content-Length）
+            let header = "HTTP/1.1 206 Partial Content\r\n"
+                + "Accept-Ranges: bytes\r\n"
+                + "Content-Type: application/octet-stream\r\n"
+                + "Content-Range: bytes \(reqStart)-\(targetEnd)/\(total)\r\n"
+                + "Content-Length: \(totalToSend)\r\n"
+                + "Connection: close\r\n\r\n"
+
+            guard await sendChunk(Data(header.utf8), on: conn) else {
+                closeConnection(conn)
+                return
+            }
+
+            // 连续发送缓存中已有的所有相邻分块
+            var cursor = reqStart
+            var chunkToSend: Data? = firstChunk
+            while let data = chunkToSend, !data.isEmpty, cursor <= targetEnd {
+                let remaining = targetEnd - cursor + 1
+                let slice = Int64(data.count) > remaining ? data.prefix(Int(remaining)) : data
+                guard await sendChunk(slice, on: conn) else {
+                    closeConnection(conn)
+                    return
+                }
+                cursor += Int64(slice.count)
+                if cursor > targetEnd {
+                    break
+                }
+                let nextMax = Int(min(targetEnd - cursor + 1, Int64(2 * 1024 * 1024)))
+                chunkToSend = readFromAnyCache(cacheKey: session.cacheKey, offset: cursor, maxLength: nextMax)
+            }
+
+            // 若请求已被缓存完整覆盖（如明确范围 bytes=X-Y 或已发到文件尾），直接结束
+            if cursor > targetEnd {
+                closeConnection(conn)
+                return
+            }
+
+            // 否则在同一个连接上继续从上游拉取 bytes=cursor-（或 bytes=cursor-targetEnd）拼接转发
+            await streamFromUpstream(
+                session: session,
+                reqStart: cursor,
+                reqEnd: reqEnd,
+                hasRangeHeader: true,
+                sendResponseHeaders: false,
+                on: conn
+            )
+            return
+        }
+
+        // 缓存未命中：直接走上游
+        E2ETraceBuffer.recordPlayerDiag("[E2E] OPENTRACE proxy hit=0 start=\(reqStart) len=0")
+        await streamFromUpstream(
+            session: session,
+            reqStart: reqStart,
+            reqEnd: reqEnd,
+            hasRangeHeader: parsedRange != nil,
+            sendResponseHeaders: true,
+            on: conn
+        )
     }
 
     private func streamFromUpstream(
@@ -413,6 +484,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         reqStart: Int64,
         reqEnd: Int64?,
         hasRangeHeader: Bool,
+        sendResponseHeaders: Bool,
         on conn: NWConnection
     ) async {
         var currentUpstream = session.upstreamURL
@@ -461,7 +533,11 @@ final class LocalStreamProxy: @unchecked Sendable {
                         lock.unlock()
                         continue
                     }
-                    sendSimpleResponse(status: "\(http.statusCode) Upstream Error", on: conn)
+                    if sendResponseHeaders {
+                        sendSimpleResponse(status: "\(http.statusCode) Upstream Error", on: conn)
+                    } else {
+                        closeConnection(conn)
+                    }
                     return
                 }
 
@@ -478,7 +554,18 @@ final class LocalStreamProxy: @unchecked Sendable {
                     if http.statusCode == 404 {
                         PlaybackPrewarmer.shared.redirectCache.invalidate(key: currentUpstream.absoluteString)
                     }
-                    sendSimpleResponse(status: "\(http.statusCode) Upstream Error", on: conn)
+                    if sendResponseHeaders {
+                        sendSimpleResponse(status: "\(http.statusCode) Upstream Error", on: conn)
+                    } else {
+                        closeConnection(conn)
+                    }
+                    return
+                }
+
+                // 缓存拼接续传时上游必须返回 206，若上游忽略 Range 返回 200 则直接断开避免字节错位
+                if !sendResponseHeaders && http.statusCode != 206 {
+                    dataTask.cancel()
+                    closeConnection(conn)
                     return
                 }
 
@@ -499,25 +586,27 @@ final class LocalStreamProxy: @unchecked Sendable {
                     )
                 }
 
-                // 先把 HTTP 响应头回给 mpv
-                let statusText = http.statusCode == 206 ? "206 Partial Content" : "200 OK"
-                var header = "HTTP/1.1 \(statusText)\r\nAccept-Ranges: bytes\r\n"
-                if let ct = http.value(forHTTPHeaderField: "Content-Type") {
-                    header += "Content-Type: \(ct)\r\n"
-                } else {
-                    header += "Content-Type: application/octet-stream\r\n"
-                }
-                if let cr = http.value(forHTTPHeaderField: "Content-Range") {
-                    header += "Content-Range: \(cr)\r\n"
-                }
-                if let cl = http.value(forHTTPHeaderField: "Content-Length") {
-                    header += "Content-Length: \(cl)\r\n"
-                }
-                header += "Connection: close\r\n\r\n"
+                // 仅当尚未发送响应头时才把 HTTP 响应头回给 mpv（缓存拼接续传时头已在前面发过）
+                if sendResponseHeaders {
+                    let statusText = http.statusCode == 206 ? "206 Partial Content" : "200 OK"
+                    var header = "HTTP/1.1 \(statusText)\r\nAccept-Ranges: bytes\r\n"
+                    if let ct = http.value(forHTTPHeaderField: "Content-Type") {
+                        header += "Content-Type: \(ct)\r\n"
+                    } else {
+                        header += "Content-Type: application/octet-stream\r\n"
+                    }
+                    if let cr = http.value(forHTTPHeaderField: "Content-Range") {
+                        header += "Content-Range: \(cr)\r\n"
+                    }
+                    if let cl = http.value(forHTTPHeaderField: "Content-Length") {
+                        header += "Content-Length: \(cl)\r\n"
+                    }
+                    header += "Connection: close\r\n\r\n"
 
-                guard await sendChunk(Data(header.utf8), on: conn) else {
-                    closeConnection(conn)
-                    return
+                    guard await sendChunk(Data(header.utf8), on: conn) else {
+                        closeConnection(conn)
+                        return
+                    }
                 }
 
                 // 零逐字节拷贝：直接把 CFNetwork Data 分片流式转发给 mpv，并按 1MB 批量落盘到短期缓存与续播缓存

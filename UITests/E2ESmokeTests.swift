@@ -374,6 +374,16 @@ final class E2ESmokeTests: XCTestCase {
         max1m = diagHome.max1m
         latestDistinct = diagHome.latestDistinct
         worstPath = diagHome.path.isEmpty ? "none" : diagHome.path
+
+        // 按顺序输出冷启动发出的每条脱敏 API 路径，便于直接定位任何超标来源
+        let coldReqProbe = element(in: app, id: "lg_e2e_coldreq_probe")
+        if coldReqProbe.exists, let rawColdPaths = coldReqProbe.value as? String, !rawColdPaths.isEmpty {
+            let paths = rawColdPaths.split(separator: "\n").map(String.init)
+            for (idx, p) in paths.enumerated() {
+                NSLog("[E2E] COLDREQ n=%d path=%@", idx + 1, p)
+            }
+        }
+
         XCTAssertGreaterThan(coldCount, 0, "[E2E] 首页加载后 API 请求数应大于 0")
         XCTAssertLessThanOrEqual(
             coldCount,

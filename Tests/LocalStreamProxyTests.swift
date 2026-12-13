@@ -1,6 +1,115 @@
 import Foundation
+import Network
 import XCTest
 @testable import LiuguangPlayer
+
+/// 极简本地回环上游服务器，用于单测验证 LocalStreamProxy 的缓存拼接、total 未知直通与无 Range 完整长度返回。
+private final class LoopbackMockUpstreamServer: @unchecked Sendable {
+    let payload: Data
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "lg.test.mock.upstream")
+    private let lock = NSLock()
+    private(set) var port: UInt16 = 0
+    private var _requestCount: Int = 0
+    private var _receivedRanges: [String?] = []
+
+    var requestCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _requestCount
+    }
+
+    var receivedRanges: [String?] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _receivedRanges
+    }
+
+    init(payload: Data) throws {
+        self.payload = payload
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+        self.listener = try NWListener(using: params)
+
+        let readySem = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            if case .ready = state {
+                self.port = self.listener.port?.rawValue ?? 0
+                readySem.signal()
+            } else if case .failed = state {
+                readySem.signal()
+            }
+        }
+        listener.newConnectionHandler = { [weak self] conn in
+            self?.handle(conn)
+        }
+        listener.start(queue: queue)
+        _ = readySem.wait(timeout: .now() + 5)
+        guard port > 0 else {
+            throw NSError(domain: "LoopbackMockUpstreamServer", code: -1)
+        }
+    }
+
+    var url: URL {
+        URL(string: "http://127.0.0.1:\(port)/video.mp4")!
+    }
+
+    func stop() {
+        listener.cancel()
+    }
+
+    private func handle(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, _, _ in
+            guard let self else { return }
+            let raw = String(data: data ?? Data(), encoding: .utf8) ?? ""
+            var rangeHeader: String? = nil
+            for line in raw.components(separatedBy: "\r\n").dropFirst() {
+                if let colon = line.firstIndex(of: ":") {
+                    let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                    if k == "range" {
+                        rangeHeader = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    }
+                }
+            }
+            self.lock.lock()
+            self._requestCount += 1
+            self._receivedRanges.append(rangeHeader)
+            self.lock.unlock()
+
+            let total = self.payload.count
+            let responseData: Data
+            if let parsed = LocalStreamProxy.parseByteRange(rangeHeader) {
+                let start = Int(parsed.start)
+                let end = min(Int(parsed.end ?? Int64(total - 1)), total - 1)
+                let slice = (start <= end && start < total) ? self.payload[start...end] : Data()
+                let header = "HTTP/1.1 206 Partial Content\r\n"
+                    + "Accept-Ranges: bytes\r\n"
+                    + "Content-Type: application/octet-stream\r\n"
+                    + "Content-Range: bytes \(start)-\(end)/\(total)\r\n"
+                    + "Content-Length: \(slice.count)\r\n"
+                    + "Connection: close\r\n\r\n"
+                var d = Data(header.utf8)
+                d.append(slice)
+                responseData = d
+            } else {
+                let header = "HTTP/1.1 200 OK\r\n"
+                    + "Accept-Ranges: bytes\r\n"
+                    + "Content-Type: application/octet-stream\r\n"
+                    + "Content-Length: \(total)\r\n"
+                    + "Connection: close\r\n\r\n"
+                var d = Data(header.utf8)
+                d.append(self.payload)
+                responseData = d
+            }
+
+            conn.send(content: responseData, completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+        }
+    }
+}
 
 final class LocalStreamProxyTests: XCTestCase {
     private func makeTempDir(_ name: String) -> URL {
@@ -109,5 +218,147 @@ final class LocalStreamProxyTests: XCTestCase {
         let (_, badResp) = try await URLSession.shared.data(from: badURL)
         let badHttp = try XCTUnwrap(badResp as? HTTPURLResponse)
         XCTAssertEqual(badHttp.statusCode, 403)
+    }
+
+    func testLocalStreamProxyOpenRangeCacheHitSplicesUpstreamTail() async throws {
+        let shortDir = makeTempDir("proxy_splice_short")
+        let resumeDir = makeTempDir("proxy_splice_resume")
+        defer {
+            try? FileManager.default.removeItem(at: shortDir)
+            try? FileManager.default.removeItem(at: resumeDir)
+        }
+
+        // 全量 256 字节，缓存里只放前 64 字节（并带正确 totalLength），后 192 字节由上游拼接续传
+        let fullPayload = Data((0..<256).map { UInt8($0 & 0xFF) })
+        let upstream = try LoopbackMockUpstreamServer(payload: fullPayload)
+        defer { upstream.stop() }
+
+        let shortCache = ShortTermRangeCache(directory: shortDir)
+        let resumeCache = ResumeByteCache(directory: resumeDir)
+        shortCache.write(
+            cacheKey: "splice_item",
+            offset: 0,
+            data: fullPayload.prefix(64),
+            totalLength: Int64(fullPayload.count),
+            etag: "e_splice"
+        )
+
+        let proxy = LocalStreamProxy(rangeCache: shortCache, resumeCache: resumeCache)
+        defer { proxy.abortActiveUpstreams() }
+
+        let proxyURL = try XCTUnwrap(
+            proxy.registerSession(
+                itemId: "splice_item",
+                upstreamURL: upstream.url,
+                headers: [:],
+                isGallery: true
+            )
+        )
+
+        var req = URLRequest(url: proxyURL)
+        req.httpMethod = "GET"
+        req.setValue("bytes=0-", forHTTPHeaderField: "Range")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let http = try XCTUnwrap(resp as? HTTPURLResponse)
+
+        XCTAssertEqual(http.statusCode, 206)
+        XCTAssertEqual(http.value(forHTTPHeaderField: "Content-Range"), "bytes 0-255/256")
+        XCTAssertEqual(http.value(forHTTPHeaderField: "Content-Length"), "256")
+        XCTAssertEqual(data, fullPayload)
+        XCTAssertEqual(upstream.requestCount, 1)
+        XCTAssertEqual(upstream.receivedRanges.first ?? nil, "bytes=64-")
+    }
+
+    func testLocalStreamProxyUnknownTotalBypassesCacheAndUsesUpstream() async throws {
+        let shortDir = makeTempDir("proxy_nototal_short")
+        let resumeDir = makeTempDir("proxy_nototal_resume")
+        defer {
+            try? FileManager.default.removeItem(at: shortDir)
+            try? FileManager.default.removeItem(at: resumeDir)
+        }
+
+        let upstreamPayload = Data((0..<128).map { UInt8(0x80 | ($0 & 0x7F)) })
+        let upstream = try LoopbackMockUpstreamServer(payload: upstreamPayload)
+        defer { upstream.stop() }
+
+        let shortCache = ShortTermRangeCache(directory: shortDir)
+        let resumeCache = ResumeByteCache(directory: resumeDir)
+        // 写入不同内容但 totalLength = nil，代理必须跳过缓存直连上游
+        shortCache.write(
+            cacheKey: "unknown_total_item",
+            offset: 0,
+            data: Data(repeating: 0x11, count: 64),
+            totalLength: nil,
+            etag: nil
+        )
+
+        let proxy = LocalStreamProxy(rangeCache: shortCache, resumeCache: resumeCache)
+        defer { proxy.abortActiveUpstreams() }
+
+        let proxyURL = try XCTUnwrap(
+            proxy.registerSession(
+                itemId: "unknown_total_item",
+                upstreamURL: upstream.url,
+                headers: [:],
+                isGallery: true
+            )
+        )
+
+        var req = URLRequest(url: proxyURL)
+        req.httpMethod = "GET"
+        req.setValue("bytes=0-63", forHTTPHeaderField: "Range")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let http = try XCTUnwrap(resp as? HTTPURLResponse)
+
+        XCTAssertEqual(http.statusCode, 206)
+        XCTAssertEqual(data, upstreamPayload.prefix(64))
+        XCTAssertEqual(upstream.requestCount, 1)
+    }
+
+    func testLocalStreamProxyNoRangeReturnsFullLength206() async throws {
+        let shortDir = makeTempDir("proxy_norange_short")
+        let resumeDir = makeTempDir("proxy_norange_resume")
+        defer {
+            try? FileManager.default.removeItem(at: shortDir)
+            try? FileManager.default.removeItem(at: resumeDir)
+        }
+
+        let fullPayload = Data((0..<200).map { UInt8(($0 * 3) & 0xFF) })
+        let upstream = try LoopbackMockUpstreamServer(payload: fullPayload)
+        defer { upstream.stop() }
+
+        let shortCache = ShortTermRangeCache(directory: shortDir)
+        let resumeCache = ResumeByteCache(directory: resumeDir)
+        shortCache.write(
+            cacheKey: "norange_item",
+            offset: 0,
+            data: fullPayload.prefix(50),
+            totalLength: Int64(fullPayload.count),
+            etag: "e_nr"
+        )
+
+        let proxy = LocalStreamProxy(rangeCache: shortCache, resumeCache: resumeCache)
+        defer { proxy.abortActiveUpstreams() }
+
+        let proxyURL = try XCTUnwrap(
+            proxy.registerSession(
+                itemId: "norange_item",
+                upstreamURL: upstream.url,
+                headers: [:],
+                isGallery: true
+            )
+        )
+
+        // 不带 Range 头：应返回 206 完整总长 200 字节并拼接上游剩余 150 字节
+        var req = URLRequest(url: proxyURL)
+        req.httpMethod = "GET"
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let http = try XCTUnwrap(resp as? HTTPURLResponse)
+
+        XCTAssertEqual(http.statusCode, 206)
+        XCTAssertEqual(http.value(forHTTPHeaderField: "Content-Range"), "bytes 0-199/200")
+        XCTAssertEqual(http.value(forHTTPHeaderField: "Content-Length"), "200")
+        XCTAssertEqual(data, fullPayload)
+        XCTAssertEqual(upstream.requestCount, 1)
     }
 }

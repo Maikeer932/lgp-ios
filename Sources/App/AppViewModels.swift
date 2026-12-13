@@ -409,7 +409,11 @@ final class HomeViewModel: ObservableObject {
                 initialVisibleCategoryCount: 2
             )
             let counts = (await countsTask) ?? LibraryItemCounts()
+            let showcase = await loadShowcase(userId: active.userId, views: visible.views, isGallery: active.isGallery)
 
+            // 将展台与分类行一次性发布，避免 showcaseItems 为空时 LazyVStack 把屏外分类行提前压进首屏触发多余 Latest 请求
+            self.showcaseItems = showcase.items
+            self.showcaseBadges = showcase.badges
             self.views = visible.views
             self.resumeItems = visible.resume
             for (k, v) in visible.rows {
@@ -418,9 +422,6 @@ final class HomeViewModel: ObservableObject {
             self.movieCount = counts.movieCount
             self.seriesCount = counts.seriesCount
             self.totalLibraryCount = counts.movieCount + counts.seriesCount
-            let showcase = await loadShowcase(userId: active.userId, views: visible.views, isGallery: active.isGallery)
-            self.showcaseItems = showcase.items
-            self.showcaseBadges = showcase.badges
             hasLoadedOnce = true
             isInitialLoading = false
 
@@ -459,7 +460,10 @@ final class HomeViewModel: ObservableObject {
                 initialVisibleCategoryCount: 2
             )
             let counts = (await countsTask) ?? LibraryItemCounts()
+            let showcase = await loadShowcase(userId: active.userId, views: visible.views, isGallery: active.isGallery)
 
+            self.showcaseItems = showcase.items
+            self.showcaseBadges = showcase.badges
             self.views = visible.views
             self.resumeItems = visible.resume
             for (k, v) in visible.rows {
@@ -468,9 +472,6 @@ final class HomeViewModel: ObservableObject {
             self.movieCount = counts.movieCount
             self.seriesCount = counts.seriesCount
             self.totalLibraryCount = counts.movieCount + counts.seriesCount
-            let showcase = await loadShowcase(userId: active.userId, views: visible.views, isGallery: active.isGallery)
-            self.showcaseItems = showcase.items
-            self.showcaseBadges = showcase.badges
             hasLoadedOnce = true
 
             let cacheData = HomeCacheData(
@@ -503,7 +504,7 @@ final class HomeViewModel: ObservableObject {
         if isGallery {
             let wives = Array((await apiClient.getGalleryWives()).prefix(3))
             if !wives.isEmpty {
-                for wife in wives {
+                outerWives: for wife in wives {
                     for view in targetViews {
                         if let fetched = try? await apiClient.getShowcaseItems(userId: userId, parentId: view.id, personName: wife, limit: 12) {
                             for item in fetched where HomeShowcasePolicy.isPortraitHdCover(item) {
@@ -513,6 +514,7 @@ final class HomeViewModel: ObservableObject {
                                 }
                             }
                         }
+                        if candidateItems.count >= 12 { break outerWives }
                     }
                 }
             }
@@ -530,6 +532,7 @@ final class HomeViewModel: ObservableObject {
                         }
                     }
                 }
+                if candidateItems.count >= 12 { break }
             }
         }
 

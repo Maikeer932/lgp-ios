@@ -51,6 +51,7 @@ final class RequestCounter: @unchecked Sendable {
         var playbackInfoByReason: [PlaybackInfoReason: Int] = [:]
         var pathTimestampsMs: [String: [Int64]] = [:]
         var latestParentCounts: [String: Int] = [:]
+        var orderedApiPaths: [String] = []
 
         init() {
             reset()
@@ -63,6 +64,7 @@ final class RequestCounter: @unchecked Sendable {
             for r in PlaybackInfoReason.allCases { playbackInfoByReason[r] = 0 }
             pathTimestampsMs.removeAll()
             latestParentCounts.removeAll()
+            orderedApiPaths.removeAll()
         }
     }
 
@@ -108,6 +110,8 @@ final class RequestCounter: @unchecked Sendable {
         }
         let category = Self.classifyApiUrl(url, method: method)
         b.apiCounts[category, default: 0] += 1
+        let normalizedPath = Self.normalizePathTemplate(url)
+        b.orderedApiPaths.append(normalizedPath)
         let rateKey = Self.rateLimitKey(for: url)
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         b.pathTimestampsMs[rateKey, default: []].append(nowMs)
@@ -116,9 +120,15 @@ final class RequestCounter: @unchecked Sendable {
             b.latestParentCounts[pid, default: 0] += 1
         }
         if category == .other {
-            let normalized = Self.normalizePathTemplate(url)
-            b.otherPathCounts[normalized, default: 0] += 1
+            b.otherPathCounts[normalizedPath, default: 0] += 1
         }
+    }
+
+    /// 按发送顺序返回已脱敏（ID 替换为 {id}、无 query）的 API 路径列表。
+    func orderedApiPaths(serverId: String = RequestCounter.defaultServerId) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return bucketLocked(for: serverId).orderedApiPaths
     }
 
     /// 统计 Latest 接口按 ParentId 分组的去重个数及单个 ParentId 的最大请求次数。

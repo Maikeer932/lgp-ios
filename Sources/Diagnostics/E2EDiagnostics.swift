@@ -444,6 +444,7 @@ struct E2EDiagnosticsProbeView: View {
     @State private var traceValue: String = ""
     @State private var hitchValue: String = ""
     @State private var pdiagValue: String = ""
+    @State private var coldReqValue: String = ""
 
     private func currentRouteLabel() -> String {
         if env.presentedPlayback != nil { return "player" }
@@ -480,6 +481,7 @@ struct E2EDiagnosticsProbeView: View {
         traceValue = E2ETraceBuffer.dumpTraces()
         hitchValue = E2ETraceBuffer.dumpHitches()
         pdiagValue = E2ETraceBuffer.dumpPlayerDiag()
+        coldReqValue = env.requestCounter.orderedApiPaths(serverId: sid).prefix(64).joined(separator: "\n")
     }
 
     var body: some View {
@@ -513,6 +515,13 @@ struct E2EDiagnosticsProbeView: View {
                     .accessibilityElement(children: .ignore)
                     .accessibilityIdentifier("lg_e2e_pdiag_probe")
                     .accessibilityValue(pdiagValue)
+                Text("c")
+                    .font(.system(size: 1))
+                    .opacity(0.01)
+                    .allowsHitTesting(false)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityIdentifier("lg_e2e_coldreq_probe")
+                    .accessibilityValue(coldReqValue)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
             .allowsHitTesting(false)

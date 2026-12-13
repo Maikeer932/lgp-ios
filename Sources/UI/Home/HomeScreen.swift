@@ -575,6 +575,7 @@ struct HomeScreenContent: View {
                     .lgTextStyle(LgType.footnote)
                     .foregroundColor(LgColors.label3)
                     .padding(.horizontal, 16)
+                    .frame(maxWidth: .infinity, minHeight: row.isLandscape ? 120 : 160, alignment: .topLeading)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(alignment: .top, spacing: 10) {
