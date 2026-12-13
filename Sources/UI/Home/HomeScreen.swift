@@ -1,0 +1,525 @@
+import SwiftUI
+
+struct HomeResumeCardUi: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let remainingLabel: String
+    let progressFraction: CGFloat
+    var imageURL: URL? = nil
+    var placeholderColor: Color = LgColors.defaultCardPlaceholder
+}
+
+struct HomeLibraryCardUi: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let collectionType: String
+    var imageURL: URL? = nil
+    var placeholderColor: Color = LgColors.defaultCardPlaceholder
+}
+
+struct HomePosterCardUi: Identifiable, Equatable {
+    let id: String
+    let title: String
+    var year: String = ""
+    var badge: String? = nil
+    var imageURL: URL? = nil
+    var placeholderColor: Color = LgColors.defaultCardPlaceholder
+}
+
+struct HomeCategoryRowUi: Identifiable, Equatable {
+    var id: String { viewId }
+    let viewId: String
+    let viewName: String
+    let items: [HomePosterCardUi]
+    var isLandscape: Bool = false
+    var errorMessage: String? = nil
+}
+
+struct HomeShowcaseItemUi: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let badge: String
+    var imageURL: URL? = nil
+    var placeholderColor: Color = LgColors.defaultHeroPlaceholder
+}
+
+/// 首页主内容视图（1:1 照抄安卓 HomeScreen.kt，对应截图 02_home_gallery & 17_home_landscape_row）。
+struct HomeScreenContent: View {
+    let serverName: String
+    let serverInitial: String
+    var serverAvatarColor: Color = LgColors.galleryAvatar
+    var showcaseItems: [HomeShowcaseItemUi] = []
+    var countsText: String? = nil
+    var resumeItems: [HomeResumeCardUi] = []
+    var libraries: [HomeLibraryCardUi] = []
+    var categoryRows: [HomeCategoryRowUi] = []
+    var isRefreshing: Bool = false
+    var scrollToTopToken: Int = 0
+
+    var onServerClick: () -> Void = {}
+    var onFavoritesClick: () -> Void = {}
+    var onRefreshClick: () -> Void = {}
+    var onPullRefresh: (() async -> Void)? = nil
+    var onAllLibrariesClick: () -> Void = {}
+    var onLibraryClick: (HomeLibraryCardUi) -> Void = { _ in }
+    var onResumeClick: (HomeResumeCardUi) -> Void = { _ in }
+    var onResumeDelete: ((HomeResumeCardUi) -> Void)? = nil
+    var onCategoryAllClick: (HomeCategoryRowUi) -> Void = { _ in }
+    var onCategoryRowAppear: ((String) -> Void)? = nil
+    var onPosterClick: (HomePosterCardUi) -> Void = { _ in }
+
+    @State private var deleteTarget: HomeResumeCardUi? = nil
+    @State private var showcaseIndex: Int = 0
+
+    var body: some View {
+        ZStack {
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 18) {
+                        Color.clear.frame(height: 0).id("home_top")
+
+                        if isRefreshing {
+                            LgLiuguangRefreshIndicator(pullProgress: 1.0, isRefreshing: true)
+                                .padding(.horizontal, LgSpacing.pageHorizontal)
+                        }
+
+                        // 1. 顶栏
+                        topBar
+
+                        // 2. 精选展台（有数据时显示）
+                        if !showcaseItems.isEmpty {
+                            showcaseSection
+                        }
+
+                        // 3. 片库数量胶囊
+                        if let countsText, !countsText.isEmpty {
+                            HStack {
+                                Spacer()
+                                Text(countsText)
+                                    .lgTextStyle(LgType.caption1, tabularNums: true)
+                                    .foregroundColor(LgColors.label2)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 5)
+                                    .background(Color.white.opacity(0.06))
+                                    .clipShape(Capsule(style: .continuous))
+                                    .overlay {
+                                        Capsule(style: .continuous)
+                                            .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+                                    }
+                                Spacer()
+                            }
+                            .padding(.horizontal, 20)
+                        }
+
+                        // 4. 继续观看
+                        if !resumeItems.isEmpty {
+                            resumeSection
+                        }
+
+                        // 5. 媒体库
+                        if !libraries.isEmpty {
+                            librariesSection
+                        }
+
+                        // 6. 各分类行（滚到可见时触发懒加载）
+                        LazyVStack(alignment: .leading, spacing: 18) {
+                            ForEach(categoryRows) { row in
+                                categoryRowSection(row)
+                                    .onAppear {
+                                        onCategoryRowAppear?(row.viewId)
+                                    }
+                            }
+                        }
+                    }
+                    .padding(.top, 12)
+                    .padding(.bottom, 128)
+                }
+                .refreshable {
+                    if let onPullRefresh {
+                        await onPullRefresh()
+                    } else {
+                        onRefreshClick()
+                    }
+                }
+                .onChange(of: scrollToTopToken) { _ in
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        proxy.scrollTo("home_top", anchor: .top)
+                    }
+                }
+            }
+
+            if let target = deleteTarget {
+                LgGlassDialog(
+                    isPresented: Binding(
+                        get: { deleteTarget != nil },
+                        set: { if !$0 { deleteTarget = nil } }
+                    ),
+                    title: "删除观看记录",
+                    confirmText: "删除",
+                    onConfirm: {
+                        onResumeDelete?(target)
+                        deleteTarget = nil
+                    },
+                    dismissText: "取消",
+                    onDismissButton: { deleteTarget = nil },
+                    destructive: true
+                ) {
+                    Text("将从继续观看中移除")
+                        .lgTextStyle(LgType.subhead)
+                        .foregroundColor(LgColors.label2)
+                }
+            }
+        }
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                ZStack {
+                    Circle().fill(serverAvatarColor)
+                    Text(serverInitial)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                }
+                .frame(width: 28, height: 28)
+
+                Text(serverName)
+                    .lgTextStyle(LgType.headline)
+                    .foregroundColor(LgColors.label)
+                    .lineLimit(1)
+
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(LgColors.label2)
+            }
+            .padding(.leading, 6)
+            .padding(.trailing, 12)
+            .padding(.vertical, 5)
+            .lgLiquidGlassButton(
+                shape: RoundedRectangle(cornerRadius: 20, style: .continuous),
+                fill: LgLiquidGlassDefaults.clearFill,
+                useMaterial: false,
+                action: onServerClick
+            )
+
+            Spacer()
+
+            LgLiquidGlassIconButton(
+                systemName: "heart",
+                size: 38,
+                iconSize: 18,
+                iconTint: LgColors.label,
+                useMaterial: false,
+                action: onFavoritesClick
+            )
+            LgLiquidGlassIconButton(
+                systemName: "arrow.clockwise",
+                size: 38,
+                iconSize: 18,
+                iconTint: LgColors.label,
+                useMaterial: false,
+                action: onRefreshClick
+            )
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private var showcaseSection: some View {
+        let safeIdx = min(max(showcaseIndex, 0), showcaseItems.count - 1)
+        let current = showcaseItems[safeIdx]
+        return ZStack(alignment: .bottomLeading) {
+            Rectangle()
+                .fill(current.placeholderColor)
+                .overlay {
+                    if let url = current.imageURL {
+                        LgCachedImage(url: url, contentMode: .fill)
+                    }
+                }
+                .aspectRatio(0.75, contentMode: .fit)
+                .clipped()
+
+            // 顶部暗角 72pt
+            VStack {
+                LinearGradient(colors: [Color.black.opacity(0.42), .clear], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 72)
+                Spacer()
+            }
+
+            // 左上角标胶囊
+            VStack {
+                HStack {
+                    Text(current.badge)
+                        .lgTextStyle(LgType.caption1.withWeight(.semibold))
+                        .foregroundColor(Color.white.opacity(0.94))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.48))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    Spacer()
+                }
+                .padding(14)
+                Spacer()
+            }
+
+            // 底部渐暗 + 片名/副标题/指示点
+            VStack(alignment: .leading, spacing: 6) {
+                Text(current.title)
+                    .lgTextStyle(LgType.headline.withWeight(.bold))
+                    .foregroundColor(.white)
+                    .lineLimit(2)
+                Text(current.subtitle)
+                    .lgTextStyle(LgType.caption1, tabularNums: true)
+                    .foregroundColor(Color.white.opacity(0.78))
+                    .lineLimit(1)
+                if showcaseItems.count > 1 {
+                    HStack(spacing: 5) {
+                        ForEach(0..<showcaseItems.count, id: \.self) { i in
+                            Capsule(style: .continuous)
+                                .fill(i == safeIdx ? Color.white : Color.white.opacity(0.36))
+                                .frame(width: i == safeIdx ? 16 : 5, height: 5)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.0),
+                        .init(color: Color.black.opacity(0.58), location: 0.55),
+                        .init(color: Color.black.opacity(0.88), location: 1.0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+        }
+        .clipShape(LgShapes.l)
+        .padding(.horizontal, 16)
+    }
+
+    private var resumeSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("继续观看")
+                .lgTextStyle(LgType.title2)
+                .foregroundColor(LgColors.label)
+                .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(resumeItems) { item in
+                        VStack(alignment: .leading, spacing: 0) {
+                            ZStack(alignment: .bottomLeading) {
+                                Rectangle()
+                                    .fill(item.placeholderColor)
+                                    .overlay {
+                                        if let url = item.imageURL {
+                                            LgCachedImage(url: url, contentMode: .fill)
+                                        }
+                                    }
+                                    .frame(width: 228, height: 128)
+                                    .clipped()
+
+                                Text(item.remainingLabel)
+                                    .lgTextStyle(LgType.caption1, tabularNums: true)
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.black.opacity(0.60))
+                                    .clipShape(LgShapes.xs)
+                                    .padding(.leading, 10)
+                                    .padding(.bottom, 12)
+
+                                ZStack(alignment: .leading) {
+                                    Rectangle().fill(Color.white.opacity(0.18))
+                                    Rectangle()
+                                        .fill(Color.white)
+                                        .frame(width: 228 * min(max(item.progressFraction, 0), 1))
+                                }
+                                .frame(width: 228, height: 3)
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                            Spacer().frame(height: 8)
+                            Text(item.title)
+                                .lgTextStyle(LgType.subhead.withWeight(.medium))
+                                .foregroundColor(LgColors.label)
+                                .lineLimit(1)
+                            if !item.subtitle.isEmpty {
+                                Spacer().frame(height: 2)
+                                Text(item.subtitle)
+                                    .lgTextStyle(LgType.footnote)
+                                    .foregroundColor(LgColors.label2)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .frame(width: 228)
+                        .lgPressScale { onResumeClick(item) }
+                        .simultaneousGesture(
+                            LongPressGesture(minimumDuration: 0.45).onEnded { _ in
+                                if onResumeDelete != nil {
+                                    LgHaptics.perform(.longPress)
+                                    deleteTarget = item
+                                }
+                            }
+                        )
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    private var librariesSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("媒体库")
+                    .lgTextStyle(LgType.title2)
+                    .foregroundColor(LgColors.label)
+                Spacer()
+                sectionPillButton(title: "全部 \(libraries.count) 个", action: onAllLibrariesClick)
+            }
+            .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(libraries) { lib in
+                        libraryCard(lib, width: 200, height: 112)
+                            .lgPressScale { onLibraryClick(lib) }
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    private func libraryCard(_ lib: HomeLibraryCardUi, width: CGFloat?, height: CGFloat) -> some View {
+        ZStack(alignment: .bottomLeading) {
+            Rectangle()
+                .fill(lib.placeholderColor)
+                .overlay {
+                    if let url = lib.imageURL {
+                        LgCachedImage(url: url, contentMode: .fill)
+                    }
+                }
+
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0.30),
+                    .init(color: Color.black.opacity(0.65), location: 1.0),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+
+            Text(lib.name)
+                .lgTextStyle(LgType.headline)
+                .foregroundColor(.white)
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
+        }
+        .frame(width: width, height: height)
+        .frame(maxWidth: width == nil ? .infinity : nil)
+        .clipShape(LgShapes.m)
+    }
+
+    private func categoryRowSection(_ row: HomeCategoryRowUi) -> some View {
+        let displayTitle = row.viewName.hasPrefix("最新 · ")
+            ? String(row.viewName.dropFirst("最新 · ".count))
+            : row.viewName
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(displayTitle)
+                    .lgTextStyle(LgType.title2)
+                    .foregroundColor(LgColors.label)
+                    .lineLimit(1)
+                Spacer()
+                sectionPillButton(title: "全部") { onCategoryAllClick(row) }
+            }
+            .padding(.horizontal, 16)
+
+            if let err = row.errorMessage {
+                Text(err)
+                    .lgTextStyle(LgType.footnote)
+                    .foregroundColor(LgColors.label2)
+                    .padding(.horizontal, 16)
+            } else if row.items.isEmpty {
+                Text("暂无内容")
+                    .lgTextStyle(LgType.footnote)
+                    .foregroundColor(LgColors.label3)
+                    .padding(.horizontal, 16)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: 10) {
+                        ForEach(row.items) { card in
+                            let cardW: CGFloat = row.isLandscape ? 200 : 100
+                            let cardH: CGFloat = row.isLandscape ? 112 : 150
+                            VStack(alignment: .leading, spacing: 0) {
+                                ZStack(alignment: .topTrailing) {
+                                    Rectangle()
+                                        .fill(card.placeholderColor)
+                                        .overlay {
+                                            if let url = card.imageURL {
+                                                LgCachedImage(url: url, contentMode: .fill)
+                                            }
+                                        }
+                                        .frame(width: cardW, height: cardH)
+                                        .clipped()
+
+                                    if let badge = card.badge, !badge.isEmpty {
+                                        Text(badge)
+                                            .lgTextStyle(LgType.caption2.withWeight(.semibold), tabularNums: true)
+                                            .foregroundColor(.white)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.black.opacity(0.60))
+                                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                            .padding(6)
+                                    }
+                                }
+                                .clipShape(LgShapes.s)
+
+                                Spacer().frame(height: 6)
+                                Text(card.title)
+                                    .lgTextStyle(LgType.cardTitle)
+                                    .foregroundColor(LgColors.label)
+                                    .lineLimit(1)
+
+                                if !card.year.isEmpty {
+                                    Spacer().frame(height: 2)
+                                    Text(card.year)
+                                        .lgTextStyle(LgType.caption1, tabularNums: true)
+                                        .foregroundColor(LgColors.label2)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .frame(width: cardW)
+                            .lgPressScale { onPosterClick(card) }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+        }
+    }
+
+    private func sectionPillButton(title: String, action: @escaping () -> Void) -> some View {
+        Text(title)
+            .lgTextStyle(LgType.footnote.withWeight(.medium), tabularNums: true)
+            .foregroundColor(LgColors.label)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .lgLiquidGlassButton(
+                shape: Capsule(style: .continuous),
+                fill: LgLiquidGlassDefaults.clearFill,
+                useMaterial: false,
+                action: action
+            )
+    }
+}

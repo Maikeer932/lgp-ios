@@ -1,0 +1,199 @@
+import Foundation
+import CryptoKit
+import UIKit
+
+/// 图片内存 + 磁盘缓存（100MB 磁盘上限 + 内存缓存 + 并发去重，支持单服自签证书）。
+final class LgImageCache: @unchecked Sendable {
+    static let shared = LgImageCache()
+
+    private let memoryCache = NSCache<NSString, UIImage>()
+    private let diskDirectory: URL
+    private let maxDiskBytes: UInt64 = 100 * 1024 * 1024
+    private let ioQueue = DispatchQueue(label: "com.liuguang.player.imagecache.io", qos: .utility)
+
+    private let lock = NSLock()
+    private var inFlight: [String: Task<UIImage?, Never>] = [:]
+    private var session: URLSession
+
+    init(diskDirectory: URL? = nil, urlSession: URLSession? = nil) {
+        self.memoryCache.countLimit = 180
+        self.memoryCache.totalCostLimit = 36 * 1024 * 1024
+
+        let baseDir = diskDirectory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("LgImageCache", isDirectory: true)
+        self.diskDirectory = baseDir
+        try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+
+        if let urlSession {
+            self.session = urlSession
+        } else {
+            let config = URLSessionConfiguration.default
+            config.timeoutIntervalForRequest = 20
+            config.timeoutIntervalForResource = 45
+            config.httpMaximumConnectionsPerHost = 6
+            config.requestCachePolicy = .returnCacheDataElseLoad
+            self.session = URLSession(configuration: config)
+        }
+    }
+
+    /// 绑定和 EmbyApiClient 相同的 URLSession（共享自签证书信任代理与 HTTP/2 连接池）。
+    func configure(session: URLSession) {
+        lock.lock()
+        self.session = session
+        lock.unlock()
+    }
+
+    func cachedImage(for url: URL) -> UIImage? {
+        let key = cacheKey(for: url)
+        return memoryCache.object(forKey: key as NSString)
+    }
+
+    func loadImage(from url: URL) async -> UIImage? {
+        let key = cacheKey(for: url)
+        if let mem = memoryCache.object(forKey: key as NSString) {
+            return mem
+        }
+
+        let existingTask: Task<UIImage?, Never>? = {
+            lock.lock()
+            defer { lock.unlock() }
+            return inFlight[key]
+        }()
+        if let existingTask {
+            return await existingTask.value
+        }
+
+        let task = Task<UIImage?, Never> { [weak self] in
+            guard let self else { return nil }
+            defer {
+                self.lock.lock()
+                self.inFlight.removeValue(forKey: key)
+                self.lock.unlock()
+            }
+
+            if let diskImage = await self.readFromDisk(key: key) {
+                self.storeInMemory(diskImage, key: key)
+                return diskImage
+            }
+
+            let activeSession: URLSession = {
+                self.lock.lock()
+                defer { self.lock.unlock() }
+                return self.session
+            }()
+
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 20
+            do {
+                let (data, response) = try await activeSession.data(for: req)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    return nil
+                }
+                guard let image = UIImage(data: data) else { return nil }
+                self.storeInMemory(image, key: key)
+                self.writeToDisk(data: data, key: key)
+                return image
+            } catch {
+                return nil
+            }
+        }
+
+        lock.lock()
+        inFlight[key] = task
+        lock.unlock()
+
+        return await task.value
+    }
+
+    func clearAll() {
+        memoryCache.removeAllObjects()
+        ioQueue.async { [diskDirectory] in
+            try? FileManager.default.removeItem(at: diskDirectory)
+            try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
+        }
+    }
+
+    func currentDiskUsageBytes() -> UInt64 {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: diskDirectory,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: .skipsHiddenFiles
+        ) else { return 0 }
+        return urls.reduce(0) { sum, url in
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return sum + UInt64(max(0, size))
+        }
+    }
+
+    private func cacheKey(for url: URL) -> String {
+        let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func diskFileURL(for key: String) -> URL {
+        diskDirectory.appendingPathComponent(key, isDirectory: false)
+    }
+
+    private func storeInMemory(_ image: UIImage, key: String) {
+        let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        memoryCache.setObject(image, forKey: key as NSString, cost: max(1, cost))
+    }
+
+    private func readFromDisk(key: String) async -> UIImage? {
+        let fileURL = diskFileURL(for: key)
+        return await withCheckedContinuation { continuation in
+            ioQueue.async {
+                guard let data = try? Data(contentsOf: fileURL),
+                      let image = UIImage(data: data) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
+                continuation.resume(returning: image)
+            }
+        }
+    }
+
+    private func writeToDisk(data: Data, key: String) {
+        let fileURL = diskFileURL(for: key)
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            try? data.write(to: fileURL, options: .atomic)
+            self.trimDiskIfNeeded()
+        }
+    }
+
+    private func trimDiskIfNeeded() {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: diskDirectory,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: .skipsHiddenFiles
+        ) else { return }
+
+        struct Entry {
+            let url: URL
+            let size: UInt64
+            let modified: Date
+        }
+
+        var entries: [Entry] = []
+        var total: UInt64 = 0
+        for url in files {
+            let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = UInt64(max(0, vals?.fileSize ?? 0))
+            let modified = vals?.contentModificationDate ?? .distantPast
+            entries.append(Entry(url: url, size: size, modified: modified))
+            total += size
+        }
+
+        guard total > maxDiskBytes else { return }
+        let targetBytes = maxDiskBytes * 80 / 100
+        entries.sort { $0.modified < $1.modified }
+        for entry in entries {
+            if total <= targetBytes { break }
+            try? fm.removeItem(at: entry.url)
+            total = total >= entry.size ? total - entry.size : 0
+        }
+    }
+}

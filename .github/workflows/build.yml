@@ -1,0 +1,266 @@
+name: Build Liuguang iOS Player (IPA + Simulator Screenshots)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios-player:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Read app version
+        run: |
+          set -euo pipefail
+          APP_VERSION=$(sed -nE 's/^[[:space:]]*MARKETING_VERSION:[[:space:]]*"([^"]+)".*/\1/p' project.yml | head -n 1)
+          test -n "$APP_VERSION"
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+          echo "App version: $APP_VERSION"
+
+      - name: Boot iOS Simulator, run unit tests, and capture UI screenshots
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(python3 - <<'PY'
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "--json"]))
+          ios_runtimes = sorted(
+              [k for k in data.get("devices", {}) if "iOS" in k],
+              reverse=True,
+          )
+          preferred = ["iPhone 14", "iPhone 15", "iPhone 16", "iPhone 16 Pro"]
+          for rt in ios_runtimes:
+              devs = [d for d in data["devices"][rt] if d.get("isAvailable")]
+              for name in preferred:
+                  for d in devs:
+                      if d.get("name") == name:
+                          print(d["udid"])
+                          sys.exit(0)
+              for d in devs:
+                  if "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          PY
+          )
+          echo "Selected Simulator UDID: $SIM_UDID"
+          echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
+
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          xcrun simctl ui "$SIM_UDID" appearance dark || true
+          xcrun simctl status_bar "$SIM_UDID" override \
+            --time "9:41" \
+            --batteryState charged \
+            --batteryLevel 100 \
+            --wifiBars 3 \
+            --cellularBars 4 || true
+
+          xcodebuild test \
+            -project LiuguangPlayer.xcodeproj \
+            -scheme LiuguangPlayer \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -derivedDataPath "$RUNNER_TEMP/SimDerivedData" \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/xcodebuild_test.log"
+          test "${PIPESTATUS[0]}" -eq 0
+
+          SIM_APP="$RUNNER_TEMP/SimDerivedData/Build/Products/Debug-iphonesimulator/LiuguangPlayer.app"
+          test -d "$SIM_APP"
+          xcrun simctl install "$SIM_UDID" "$SIM_APP"
+
+          SHOT_DIR="$RUNNER_TEMP/screenshots"
+          rm -rf "$SHOT_DIR"
+          mkdir -p "$SHOT_DIR"
+
+          SCENES=(
+            "01_welcome"
+            "01b_login"
+            "02_home_gallery"
+            "03_detail_hero"
+            "03_detail_hero_nologo"
+            "03_detail_info"
+            "03_detail_mid"
+            "03_detail_scrolled"
+            "03b_detail_minimal"
+            "04_series"
+            "05_server_sheet"
+            "06_settings"
+            "07_all_libraries"
+            "08_icon"
+            "09_search"
+            "10_favorites"
+            "14_lines_line2"
+            "14b_lines_main_only"
+            "15_genre_list"
+            "16_photo_viewer"
+            "17_home_landscape_row"
+            "18_player_controls"
+            "18b_player_aspect_toast"
+            "19_player_subtitle_sheet"
+            "20_watch_party_overlay"
+            "21_update_dialog_and_states"
+            "components"
+          )
+
+          for scene in "${SCENES[@]}"; do
+            xcrun simctl terminate "$SIM_UDID" com.liuguang.player 2>/dev/null || true
+            sleep 0.6
+            SIMCTL_CHILD_LG_UI_SNAPSHOT="$scene" xcrun simctl launch --terminate-running-process "$SIM_UDID" com.liuguang.player -ui-snapshot "$scene"
+            sleep 1.8
+            xcrun simctl io "$SIM_UDID" screenshot --type=png "$SHOT_DIR/${scene}.png"
+            SHOT_SIZE=$(stat -f%z "$SHOT_DIR/${scene}.png" 2>/dev/null || echo 0)
+            if [ "$SHOT_SIZE" -gt 1500000 ]; then
+              echo "Detected possible SpringBoard wallpaper on ${scene} (${SHOT_SIZE}B), retrying once..."
+              SIMCTL_CHILD_LG_UI_SNAPSHOT="$scene" xcrun simctl launch --terminate-running-process "$SIM_UDID" com.liuguang.player -ui-snapshot "$scene"
+              sleep 2.5
+              xcrun simctl io "$SIM_UDID" screenshot --type=png "$SHOT_DIR/${scene}.png"
+              SHOT_SIZE2=$(stat -f%z "$SHOT_DIR/${scene}.png" 2>/dev/null || echo 0)
+              if [ "$SHOT_SIZE2" -gt 1500000 ]; then
+                LATEST_CRASH=$(ls -t "$HOME/Library/Logs/DiagnosticReports"/LiuguangPlayer* 2>/dev/null | head -n 1 || true)
+                if [ -n "$LATEST_CRASH" ]; then
+                  head -n 120 "$LATEST_CRASH" > "$SHOT_DIR/crash_${scene}.txt" || true
+                fi
+              fi
+            fi
+            test -s "$SHOT_DIR/${scene}.png"
+            echo "Captured ${scene}.png"
+          done
+
+          xcrun simctl terminate "$SIM_UDID" com.liuguang.player 2>/dev/null || true
+          ls -lh "$SHOT_DIR"
+
+      - name: Run E2E smoke tests (workflow_dispatch only)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          LG_TEST_USER: ${{ secrets.LG_TEST_USER }}
+          LG_TEST_PASS: ${{ secrets.LG_TEST_PASS }}
+          TEST_RUNNER_LG_TEST_USER: ${{ secrets.LG_TEST_USER }}
+          TEST_RUNNER_LG_TEST_PASS: ${{ secrets.LG_TEST_PASS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${LG_TEST_USER:-}" ] || [ -z "${LG_TEST_PASS:-}" ]; then
+            echo "[E2E] RESULT FAIL cold=-1 detail=-1 backCategoryDelta=-1 backHomeDelta=-1 max1m=-1 path=secrets_missing"
+            echo "ERROR: LG_TEST_USER / LG_TEST_PASS secrets 未配置，E2E 失败。"
+            exit 1
+          fi
+          E2E_LOG="$RUNNER_TEMP/xcodebuild_e2e.log"
+          set +e
+          xcodebuild test \
+            -project LiuguangPlayer.xcodeproj \
+            -scheme LiuguangPlayerE2E \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -derivedDataPath "$RUNNER_TEMP/SimDerivedData" \
+            CODE_SIGNING_ALLOWED=NO > "$E2E_LOG" 2>&1
+          E2E_RC=$?
+          set -e
+          grep -E '\[E2E\]|Assertion Failure|XCTAssert' "$E2E_LOG" || true
+          exit "$E2E_RC"
+
+      - name: Shutdown iOS Simulator
+        if: always()
+        run: |
+          if [ -n "${SIM_UDID:-}" ]; then
+            xcrun simctl shutdown "$SIM_UDID" || true
+          fi
+
+      - name: Upload Simulator screenshots artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: liuguang-player-ios-screenshots
+          path: ${{ runner.temp }}/screenshots/*.png
+
+      - name: Build unsigned Release app (arm64)
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -project LiuguangPlayer.xcodeproj \
+            -scheme LiuguangPlayer \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ARCHS=arm64
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_BUNDLE="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/LiuguangPlayer.app"
+          test -d "$APP_BUNDLE"
+
+          STAGE="$RUNNER_TEMP/ipa-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/Payload"
+          cp -R "$APP_BUNDLE" "$STAGE/Payload/LiuguangPlayer.app"
+
+          OUT_NAME="liuguang-player-${APP_VERSION}-unsigned.ipa"
+          (cd "$STAGE" && zip -qry "$RUNNER_TEMP/$OUT_NAME" Payload)
+          ls -lh "$RUNNER_TEMP/$OUT_NAME"
+          echo "OUT_NAME=$OUT_NAME" >> "$GITHUB_ENV"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: liuguang-player-ios-ipa
+          path: ${{ runner.temp }}/${{ env.OUT_NAME }}
+
+      - name: Publish unsigned IPA and screenshots to transfer branch
+        run: |
+          set -euo pipefail
+          git config user.name 'Liuguang Build Relay'
+          git config user.email 'build-relay@users.noreply.github.com'
+          git worktree add --detach "$RUNNER_TEMP/carrier" HEAD
+          cd "$RUNNER_TEMP/carrier"
+          git switch --orphan transfer/ipa
+          git ls-files -z | xargs -0 -r git rm --cached -q --
+
+          cp "$RUNNER_TEMP/$OUT_NAME" "./$OUT_NAME"
+          shasum -a 256 "$OUT_NAME" > SHA256SUMS
+          mkdir -p "screenshots/${APP_VERSION}"
+          cp "$RUNNER_TEMP/screenshots"/*.png "screenshots/${APP_VERSION}/"
+          git add "$OUT_NAME" SHA256SUMS "screenshots/${APP_VERSION}"
+          git commit -m "artifact: liuguang-player iOS ${APP_VERSION} unsigned + screenshots (run_id=${GITHUB_RUN_ID}, sha=${GITHUB_SHA::12})"
+          git push -f origin HEAD:refs/heads/transfer/ipa
+
+      - name: Publish failure diagnostic log on error
+        if: failure()
+        run: |
+          set -euo pipefail
+          git config user.name 'Liuguang Build Relay'
+          git config user.email 'build-relay@users.noreply.github.com'
+          git worktree add --detach "$RUNNER_TEMP/errcarrier" HEAD
+          cd "$RUNNER_TEMP/errcarrier"
+          git switch --orphan transfer/ci-error
+          git ls-files -z | xargs -0 -r git rm --cached -q --
+          {
+            echo "run_id=${GITHUB_RUN_ID} sha=${GITHUB_SHA}"
+            if [ -f "$RUNNER_TEMP/xcodebuild_test.log" ]; then
+              echo "=== UNIT TEST ERRORS ==="
+              grep -nE "error:|failed|FAILED|Assertion Failure|fatal error" "$RUNNER_TEMP/xcodebuild_test.log" | tail -n 80 || true
+            fi
+            if [ -f "$RUNNER_TEMP/xcodebuild_e2e.log" ]; then
+              echo "=== E2E SUMMARY ==="
+              grep -E '\[E2E\]|Assertion Failure' "$RUNNER_TEMP/xcodebuild_e2e.log" | tail -n 40 || true
+            fi
+          } > ci_error.txt
+          git add ci_error.txt
+          git commit -m "ci-error: run_id=${GITHUB_RUN_ID}, sha=${GITHUB_SHA::12}"
+          git push -f origin HEAD:refs/heads/transfer/ci-error

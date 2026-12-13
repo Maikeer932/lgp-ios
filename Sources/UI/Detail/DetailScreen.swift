@@ -1,0 +1,617 @@
+import SwiftUI
+
+struct DetailCastUi: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let role: String
+    var isDirector: Bool = false
+    var imageURL: URL? = nil
+    var placeholderColor: Color = LgColors.defaultCardPlaceholder
+}
+
+struct DetailStillUi: Identifiable, Equatable {
+    var id: Int { index }
+    let index: Int
+    var thumbURL: URL? = nil
+    var fullURL: URL? = nil
+    var placeholderColor: Color = LgColors.defaultArtPlaceholder
+}
+
+struct DetailSimilarUi: Identifiable, Equatable {
+    let id: String
+    let title: String
+    var year: String = ""
+    var rating: String? = nil
+    var imageURL: URL? = nil
+    var placeholderColor: Color = LgColors.defaultCardPlaceholder
+}
+
+struct DetailInfoPairUi: Identifiable, Equatable {
+    var id: String { "\(leftLabel)-\(rightLabel ?? "")" }
+    let leftLabel: String
+    let leftValue: String
+    let rightLabel: String?
+    let rightValue: String?
+}
+
+struct DetailInfoRowUi: Identifiable, Equatable {
+    var id: String { label }
+    let label: String
+    let value: String
+}
+
+struct DetailInfoTableUi: Equatable {
+    var pairs: [DetailInfoPairUi] = []
+    var fullRows: [DetailInfoRowUi] = []
+    var isEmpty: Bool { pairs.isEmpty && fullRows.isEmpty }
+}
+
+/// 详情页主内容（1:1 照抄安卓 DetailScreen.kt & §4.7，对应 03_detail_* 与 03b_detail_minimal）。
+struct DetailScreenContent: View {
+    let title: String
+    var logoSpacedTitle: String? = nil
+    var code: String? = nil
+    var date: String? = nil
+    var duration: String? = nil
+    var techSummary: String? = nil
+    var communityRating: Double? = nil
+    var genres: [String] = []
+    var playButtonText: String = "播放"
+    var progressFraction: CGFloat = 0
+    var canPlay: Bool = true
+    var showWatchTogether: Bool = false
+    var isFavorite: Bool = false
+    var isPlayed: Bool = false
+    var overview: String = ""
+    var cast: [DetailCastUi] = []
+    var stills: [DetailStillUi] = []
+    var similarItems: [DetailSimilarUi] = []
+    var infoTable: DetailInfoTableUi = DetailInfoTableUi()
+    var posterURL: URL? = nil
+    var ambientSampleURL: URL? = nil
+    var posterAspectRatio: Double? = nil
+    var initialScrollAnchor: String? = nil
+
+    var onBack: () -> Void = {}
+    var onPlay: () -> Void = {}
+    var onWatchTogether: () -> Void = {}
+    var onToggleFavorite: () -> Void = {}
+    var onTogglePlayed: () -> Void = {}
+    var onRefreshMetadata: (() -> Void)? = nil
+    var onGenreClick: (String) -> Void = { _ in }
+    var onStudioClick: (String) -> Void = { _ in }
+    var onCastClick: (DetailCastUi) -> Void = { _ in }
+    var onStillClick: (Int) -> Void = { _ in }
+    var onSimilarClick: (DetailSimilarUi) -> Void = { _ in }
+
+    @State private var overviewExpanded = false
+    @State private var showMoreSheet = false
+
+    private var metaLine2: String {
+        var parts: [String] = []
+        if let duration, !duration.isEmpty { parts.append(duration) }
+        if let date, !date.isEmpty { parts.append(date) }
+        if let techSummary, !techSummary.isEmpty { parts.append(techSummary) }
+        return parts.joined(separator: "  ")
+    }
+
+    var body: some View {
+        let screen = UIScreen.main.bounds
+        let isLandscapeHero = DetailLayoutPolicy.isLandscapeHero(posterAspectRatio: posterAspectRatio)
+        let heroHeight = DetailLayoutPolicy.heroHeight(
+            screenWidth: screen.width,
+            screenHeight: screen.height,
+            posterAspectRatio: posterAspectRatio
+        )
+
+        ZStack(alignment: .top) {
+            LgDetailDynamicAmbientBackground(sampleURL: ambientSampleURL ?? posterURL)
+
+            if posterURL != nil {
+                LgDetailExtendedPosterBackdrop(
+                    posterURL: posterURL,
+                    heroHeight: heroHeight,
+                    isLandscapeCover: isLandscapeHero
+                )
+            }
+
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        // 头图占位 + 标题 + 信息行 + 播放胶囊 + 操作行
+                        heroAndHeaderSection(heroHeight: heroHeight)
+                            .id("hero")
+
+                        // 简介
+                        if !overview.isEmpty {
+                            Text(overview)
+                                .lgTextStyle(LgType.detailMeta)
+                                .foregroundColor(Color.white.opacity(0.84))
+                                .lineLimit(overviewExpanded ? nil : 3)
+                                .padding(.horizontal, 16)
+                                .padding(.top, 14)
+                                .onTapGesture { overviewExpanded.toggle() }
+                                .id("overview")
+                        }
+
+                        // 演职人员
+                        if !cast.isEmpty {
+                            castSection
+                                .padding(.top, 24)
+                                .id("cast")
+                        }
+
+                        // 艺术图
+                        if !stills.isEmpty {
+                            stillsSection
+                                .padding(.top, 24)
+                                .id("stills")
+                        }
+
+                        // 类似作品
+                        if !similarItems.isEmpty {
+                            similarSection
+                                .padding(.top, 24)
+                                .id("similar")
+                        }
+
+                        // 影片信息
+                        if !infoTable.isEmpty {
+                            infoTableSection
+                                .padding(.top, 24)
+                                .id("info")
+                        }
+                    }
+                    .padding(.bottom, 48)
+                }
+                .onAppear {
+                    if let anchor = initialScrollAnchor {
+                        DispatchQueue.main.async {
+                            proxy.scrollTo(anchor, anchor: .top)
+                        }
+                    }
+                }
+            }
+
+            // 顶部悬浮返回与更多圆钮
+            HStack {
+                LgLiquidGlassIconButton(
+                    systemName: "chevron.left",
+                    size: 42,
+                    iconSize: 20,
+                    iconTint: .white,
+                    darkScrim: true,
+                    useMaterial: false,
+                    action: onBack
+                )
+                Spacer()
+                LgLiquidGlassIconButton(
+                    systemName: "ellipsis",
+                    size: 42,
+                    iconSize: 20,
+                    iconTint: .white,
+                    darkScrim: true,
+                    useMaterial: false,
+                    action: { showMoreSheet = true }
+                )
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+
+            LgBottomSheet(isPresented: $showMoreSheet, title: "更多操作", initialDetent: .half) {
+                LgGroupedSection {
+                    LgGroupedRow(
+                        title: isFavorite ? "取消收藏" : "加入收藏",
+                        leadingSystemImage: isFavorite ? "heart.fill" : "heart",
+                        onClick: {
+                            showMoreSheet = false
+                            onToggleFavorite()
+                        }
+                    )
+                    LgGroupedRow(
+                        title: isPlayed ? "标记为未看" : "标记为已看",
+                        leadingSystemImage: isPlayed ? "checkmark.circle.fill" : "checkmark.circle",
+                        onClick: {
+                            showMoreSheet = false
+                            onTogglePlayed()
+                        }
+                    )
+                    if let code, !code.isEmpty {
+                        LgGroupedRow(title: "复制番号（\(code)）", leadingSystemImage: "doc.on.doc", onClick: {
+                            UIPasteboard.general.string = code
+                            showMoreSheet = false
+                        })
+                    }
+                    LgGroupedRow(
+                        title: "复制片名",
+                        leadingSystemImage: "text.quote",
+                        showDivider: onRefreshMetadata != nil,
+                        onClick: {
+                            UIPasteboard.general.string = title
+                            showMoreSheet = false
+                        }
+                    )
+                    if let onRefreshMetadata {
+                        LgGroupedRow(
+                            title: "刷新详情信息",
+                            leadingSystemImage: "arrow.clockwise",
+                            showDivider: false,
+                            onClick: {
+                                showMoreSheet = false
+                                onRefreshMetadata()
+                            }
+                        )
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func heroAndHeaderSection(heroHeight: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            ZStack(alignment: .bottom) {
+                Color.clear
+                    .frame(maxWidth: .infinity)
+                    .frame(height: heroHeight)
+
+                // 片名
+                Text(logoSpacedTitle ?? title)
+                    .lgTextStyle(logoSpacedTitle != nil ? LgType.displayMedium : LgType.detailTitle)
+                    .foregroundColor(.white)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .shadow(color: Color.black.opacity(0.55), radius: 6, x: 0, y: 2)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 10)
+            }
+
+            // 第 1 行：评分 + 番号小框
+            if communityRating != nil || (code?.isEmpty == false) {
+                HStack(spacing: 12) {
+                    if let rating = communityRating, rating > 0 {
+                        HStack(spacing: 4) {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 12))
+                                .foregroundColor(LgColors.ratingStarCoral)
+                            Text(String(format: "%.1f", rating))
+                                .lgTextStyle(LgType.footnote.withWeight(.semibold), tabularNums: true)
+                                .foregroundColor(Color.white.opacity(0.92))
+                        }
+                    }
+                    if let code, !code.isEmpty {
+                        Text(code)
+                            .lgTextStyle(LgType.caption1.withWeight(.medium), tabularNums: true)
+                            .foregroundColor(Color.white.opacity(0.92))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8)
+                            }
+                    }
+                }
+                .padding(.bottom, 8)
+            }
+
+            // 第 2 行：时长 / 日期 / 技术规格
+            if !metaLine2.isEmpty {
+                Text(metaLine2)
+                    .lgTextStyle(LgType.footnote, tabularNums: true)
+                    .foregroundColor(Color.white.opacity(0.84))
+                    .lineLimit(1)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 10)
+            }
+
+            // 第 3 行：类型胶囊
+            if !genres.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(genres, id: \.self) { g in
+                        Text(g)
+                            .lgTextStyle(LgType.caption1.withWeight(.medium))
+                            .foregroundColor(Color.white.opacity(0.94))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 4)
+                            .background(Color.white.opacity(0.11))
+                            .clipShape(Capsule(style: .continuous))
+                            .overlay {
+                                Capsule(style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8)
+                            }
+                            .onTapGesture { onGenreClick(g) }
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.bottom, 14)
+            }
+
+            // 主播放胶囊
+            if canPlay {
+                ZStack(alignment: .bottomLeading) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text(playButtonText)
+                            .lgTextStyle(LgType.subhead.withWeight(.semibold), tabularNums: true)
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 48)
+
+                    if progressFraction > 0 {
+                        GeometryReader { proxy in
+                            Rectangle()
+                                .fill(Color.white.opacity(0.55))
+                                .frame(width: proxy.size.width * min(max(progressFraction, 0), 1), height: 2.5)
+                        }
+                        .frame(height: 2.5)
+                    }
+                }
+                .frame(height: 48)
+                .lgLiquidGlassButton(
+                    shape: RoundedRectangle(cornerRadius: 24, style: .continuous),
+                    fill: LgLiquidGlassDefaults.prominentFill,
+                    rim: 1.1,
+                    useMaterial: false,
+                    action: onPlay
+                )
+                .padding(.horizontal, 36)
+            }
+
+            // 操作行：一起看 → 收藏 → 已看
+            HStack(spacing: 8) {
+                if showWatchTogether {
+                    actionPill(title: "一起看", systemImage: "person.2", activeColor: nil, action: onWatchTogether)
+                }
+                actionPill(
+                    title: isFavorite ? "已收藏" : "收藏",
+                    systemImage: isFavorite ? "heart.fill" : "heart",
+                    activeColor: isFavorite ? LgColors.favoritePink : nil,
+                    action: onToggleFavorite
+                )
+                actionPill(
+                    title: "已看",
+                    systemImage: "checkmark",
+                    activeColor: isPlayed ? LgColors.success : nil,
+                    action: onTogglePlayed
+                )
+            }
+            .padding(.horizontal, 36)
+            .padding(.top, 10)
+        }
+    }
+
+    private func actionPill(title: String, systemImage: String, activeColor: Color?, action: @escaping () -> Void) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: systemImage)
+                .font(.system(size: 14, weight: .medium))
+            Text(title)
+                .lgTextStyle(LgType.footnote.withWeight(.medium))
+                .lineLimit(1)
+        }
+        .foregroundColor(activeColor ?? Color.white.opacity(0.92))
+        .frame(maxWidth: .infinity)
+        .frame(height: 34)
+        .lgLiquidGlassButton(
+            shape: Capsule(style: .continuous),
+            fill: activeColor?.opacity(0.18) ?? LgLiquidGlassDefaults.clearFill,
+            rim: activeColor != nil ? 0.6 : 1.0,
+            useMaterial: false,
+            action: action
+        )
+        .overlay {
+            if let activeColor {
+                Capsule(style: .continuous)
+                    .strokeBorder(activeColor.opacity(0.56), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private var castSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("演职人员")
+                .lgTextStyle(LgType.detailSectionTitle)
+                .foregroundColor(LgColors.label)
+                .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(cast) { person in
+                        VStack(alignment: .leading, spacing: 0) {
+                            ZStack {
+                                Rectangle().fill(person.placeholderColor)
+                                if let url = person.imageURL {
+                                    LgCachedImage(url: url, contentMode: .fill)
+                                } else {
+                                    Text(String(person.name.prefix(1)))
+                                        .font(.system(size: 24, weight: .semibold))
+                                        .foregroundColor(Color.white.opacity(0.85))
+                                }
+                            }
+                            .frame(width: 78, height: 78)
+                            .clipShape(LgShapes.m)
+
+                            Spacer().frame(height: 6)
+                            Text(person.name)
+                                .lgTextStyle(LgType.footnote.withWeight(.medium))
+                                .foregroundColor(Color.white.opacity(0.92))
+                                .lineLimit(1)
+                            Text(person.role)
+                                .lgTextStyle(LgType.caption1)
+                                .foregroundColor(Color.white.opacity(0.48))
+                                .lineLimit(1)
+                        }
+                        .frame(width: 78)
+                        .lgPressScale { onCastClick(person) }
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    private var stillsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("艺术图")
+                .lgTextStyle(LgType.detailSectionTitle)
+                .foregroundColor(LgColors.label)
+                .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(Array(stills.enumerated()), id: \.element.id) { idx, still in
+                        ZStack {
+                            Rectangle().fill(still.placeholderColor)
+                            if let url = still.thumbURL {
+                                LgCachedImage(url: url, contentMode: .fill)
+                            }
+                        }
+                        .frame(width: 186, height: 108)
+                        .clipShape(LgShapes.m)
+                        .lgPressScale { onStillClick(idx) }
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    private var similarSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("类似作品")
+                .lgTextStyle(LgType.detailSectionTitle)
+                .foregroundColor(LgColors.label)
+                .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 10) {
+                    ForEach(similarItems) { sim in
+                        VStack(alignment: .leading, spacing: 0) {
+                            ZStack(alignment: .bottomTrailing) {
+                                Rectangle()
+                                    .fill(sim.placeholderColor)
+                                    .overlay {
+                                        if let url = sim.imageURL {
+                                            LgCachedImage(url: url, contentMode: .fill)
+                                        }
+                                    }
+                                    .frame(width: 106, height: 158)
+                                    .clipped()
+
+                                if let rating = sim.rating, !rating.isEmpty {
+                                    Text(rating)
+                                        .lgTextStyle(LgType.caption2.withWeight(.semibold), tabularNums: true)
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.black.opacity(0.62))
+                                        .clipShape(LgShapes.xs)
+                                        .padding(6)
+                                }
+                            }
+                            .clipShape(LgShapes.s)
+
+                            Spacer().frame(height: 6)
+                            Text(sim.title)
+                                .lgTextStyle(LgType.caption1.withWeight(.medium))
+                                .foregroundColor(LgColors.label)
+                                .lineLimit(1)
+                            if !sim.year.isEmpty {
+                                Spacer().frame(height: 2)
+                                Text(sim.year)
+                                    .lgTextStyle(LgType.caption2, tabularNums: true)
+                                    .foregroundColor(Color.white.opacity(0.48))
+                                    .lineLimit(1)
+                            }
+                        }
+                        .frame(width: 106)
+                        .lgPressScale { onSimilarClick(sim) }
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    private var infoTableSection: some View {
+        let dividerColor = Color.white.opacity(0.08)
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("影片信息")
+                .lgTextStyle(LgType.detailSectionTitle)
+                .foregroundColor(LgColors.label)
+
+            VStack(spacing: 0) {
+                ForEach(Array(infoTable.pairs.enumerated()), id: \.element.id) { idx, pair in
+                    HStack(alignment: .top, spacing: 0) {
+                        infoCell(label: pair.leftLabel, value: pair.leftValue)
+                        if let rl = pair.rightLabel, let rv = pair.rightValue {
+                            Rectangle()
+                                .fill(dividerColor)
+                                .frame(width: 0.5)
+                            infoCell(label: rl, value: rv)
+                        }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    if idx < infoTable.pairs.count - 1 || !infoTable.fullRows.isEmpty {
+                        Rectangle().fill(dividerColor).frame(height: 0.5)
+                    }
+                }
+
+                ForEach(Array(infoTable.fullRows.enumerated()), id: \.element.id) { idx, row in
+                    infoFullRow(row: row)
+                    if idx < infoTable.fullRows.count - 1 {
+                        Rectangle().fill(dividerColor).frame(height: 0.5)
+                    }
+                }
+            }
+            .background(Color.white.opacity(0.045))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private func infoCell(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .lgTextStyle(LgType.caption2)
+                .foregroundColor(Color.white.opacity(0.48))
+                .lineLimit(1)
+            Text(value)
+                .lgTextStyle(LgType.footnote.withWeight(.medium), tabularNums: true)
+                .foregroundColor(Color.white.opacity(0.90))
+                .lineLimit(2)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func infoFullRow(row: DetailInfoRowUi) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(row.label)
+                .lgTextStyle(LgType.caption2)
+                .foregroundColor(Color.white.opacity(0.48))
+            if row.label == "片商" {
+                let studios = row.value.split(separator: "·").map { $0.trimmingCharacters(in: .whitespaces) }
+                HStack(spacing: 10) {
+                    ForEach(studios, id: \.self) { studio in
+                        Text(studio)
+                            .lgTextStyle(LgType.subhead)
+                            .foregroundColor(Color.white.opacity(0.92))
+                            .onTapGesture { onStudioClick(studio) }
+                    }
+                }
+            } else {
+                Text(row.value)
+                    .lgTextStyle(LgType.footnote.withWeight(.medium), tabularNums: true)
+                    .foregroundColor(Color.white.opacity(0.90))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}

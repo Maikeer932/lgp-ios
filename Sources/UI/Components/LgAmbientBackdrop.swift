@@ -1,0 +1,493 @@
+import CoreImage
+import CoreImage.CIFilterBuiltins
+import SwiftUI
+import UIKit
+
+enum LgAmbientPreset {
+    case home
+    case detail
+    case series
+    case settings
+    case welcome
+}
+
+struct LgCinemaAmbientPalette: Equatable {
+    let top: Color
+    let mid: Color
+    let bottom: Color
+    let glow: Color
+}
+
+/// 封面取色与氛围色收敛算法（1:1 照抄安卓 LgDetailExtendedPosterBackdrop.kt 153-208 行）。
+enum LgCinemaAmbientExtractor {
+    static func palette(fromAverageRGB r: Double, g: Double, b: Double) -> LgCinemaAmbientPalette {
+        var hue: CGFloat = 0
+        var sat: CGFloat = 0
+        var val: CGFloat = 0
+        UIColor(red: r / 255.0, green: g / 255.0, blue: b / 255.0, alpha: 1.0)
+            .getHue(&hue, saturation: &sat, brightness: &val, alpha: nil)
+
+        let baseSat = min(max(sat, 0.24), 0.48)
+        let glowSat = min(max(sat, 0.32), 0.56)
+
+        return LgCinemaAmbientPalette(
+            top: Color(hue: Double(hue), saturation: Double(baseSat), brightness: 0.19),
+            mid: Color(hue: Double(hue), saturation: Double(baseSat * 0.88), brightness: 0.13),
+            bottom: Color(hue: Double(hue), saturation: Double(baseSat * 0.72), brightness: 0.09),
+            glow: Color(hue: Double(hue), saturation: Double(glowSat), brightness: 0.58)
+        )
+    }
+
+    static func extract(from image: UIImage) -> LgCinemaAmbientPalette {
+        let fallback = LgColors.detailDarkMatteBg
+        guard let cgImage = image.cgImage else {
+            return LgCinemaAmbientPalette(top: fallback, mid: fallback, bottom: fallback, glow: .clear)
+        }
+        let w = 32
+        let h = 32
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return LgCinemaAmbientPalette(top: fallback, mid: fallback, bottom: fallback, glow: .clear)
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        var rSum = 0.0
+        var gSum = 0.0
+        var bSum = 0.0
+        var weightSum = 0.0
+        let yStart = max(0, Int(Double(h) * 0.15))
+
+        for y in yStart..<h {
+            for x in 0..<w {
+                let offset = (y * w + x) * 4
+                let r = Double(pixels[offset])
+                let g = Double(pixels[offset + 1])
+                let b = Double(pixels[offset + 2])
+                let maxC = max(r, g, b) / 255.0
+                let minC = min(r, g, b) / 255.0
+                let v = maxC
+                let sat = maxC > 0 ? (maxC - minC) / maxC : 0
+                if v < 0.08 || (v > 0.96 && sat < 0.08) { continue }
+                let weight = 0.25 + sat * 1.6 + (y > h / 2 ? 0.35 : 0.0)
+                rSum += r * weight
+                gSum += g * weight
+                bSum += b * weight
+                weightSum += weight
+            }
+        }
+
+        guard weightSum > 0 else {
+            return LgCinemaAmbientPalette(top: fallback, mid: fallback, bottom: fallback, glow: .clear)
+        }
+
+        return palette(
+            fromAverageRGB: min(max(rSum / weightSum, 0), 255),
+            g: min(max(gSum / weightSum, 0), 255),
+            b: min(max(bSum / weightSum, 0), 255)
+        )
+    }
+
+    static func blurredThumbnail(from image: UIImage, radius: Double = 8) -> UIImage? {
+        guard let ciInput = CIImage(image: image) else { return nil }
+        let filter = CIFilter.gaussianBlur()
+        filter.inputImage = ciInput.clampedToExtent()
+        filter.radius = Float(radius)
+        guard let output = filter.outputImage?.cropped(to: ciInput.extent) else { return nil }
+        let context = CIContext(options: [.useSoftwareRenderer: false])
+        guard let cg = context.createCGImage(output, from: ciInput.extent) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+}
+
+/// 预模糊氛围底（1:1 照抄安卓 LgAmbientBackdrop.kt：先绘预设渐变不闪黑，支持双光池随滚动柔和过渡）。
+struct LgAmbientBackdrop: View {
+    let preset: LgAmbientPreset
+    var imageURL: URL? = nil
+    var accentColor: Color? = nil
+    var scrollFraction: CGFloat = 0
+
+    @State private var blurredImage: UIImage?
+    @State private var sampledTopColor: Color?
+    @State private var sampledAccentColor: Color?
+
+    private var safeScroll: CGFloat {
+        min(max(scrollFraction, 0), 1)
+    }
+
+    var body: some View {
+        ZStack {
+            presetCanvas
+
+            if let blurredImage {
+                Image(uiImage: blurredImage)
+                    .resizable()
+                    .scaledToFill()
+                    .opacity(0.28)
+                    .transition(.opacity)
+                    .animation(.easeInOut(duration: 0.3), value: blurredImage)
+            }
+
+            ambientOverlayCanvas
+        }
+        .ignoresSafeArea()
+        .task(id: imageURL) {
+            await loadAmbientImageIfNeeded()
+        }
+    }
+
+    private var presetCanvas: some View {
+        Canvas { context, size in
+            let w = size.width
+            let h = size.height
+            let rect = CGRect(origin: .zero, size: size)
+            let maxDim = max(w, h)
+
+            switch preset {
+            case .home:
+                context.fill(
+                    Path(rect),
+                    with: .linearGradient(
+                        Gradient(stops: [
+                            .init(color: LgAmbientColors.homeV0, location: 0.0),
+                            .init(color: LgAmbientColors.homeV1, location: 0.55),
+                            .init(color: LgAmbientColors.homeV2, location: 1.0),
+                        ]),
+                        startPoint: .zero,
+                        endPoint: CGPoint(x: 0, y: h)
+                    )
+                )
+                drawRadial(context, rect, LgAmbientColors.homeR0, center: CGPoint(x: w * 0.20, y: 0), radius: maxDim * 0.65, fadeStop: 0.62)
+                drawRadial(context, rect, LgAmbientColors.homeR1, center: CGPoint(x: w, y: h * 0.28), radius: maxDim * 0.50, fadeStop: 0.70)
+                drawRadial(context, rect, LgAmbientColors.homeR2, center: CGPoint(x: w * 0.20, y: h * 0.80), radius: maxDim * 0.45, fadeStop: 0.70)
+
+            case .detail:
+                context.fill(
+                    Path(rect),
+                    with: .linearGradient(
+                        Gradient(stops: [
+                            .init(color: LgAmbientColors.detailV0, location: 0.0),
+                            .init(color: LgAmbientColors.detailV1, location: 0.35),
+                            .init(color: LgAmbientColors.detailV2, location: 0.70),
+                            .init(color: LgAmbientColors.detailV3, location: 1.0),
+                        ]),
+                        startPoint: .zero,
+                        endPoint: CGPoint(x: 0, y: h)
+                    )
+                )
+                drawRadial(context, rect, LgAmbientColors.detailR0, center: CGPoint(x: w, y: h * 0.45), radius: maxDim * 0.48, fadeStop: 0.70)
+                drawRadial(context, rect, LgAmbientColors.detailR1, center: CGPoint(x: 0, y: h * 0.75), radius: maxDim * 0.42, fadeStop: 0.70)
+
+            case .series:
+                context.fill(
+                    Path(rect),
+                    with: .linearGradient(
+                        Gradient(stops: [
+                            .init(color: LgAmbientColors.seriesV0, location: 0.0),
+                            .init(color: LgAmbientColors.seriesV1, location: 0.30),
+                            .init(color: LgAmbientColors.seriesV2, location: 0.70),
+                            .init(color: LgAmbientColors.seriesV3, location: 1.0),
+                        ]),
+                        startPoint: .zero,
+                        endPoint: CGPoint(x: 0, y: h)
+                    )
+                )
+                drawRadial(context, rect, LgAmbientColors.seriesR0, center: CGPoint(x: w, y: h * 0.40), radius: maxDim * 0.48, fadeStop: 0.70)
+                drawRadial(context, rect, LgAmbientColors.seriesR1, center: CGPoint(x: 0, y: h * 0.78), radius: maxDim * 0.42, fadeStop: 0.70)
+
+            case .settings:
+                context.fill(
+                    Path(rect),
+                    with: .linearGradient(
+                        Gradient(stops: [
+                            .init(color: LgAmbientColors.settingsV0, location: 0.0),
+                            .init(color: LgAmbientColors.settingsV1, location: 0.55),
+                            .init(color: LgAmbientColors.settingsV2, location: 1.0),
+                        ]),
+                        startPoint: .zero,
+                        endPoint: CGPoint(x: 0, y: h)
+                    )
+                )
+                drawRadial(context, rect, LgAmbientColors.settingsR0, center: CGPoint(x: w * 0.15, y: 0), radius: maxDim * 0.65, fadeStop: 0.62)
+                drawRadial(context, rect, LgAmbientColors.settingsR1, center: CGPoint(x: w, y: h * 0.22), radius: maxDim * 0.48, fadeStop: 0.70)
+                drawRadial(context, rect, LgAmbientColors.settingsR2, center: CGPoint(x: w * 0.30, y: h * 0.75), radius: maxDim * 0.45, fadeStop: 0.70)
+
+            case .welcome:
+                context.fill(Path(rect), with: .color(LgAmbientColors.welcomeBase))
+            }
+        }
+    }
+
+    private var ambientOverlayCanvas: some View {
+        Canvas { context, size in
+            let w = size.width
+            let h = size.height
+            let rect = CGRect(origin: .zero, size: size)
+            let maxDim = max(w, h)
+            let hasCoverColors = (sampledTopColor != nil || sampledAccentColor != nil || accentColor != nil)
+            let topCol = sampledTopColor ?? accentColor ?? Color(hex: 0x1A1C22)
+            let accCol = sampledAccentColor ?? accentColor ?? Color(hex: 0x13151A)
+            let scrollAttenuation = Double(min(max(1.0 - safeScroll * 0.78, 0.18), 1.0))
+
+            context.fill(
+                Path(rect),
+                with: .linearGradient(
+                    Gradient(stops: [
+                        .init(color: topCol.opacity((hasCoverColors ? 0.52 : 0.22) * scrollAttenuation), location: 0.0),
+                        .init(color: accCol.opacity((hasCoverColors ? 0.30 : 0.12) * scrollAttenuation), location: 0.36),
+                        .init(color: LgAmbientColors.overlayBottom.opacity(0.92), location: 0.68),
+                        .init(color: LgAmbientColors.overlayBottom, location: 1.0),
+                    ]),
+                    startPoint: .zero,
+                    endPoint: CGPoint(x: 0, y: h)
+                )
+            )
+
+            let x1 = w * (0.52 - safeScroll * 0.34)
+            let y1 = h * (0.16 + safeScroll * 0.38)
+            context.fill(
+                Path(rect),
+                with: .radialGradient(
+                    Gradient(stops: [
+                        .init(color: topCol.opacity(Double(min(max(0.62 - safeScroll * 0.16, 0.28), 0.62))), location: 0.0),
+                        .init(color: topCol.opacity(0.22), location: 0.55),
+                        .init(color: .clear, location: 1.0),
+                    ]),
+                    center: CGPoint(x: x1, y: y1),
+                    startRadius: 0,
+                    endRadius: maxDim * 0.78
+                )
+            )
+
+            let x2 = w * (0.82 - safeScroll * 0.24)
+            let y2 = h * (0.86 - safeScroll * 0.44)
+            context.fill(
+                Path(rect),
+                with: .radialGradient(
+                    Gradient(stops: [
+                        .init(color: accCol.opacity(Double(min(max(0.20 + safeScroll * 0.42, 0.20), 0.62))), location: 0.0),
+                        .init(color: accCol.opacity(0.18), location: 0.58),
+                        .init(color: .clear, location: 1.0),
+                    ]),
+                    center: CGPoint(x: x2, y: y2),
+                    startRadius: 0,
+                    endRadius: maxDim * 0.72
+                )
+            )
+        }
+    }
+
+    private func drawRadial(
+        _ context: GraphicsContext,
+        _ rect: CGRect,
+        _ color: Color,
+        center: CGPoint,
+        radius: CGFloat,
+        fadeStop: Double
+    ) {
+        context.fill(
+            Path(rect),
+            with: .radialGradient(
+                Gradient(stops: [
+                    .init(color: color, location: 0.0),
+                    .init(color: color.opacity(0), location: fadeStop),
+                ]),
+                center: center,
+                startRadius: 0,
+                endRadius: max(radius, 1)
+            )
+        )
+    }
+
+    private func loadAmbientImageIfNeeded() async {
+        guard let imageURL else {
+            blurredImage = nil
+            sampledTopColor = nil
+            sampledAccentColor = nil
+            return
+        }
+        guard let raw = await LgImageCache.shared.loadImage(from: imageURL), !Task.isCancelled else { return }
+        let result: (UIImage?, LgCinemaAmbientPalette) = await Task.detached(priority: .utility) {
+            let palette = LgCinemaAmbientExtractor.extract(from: raw)
+            let blurred = LgCinemaAmbientExtractor.blurredThumbnail(from: raw, radius: 8)
+            return (blurred, palette)
+        }.value
+        guard !Task.isCancelled else { return }
+        blurredImage = result.0
+        sampledTopColor = result.1.top
+        sampledAccentColor = result.1.glow
+    }
+}
+
+/// 详情页 / 番剧页头图高度计算（1:1 照抄安卓 DetailScreen.kt 840-848 行）。
+enum DetailLayoutPolicy {
+    static func isLandscapeHero(posterAspectRatio: Double?) -> Bool {
+        (posterAspectRatio ?? 0.0) >= 1.15
+    }
+
+    static func heroHeight(screenWidth: CGFloat, screenHeight: CGFloat, posterAspectRatio: Double?) -> CGFloat {
+        if isLandscapeHero(posterAspectRatio: posterAspectRatio) {
+            let ar = min(max(posterAspectRatio ?? 1.5, 1.25), 1.90)
+            return min(max(screenWidth / CGFloat(ar) + 14.0, 210.0), 300.0)
+        } else {
+            return min(max(screenHeight * 0.44, 320.0), 390.0)
+        }
+    }
+
+    static func extendedPosterHeight(heroHeight: CGFloat, isLandscapeCover: Bool) -> CGFloat {
+        isLandscapeCover ? heroHeight + 40.0 : heroHeight + 300.0
+    }
+}
+
+/// 详情页动态取色氛围底（底色 #111215 + 从 48px 封面小图取色的径向光晕）。
+struct LgDetailDynamicAmbientBackground: View {
+    var sampleURL: URL? = nil
+    var fallbackPalette: LgCinemaAmbientPalette? = nil
+
+    @State private var palette: LgCinemaAmbientPalette?
+
+    private var activePalette: LgCinemaAmbientPalette {
+        palette ?? fallbackPalette ?? LgCinemaAmbientPalette(
+            top: Color(hex: 0x1A1E2E),
+            mid: Color(hex: 0x141722),
+            bottom: LgColors.detailDarkMatteBg,
+            glow: Color(hex: 0x3D4C78)
+        )
+    }
+
+    var body: some View {
+        Canvas { context, size in
+            let rect = CGRect(origin: .zero, size: size)
+            let w = size.width
+            let h = size.height
+            let maxDim = max(w, h)
+            let p = activePalette
+
+            // 纯暗哑底色 #111215
+            context.fill(Path(rect), with: .color(LgColors.detailDarkMatteBg))
+
+            // 垂直氛围过渡
+            context.fill(
+                Path(rect),
+                with: .linearGradient(
+                    Gradient(stops: [
+                        .init(color: p.top.opacity(0.92), location: 0.0),
+                        .init(color: p.mid.opacity(0.75), location: 0.42),
+                        .init(color: p.bottom.opacity(0.96), location: 0.78),
+                        .init(color: LgColors.detailDarkMatteBg, location: 1.0),
+                    ]),
+                    startPoint: .zero,
+                    endPoint: CGPoint(x: 0, y: h)
+                )
+            )
+
+            // 左上封面主色径向光晕
+            context.fill(
+                Path(rect),
+                with: .radialGradient(
+                    Gradient(stops: [
+                        .init(color: p.glow.opacity(0.28), location: 0.0),
+                        .init(color: p.glow.opacity(0.10), location: 0.45),
+                        .init(color: .clear, location: 0.82),
+                    ]),
+                    center: CGPoint(x: w * 0.28, y: h * 0.22),
+                    startRadius: 0,
+                    endRadius: maxDim * 0.68
+                )
+            )
+
+            // 右下柔和补光
+            context.fill(
+                Path(rect),
+                with: .radialGradient(
+                    Gradient(stops: [
+                        .init(color: p.glow.opacity(0.14), location: 0.0),
+                        .init(color: .clear, location: 0.75),
+                    ]),
+                    center: CGPoint(x: w * 0.82, y: h * 0.56),
+                    startRadius: 0,
+                    endRadius: maxDim * 0.52
+                )
+            )
+        }
+        .ignoresSafeArea()
+        .task(id: sampleURL) {
+            guard let sampleURL else {
+                palette = nil
+                return
+            }
+            guard let raw = await LgImageCache.shared.loadImage(from: sampleURL), !Task.isCancelled else { return }
+            let extracted = await Task.detached(priority: .utility) {
+                LgCinemaAmbientExtractor.extract(from: raw)
+            }.value
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.35)) {
+                palette = extracted
+            }
+        }
+    }
+}
+
+/// 详情页单层满宽延伸封面背景（1:1 照抄安卓 LgDetailExtendedPosterBackdrop.kt 210-301 行）。
+struct LgDetailExtendedPosterBackdrop: View {
+    let posterURL: URL?
+    let heroHeight: CGFloat
+    var isLandscapeCover: Bool = false
+    var scrollOffsetY: CGFloat = 0
+
+    private var extendedHeight: CGFloat {
+        DetailLayoutPolicy.extendedPosterHeight(heroHeight: heroHeight, isLandscapeCover: isLandscapeCover)
+    }
+
+    var body: some View {
+        let clampedTranslation = -min(max(scrollOffsetY, 0), extendedHeight)
+        ZStack(alignment: .top) {
+            if let posterURL {
+                LgCachedImage(url: posterURL, contentMode: .fill, alignment: .top)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: extendedHeight, alignment: .top)
+                    .clipped()
+                    .mask {
+                        LinearGradient(
+                            stops: isLandscapeCover ? [
+                                .init(color: .black, location: 0.00),
+                                .init(color: .black, location: 0.66),
+                                .init(color: .black.opacity(0.42), location: 0.86),
+                                .init(color: .clear, location: 1.00),
+                            ] : [
+                                .init(color: .black, location: 0.00),
+                                .init(color: .black, location: 0.48),
+                                .init(color: .black.opacity(0.50), location: 0.72),
+                                .init(color: .black.opacity(0.14), location: 0.88),
+                                .init(color: .clear, location: 1.00),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    }
+            }
+
+            // 顶部状态栏轻暗角保护
+            LinearGradient(
+                colors: [Color.black.opacity(0.30), .clear],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 88)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: extendedHeight, alignment: .top)
+        .offset(y: clampedTranslation)
+        .clipped()
+        .ignoresSafeArea(edges: .top)
+    }
+}
