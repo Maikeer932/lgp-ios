@@ -136,6 +136,7 @@ struct PlayerCoreScreen: View {
                             }
                         )
                         .tint(.white)
+                        .accessibilityIdentifier("player_seek_slider")
 
                         Text(TimeTicks.formatSeconds(Int64(controller.durationSeconds)))
                             .lgTextStyle(LgType.caption1, tabularNums: true)
@@ -188,9 +189,10 @@ struct PlayerCoreScreen: View {
                 let hwClean = controller.hwdecCurrent
                     .replacingOccurrences(of: ";", with: " ")
                 let probe = String(
-                    format: "state=%@;pos=%.2f;restart=%d;startup=%.2f;sid=%@;cnSub=%d;dlMB=%.2f;hwdec=%@;err=%@",
+                    format: "state=%@;pos=%.2f;dur=%.2f;restart=%d;startup=%.2f;sid=%@;cnSub=%d;dlMB=%.2f;hwdec=%@;err=%@",
                     controller.probeStateString,
                     controller.positionSeconds,
+                    controller.durationSeconds,
                     controller.playbackRestarted ? 1 : 0,
                     controller.startupElapsedSeconds,
                     controller.activeSubtitleId,

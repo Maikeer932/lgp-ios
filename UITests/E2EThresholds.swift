@@ -17,6 +17,10 @@ enum E2EThresholds {
     static let autoPlayMinAdvanceSec: Double = 5.0
     static let activeMpvAfterExitExpected: Int = 0
 
+    // MARK: - PLAY（模拟器无 GPU 软解上限片子，仅豁免 advanced 判定，其余照常）
+    // 依据：39e87f4 PTRACE: 1920x1080 HEVC 59.94fps, hwdec=no, voDrop 53→79, Simulator 无 GPU
+    static let simSpecLimitedItemIds: Set<String> = ["91616"]
+
     // MARK: - PLAY（手动全套另加的高码率 3 部：94795、93094、92251）
     static let manualHighBitrateItemIds: Set<String> = ["94795", "93094", "92251"]
     static let manualHighBitrateStartupMaxSec: Double = 15.0

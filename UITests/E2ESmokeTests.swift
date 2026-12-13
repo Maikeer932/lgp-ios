@@ -81,6 +81,7 @@ final class E2ESmokeTests: XCTestCase {
     private struct PlayerProbeSnapshot {
         let state: String
         let pos: Double
+        let dur: Double
         let restart: Int
         let startup: Double
         let sid: String
@@ -188,6 +189,7 @@ final class E2ESmokeTests: XCTestCase {
         let raw = (probe.value as? String) ?? probe.label
         var state = "idle"
         var pos = 0.0
+        var dur = 0.0
         var restart = 0
         var startup = 0.0
         var sid = "no"
@@ -201,6 +203,7 @@ final class E2ESmokeTests: XCTestCase {
             switch kv[0] {
             case "state": state = String(kv[1])
             case "pos": pos = Double(kv[1]) ?? 0.0
+            case "dur": dur = Double(kv[1]) ?? 0.0
             case "restart": restart = Int(kv[1]) ?? 0
             case "startup": startup = Double(kv[1]) ?? 0.0
             case "sid": sid = String(kv[1])
@@ -211,7 +214,7 @@ final class E2ESmokeTests: XCTestCase {
             default: break
             }
         }
-        return PlayerProbeSnapshot(state: state, pos: pos, restart: restart, startup: startup, sid: sid, cnSub: cnSub, dlMB: dlMB, hwdec: hwdec, err: err)
+        return PlayerProbeSnapshot(state: state, pos: pos, dur: dur, restart: restart, startup: startup, sid: sid, cnSub: cnSub, dlMB: dlMB, hwdec: hwdec, err: err)
     }
 
     private func launchAndLogin(openDetailItemId: String? = nil) -> XCUIApplication? {
@@ -607,9 +610,87 @@ final class E2ESmokeTests: XCTestCase {
             }
 
             let advanced = max(0, latestSnap.pos - pos0)
+            let isSimSpecLimited = E2EThresholds.simSpecLimitedItemIds.contains(itemId)
             let startupMaxSec = isManualHighBitrate
                 ? E2EThresholds.manualHighBitrateStartupMaxSec
                 : E2EThresholds.autoPlayStartupMaxSec
+
+            // M1-P2：只对 93715 第 1 部在播放完成后做拖动（seek）测试，跳到片长 50% 处
+            if seqIdx == 0 && itemId == "93715" {
+                let dur = latestSnap.dur
+                let targetSec = dur > 0 ? (dur * 0.5) : 0.0
+                let posBeforeSeek = latestSnap.pos
+                var seekMs = -1
+                var advancedAfter = 0.0
+
+                let seekSlider = element(in: app, id: "player_seek_slider")
+                if !seekSlider.exists {
+                    app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                    _ = seekSlider.waitForExistence(timeout: 3)
+                }
+
+                if dur > 20.0 && seekSlider.exists {
+                    let thumbDx = max(0.02, min(0.95, posBeforeSeek / dur))
+                    let dragStart = seekSlider.coordinate(withNormalizedOffset: CGVector(dx: thumbDx, dy: 0.5))
+                    let dragEnd = seekSlider.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                    let seekStart = Date()
+                    dragStart.press(forDuration: 0.1, thenDragTo: dragEnd)
+
+                    var enteredTarget = false
+                    var lastPos = -1.0
+                    var incCount = 0
+                    var seekDonePos = -1.0
+                    let seekDeadline = Date().addingTimeInterval(15.0)
+                    let targetTolerance = max(60.0, dur * 0.12)
+                    while Date() < seekDeadline {
+                        if let snap = readPlayerProbe(app) {
+                            if !enteredTarget {
+                                if abs(snap.pos - targetSec) <= targetTolerance && snap.pos > posBeforeSeek + 20.0 {
+                                    enteredTarget = true
+                                    lastPos = snap.pos
+                                }
+                            } else if snap.pos > lastPos + 0.05 {
+                                incCount += 1
+                                lastPos = snap.pos
+                                if incCount >= 2 {
+                                    seekMs = Int(Date().timeIntervalSince(seekStart) * 1000.0)
+                                    seekDonePos = snap.pos
+                                    break
+                                }
+                            }
+                        }
+                        usleep(250_000)
+                    }
+
+                    if seekMs >= 0 && seekDonePos >= 0 {
+                        let afterDeadline = Date().addingTimeInterval(5.0)
+                        var afterPos = seekDonePos
+                        while Date() < afterDeadline {
+                            if let snap = readPlayerProbe(app) {
+                                afterPos = snap.pos
+                            }
+                            usleep(500_000)
+                        }
+                        advancedAfter = max(0.0, afterPos - seekDonePos)
+                    }
+                }
+
+                NSLog("[E2E] SEEK id=%@ target=%.1f seekMs=%d advancedAfter=%.2f", itemId, targetSec, seekMs, advancedAfter)
+                let prevContinue = continueAfterFailure
+                continueAfterFailure = true
+                XCTAssertGreaterThanOrEqual(seekMs, 0, "[E2E] SEEK 未在超时内稳定恢复推进：target=\(targetSec)")
+                XCTAssertLessThanOrEqual(
+                    seekMs,
+                    E2EThresholds.seekMaxMs,
+                    "[E2E] SEEK 耗时超标：seekMs=\(seekMs) > \(E2EThresholds.seekMaxMs)"
+                )
+                XCTAssertGreaterThanOrEqual(
+                    advancedAfter,
+                    E2EThresholds.seekMinAdvanceAfterSec,
+                    "[E2E] SEEK 跳转后 5 秒推进不足：advancedAfter=\(advancedAfter) < \(E2EThresholds.seekMinAdvanceAfterSec)"
+                )
+                continueAfterFailure = prevContinue
+            }
 
             // 先退出播放页返回详情，拿到完整 PSTAGE 和 activeMpvAfterExit，再统一按 E2EThresholds 判定
             let backBtn = element(in: app, id: "player_back_button")
@@ -635,11 +716,11 @@ final class E2ESmokeTests: XCTestCase {
             let diagAfterExit3s = requireDiagnostics(app, step: "after_exit_3s_\(itemId)_\(seqIdx)")
             flushPlayerDiagLogs(app)
 
-            // 按 E2EThresholds 统一判定（不按片子放宽、不按 hwdec 放宽、不多等）
+            // 按 E2EThresholds 统一判定（仅 simSpecLimitedItemIds 与手动高码率集合豁免 advanced 判定，其余照常）
             var failReason: String? = nil
             if firstSnap.startup > startupMaxSec {
                 failReason = String(format: "startup_too_slow(%.2f>%.1f)", firstSnap.startup, startupMaxSec)
-            } else if !isManualHighBitrate && advanced < E2EThresholds.autoPlayMinAdvanceSec {
+            } else if !isManualHighBitrate && !isSimSpecLimited && advanced < E2EThresholds.autoPlayMinAdvanceSec {
                 failReason = String(format: "pos_advance_too_small(%.2f<%.1f)", advanced, E2EThresholds.autoPlayMinAdvanceSec)
             } else if diagAfterExit3s.activeMpv != E2EThresholds.activeMpvAfterExitExpected {
                 failReason = "active_mpv_leak(\(diagAfterExit3s.activeMpv))"
