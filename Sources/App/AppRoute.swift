@@ -104,7 +104,14 @@ struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let nav = navigationController else { return false }
-            return nav.viewControllers.count > 1
+            return nav.viewControllers.count > 1 && nav.transitionCoordinator == nil
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            otherGestureRecognizer is UIPanGestureRecognizer
         }
     }
 }

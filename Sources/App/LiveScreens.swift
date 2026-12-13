@@ -395,6 +395,7 @@ struct LiveDetailScreen: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var photoViewerIndex: Int? = nil
+    @State private var pushTransitionSettled: Bool = false
 
     var body: some View {
         let item = vm.item
@@ -404,17 +405,21 @@ struct LiveDetailScreen: View {
         let code = DetailPolicies.extractCode(from: rawTitle)
         let displayTitle = DetailPolicies.stripLeadingCode(rawTitle, code: code)
 
+        // M2-C：push 动画进行期间优先复用列表卡片 360px 内存缓存图，避免解码大图阻塞动画；动画落定后切 720px 高清图
+        let posterMaxWidth = pushTransitionSettled ? 720 : 360
         let posterURL: URL? = {
             if let item {
-                return env.apiClient.primaryImageURL(for: item, maxWidth: 720, preferThumb: false)
+                return env.apiClient.primaryImageURL(for: item, maxWidth: posterMaxWidth, preferThumb: false)
             }
             if let preview, let tag = preview.primaryImageTag {
-                return env.apiClient.imageURL(itemId: preview.id, maxWidth: 720, imageType: "Primary", tag: tag)
+                return env.apiClient.imageURL(itemId: preview.id, maxWidth: posterMaxWidth, imageType: "Primary", tag: tag)
             }
             return nil
         }()
 
+        // M2-C：push 动画期间延迟动态取色，动画结束后再计算氛围光晕
         let ambientSampleURL: URL? = {
+            guard pushTransitionSettled else { return nil }
             if let item {
                 return env.apiClient.primaryImageURL(for: item, maxWidth: 180, preferThumb: false)
             }
@@ -512,10 +517,10 @@ struct LiveDetailScreen: View {
                 isFavorite: vm.isFavorite,
                 isPlayed: vm.isPlayed,
                 overview: overview,
-                cast: castList,
-                stills: stillsList,
-                similarItems: similarList,
-                infoTable: infoTable,
+                cast: pushTransitionSettled ? castList : [],
+                stills: pushTransitionSettled ? stillsList : [],
+                similarItems: pushTransitionSettled ? similarList : [],
+                infoTable: pushTransitionSettled ? infoTable : DetailInfoTableUi(),
                 posterURL: posterURL,
                 ambientSampleURL: ambientSampleURL,
                 posterAspectRatio: aspectRatio,
@@ -602,13 +607,23 @@ struct LiveDetailScreen: View {
         }
         .overlay(alignment: .topLeading) {
             if CommandLine.arguments.contains("-e2e-reset") {
-                Text("d")
-                    .font(.system(size: 1))
-                    .opacity(0.01)
-                    .allowsHitTesting(false)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityIdentifier("lg_e2e_detail_item_probe")
-                    .accessibilityValue(vm.itemId)
+                VStack(spacing: 0) {
+                    Text("d")
+                        .font(.system(size: 1))
+                        .opacity(0.01)
+                        .allowsHitTesting(false)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityIdentifier("lg_e2e_detail_item_probe")
+                        .accessibilityValue(vm.itemId)
+                    if vm.item != nil {
+                        Text("r")
+                            .font(.system(size: 1))
+                            .opacity(0.01)
+                            .allowsHitTesting(false)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityIdentifier("lg_e2e_detail_content_ready")
+                    }
+                }
             }
         }
         .onAppear {
@@ -618,7 +633,13 @@ struct LiveDetailScreen: View {
             E2ETraceBuffer.record("detail.disappear(\(vm.itemId))")
         }
         .task(id: vm.itemId) {
-            await vm.ensureLoaded()
+            pushTransitionSettled = false
+            async let loadTask: Void = vm.ensureLoaded()
+            try? await Task.sleep(nanoseconds: 320_000_000)
+            if !Task.isCancelled {
+                pushTransitionSettled = true
+            }
+            await loadTask
         }
         .id(vm.itemId)
         .lgHideNavBarWithSwipeBack()

@@ -510,11 +510,15 @@ final class E2ESmokeTests: XCTestCase {
         targetCard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         let detailPlayBtn = element(in: app, id: "detail_play_button")
         let detailBackdrop = element(in: app, id: "detail_backdrop_layer")
+        let detailContentReady = element(in: app, id: "lg_e2e_detail_content_ready")
         var retriedCardTap = false
+        var tapToFirstFrameMs = -1
+        var tapToContentMs = -1
         let detailDeadline = Date().addingTimeInterval(15)
         while Date() < detailDeadline {
             if detailPlayBtn.exists {
-                Self.measuredDetailOpenMs = Int(Date().timeIntervalSince(detailTapStart) * 1000.0)
+                tapToFirstFrameMs = Int(Date().timeIntervalSince(detailTapStart) * 1000.0)
+                Self.measuredDetailOpenMs = tapToFirstFrameMs
                 break
             }
             if !retriedCardTap && Date().timeIntervalSince(detailTapStart) > 2.5 && categoryRoot.exists {
@@ -522,7 +526,21 @@ final class E2ESmokeTests: XCTestCase {
                 detailTapStart = Date()
                 targetCard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
             }
-            usleep(100_000)
+            usleep(50_000)
+        }
+        if tapToFirstFrameMs >= 0 {
+            let contentDeadline = Date().addingTimeInterval(5)
+            while Date() < contentDeadline {
+                if detailContentReady.exists {
+                    tapToContentMs = Int(Date().timeIntervalSince(detailTapStart) * 1000.0)
+                    break
+                }
+                usleep(50_000)
+            }
+            let hitchProbe = element(in: app, id: "lg_e2e_hitch_probe")
+            let rawHitch = (hitchProbe.exists ? (hitchProbe.value as? String) : nil) ?? ""
+            let top5 = rawHitch.split(separator: ",").suffix(5).joined(separator: ",")
+            NSLog("[E2E] DETAILPUSH tapToFirstFrameMs=%d tapToContentMs=%d hitchTop=%@", tapToFirstFrameMs, tapToContentMs, top5.isEmpty ? "none" : top5)
         }
         if Self.measuredDetailOpenMs < 0 {
             NSLog("[E2E] DETAIL_WAIT_TIMEOUT playExists=%d backdropExists=%d catExists=%d", detailPlayBtn.exists ? 1 : 0, detailBackdrop.exists ? 1 : 0, categoryRoot.exists ? 1 : 0)
