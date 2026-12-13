@@ -361,6 +361,7 @@ final class E2ESmokeTests: XCTestCase {
 
         // 首页有展台+继续观看+媒体库，首个分类行在 LazyVStack 首屏下方：向上滚动直到 home_category_all_button 可点击（最多 4 次）
         let categoryAllBtn = element(in: app, id: "home_category_all_button")
+        let screenHeight = app.frame.height
         for _ in 0..<4 {
             if categoryAllBtn.exists && categoryAllBtn.isHittable {
                 break
