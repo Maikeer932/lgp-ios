@@ -1,0 +1,162 @@
+import SwiftUI
+import UIKit
+
+/// 全局方向锁管理器（主界面永远锁定竖屏，仅在独立全屏播放器弹出期间允许横屏）。
+final class LgOrientationManager {
+    static var allowedOrientations: UIInterfaceOrientationMask = .portrait
+}
+
+/// AppDelegate 适配器：按 `LgOrientationManager.allowedOrientations` 严格控制方向，
+/// 确保弹出/关闭横屏播放器时底层主界面不会旋转重排。
+final class LgAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        LgOrientationManager.allowedOrientations
+    }
+}
+
+/// 独立横屏全屏播放器托管控制器（1:1 对齐安卓独立 PlayerActivity sensorLandscape）。
+final class LandscapePlayerHostingController<Content: View>: UIHostingController<Content> {
+    override init(rootView: Content) {
+        super.init(rootView: rootView)
+        modalPresentationStyle = .fullScreen
+        modalTransitionStyle = .crossDissolve
+    }
+
+    @available(*, unavailable)
+    required init?(coder aDecoder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        .landscape
+    }
+
+    override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation {
+        .landscapeRight
+    }
+
+    override var shouldAutorotate: Bool {
+        true
+    }
+
+    override var prefersStatusBarHidden: Bool {
+        true
+    }
+
+    override var prefersHomeIndicatorAutoHidden: Bool {
+        true
+    }
+}
+
+/// 通过 UIViewController.present(.fullScreen) 独立弹出横屏播放器，
+/// 底层 SwiftUI NavigationStack 始终保持竖屏不重排。
+struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
+    @ObservedObject var env: AppEnvironment
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(env: env)
+    }
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        let anchor = UIViewController()
+        anchor.view.backgroundColor = .clear
+        anchor.view.isUserInteractionEnabled = false
+        return anchor
+    }
+
+    func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
+        context.coordinator.sync(request: env.presentedPlayback, from: uiViewController)
+    }
+
+    @MainActor
+    final class Coordinator {
+        private weak var env: AppEnvironment?
+        private var presentedRequestId: UUID? = nil
+        private weak var presentedVC: UIViewController? = nil
+        private var isDismissing: Bool = false
+
+        init(env: AppEnvironment) {
+            self.env = env
+        }
+
+        func sync(request: PlaybackLaunchRequest?, from anchor: UIViewController) {
+            if let request {
+                if presentedRequestId == request.id, presentedVC != nil {
+                    return
+                }
+                if let existing = presentedVC, !isDismissing {
+                    isDismissing = true
+                    existing.dismiss(animated: false) { [weak self] in
+                        self?.isDismissing = false
+                        self?.presentedVC = nil
+                        self?.presentedRequestId = nil
+                        self?.present(request: request, from: anchor)
+                    }
+                    return
+                }
+                present(request: request, from: anchor)
+            } else {
+                dismissIfNeeded(from: anchor)
+            }
+        }
+
+        private func present(request: PlaybackLaunchRequest, from anchor: UIViewController) {
+            guard let env else { return }
+            guard let host = topMostViewController(startingFrom: anchor) else { return }
+            if host.presentedViewController != nil { return }
+
+            presentedRequestId = request.id
+            LgOrientationManager.allowedOrientations = .landscape
+
+            let playerView = PlayerCoreScreen(
+                apiClient: env.apiClient,
+                sessionStore: env.sessionStore,
+                itemId: request.itemId,
+                title: request.title,
+                resumeTicks: request.resumeTicks,
+                onBack: { [weak env] lastPositionSeconds in
+                    env?.dismissPlayer(itemId: request.itemId, lastPositionSeconds: lastPositionSeconds)
+                }
+            )
+            let vc = LandscapePlayerHostingController(rootView: playerView)
+            vc.view.backgroundColor = .black
+            presentedVC = vc
+
+            host.present(vc, animated: true) {
+                if #available(iOS 16.0, *) {
+                    vc.setNeedsUpdateOfSupportedInterfaceOrientations()
+                }
+            }
+        }
+
+        private func dismissIfNeeded(from anchor: UIViewController) {
+            guard let vc = presentedVC, !isDismissing else {
+                LgOrientationManager.allowedOrientations = .portrait
+                return
+            }
+            isDismissing = true
+            LgOrientationManager.allowedOrientations = .portrait
+            let presenter = vc.presentingViewController ?? anchor
+            vc.dismiss(animated: true) { [weak self] in
+                self?.isDismissing = false
+                self?.presentedVC = nil
+                self?.presentedRequestId = nil
+                if #available(iOS 16.0, *) {
+                    presenter.setNeedsUpdateOfSupportedInterfaceOrientations()
+                }
+            }
+        }
+
+        private func topMostViewController(startingFrom vc: UIViewController) -> UIViewController? {
+            var current: UIViewController? = vc.view.window?.rootViewController ?? vc
+            while let presented = current?.presentedViewController {
+                if presented.isBeingDismissed { break }
+                current = presented
+            }
+            return current
+        }
+    }
+}

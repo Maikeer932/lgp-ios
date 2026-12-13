@@ -356,7 +356,7 @@ extension View {
         fill: Color = LgLiquidGlassDefaults.clearFill,
         rim: CGFloat = 1.0,
         style: LgLiquidGlassStyle = .glass,
-        useMaterial: Bool = true,
+        useMaterial: Bool = false,
         enabled: Bool = true,
         interactionScale: CGFloat = LgLiquidGlassDefaults.interactionScale,
         stretch: CGFloat = LgLiquidGlassDefaults.stretch,

@@ -190,6 +190,7 @@ struct CategoryScreen: View {
                 }
             }
         }
+        .accessibilityIdentifier("category_screen_root")
         .preferredColorScheme(.dark)
     }
 }

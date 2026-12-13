@@ -4,7 +4,7 @@ import UIKit
 /// T6 播放页（libmpv 横屏全屏直连核心；T7 将替换为完整液态玻璃控件与全部手势）。
 struct PlayerCoreScreen: View {
     @StateObject private var controller: MpvPlayerController
-    var onBack: () -> Void
+    var onBack: (_ lastPositionSeconds: Double) -> Void
 
     @State private var showOverlay: Bool = true
     @State private var draggingProgress: Double? = nil
@@ -15,7 +15,7 @@ struct PlayerCoreScreen: View {
         itemId: String,
         title: String,
         resumeTicks: Int64 = 0,
-        onBack: @escaping () -> Void
+        onBack: @escaping (_ lastPositionSeconds: Double) -> Void
     ) {
         _controller = StateObject(
             wrappedValue: MpvPlayerController(
@@ -156,24 +156,14 @@ struct PlayerCoreScreen: View {
             }
         }
         .statusBarHidden(true)
-        .lgHideNavBarWithSwipeBack()
-        .onAppear {
-            requestOrientation(.landscape)
-        }
         .onDisappear {
             controller.shutdown()
-            requestOrientation(.portrait)
         }
     }
 
     private func exitPlayer() {
+        let lastPos = controller.positionSeconds
         controller.shutdown()
-        requestOrientation(.portrait)
-        onBack()
-    }
-
-    private func requestOrientation(_ mask: UIInterfaceOrientationMask) {
-        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+        onBack(lastPos)
     }
 }

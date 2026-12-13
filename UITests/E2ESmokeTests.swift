@@ -59,12 +59,20 @@ final class E2ESmokeTests: XCTestCase {
         app.descendants(matching: .any)[id].firstMatch
     }
 
+    // 跨用例记录导航打开耗时，最终在播放用例汇总打印单行 [E2E] NAV
+    private static var measuredDetailOpenMs: Int = -1
+
     private struct DiagnosticsSnapshot {
         let total: Int
         let max1m: Int
         let latestDistinct: Int
         let latestMaxPerParent: Int
         let activeMpv: Int
+        let hitches: Int
+        let worstMs: Int
+        let frames: Int
+        let catCount: Int
+        let catPath: String
         let path: String
     }
 
@@ -82,7 +90,7 @@ final class E2ESmokeTests: XCTestCase {
         let probe = element(in: app, id: "lg_e2e_diag_probe")
         guard probe.waitForExistence(timeout: 8) else {
             XCTFail("[E2E] 无法读取请求计数探针（步骤：\(step)）")
-            return DiagnosticsSnapshot(total: -1, max1m: -1, latestDistinct: -1, latestMaxPerParent: -1, activeMpv: -1, path: "probe_missing")
+            return DiagnosticsSnapshot(total: -1, max1m: -1, latestDistinct: -1, latestMaxPerParent: -1, activeMpv: -1, hitches: 0, worstMs: 0, frames: 0, catCount: -1, catPath: "none", path: "probe_missing")
         }
         let raw = (probe.value as? String) ?? probe.label
         var total = -1
@@ -90,6 +98,11 @@ final class E2ESmokeTests: XCTestCase {
         var latestDistinct = -1
         var latestMaxPerParent = -1
         var activeMpv = -1
+        var hitches = 0
+        var worstMs = 0
+        var frames = 0
+        var catCount = -1
+        var catPath = "none"
         var worstPath = ""
         for part in raw.split(separator: ";") {
             let kv = part.split(separator: "=", maxSplits: 1)
@@ -100,6 +113,11 @@ final class E2ESmokeTests: XCTestCase {
             case "latestDistinct": latestDistinct = Int(kv[1]) ?? -1
             case "latestMaxPerParent": latestMaxPerParent = Int(kv[1]) ?? -1
             case "activeMpv": activeMpv = Int(kv[1]) ?? -1
+            case "hitches": hitches = Int(kv[1]) ?? 0
+            case "worstMs": worstMs = Int(kv[1]) ?? 0
+            case "frames": frames = Int(kv[1]) ?? 0
+            case "catCount": catCount = Int(kv[1]) ?? -1
+            case "catPath": catPath = String(kv[1])
             case "path": worstPath = String(kv[1])
             default: break
             }
@@ -113,6 +131,11 @@ final class E2ESmokeTests: XCTestCase {
             latestDistinct: latestDistinct,
             latestMaxPerParent: latestMaxPerParent,
             activeMpv: activeMpv,
+            hitches: hitches,
+            worstMs: worstMs,
+            frames: frames,
+            catCount: catCount,
+            catPath: catPath,
             path: worstPath
         )
     }
@@ -250,28 +273,77 @@ final class E2ESmokeTests: XCTestCase {
         XCTAssertGreaterThan(coldCount, 0, "[E2E] 首页加载后 API 请求数应大于 0")
         XCTAssertLessThanOrEqual(coldCount, 8, "[E2E] 冷启动到首页首屏请求数超标：cold=\(coldCount) > 8")
 
-        // 点进分类「全部」入口（若被底部导航栏遮挡先轻滑避开）
+        // 10.3 滚动流畅度采样：首页上下各快速滑 3 次（仅记录不设门槛）
+        let diagBeforeScroll = requireDiagnostics(app, step: "before_scroll")
+        for _ in 0..<3 {
+            app.swipeUp(velocity: .fast)
+            app.swipeDown(velocity: .fast)
+        }
+
+        // 点进分类「全部」入口：确保按钮在底栏上方安全区再点击（避开底部 130pt 导航栏）
         let categoryAllBtn = element(in: app, id: "home_category_all_button")
         guard categoryAllBtn.waitForExistence(timeout: 12) else {
             XCTFail("[E2E] 首页未找到分类「全部」入口 (home_category_all_button)")
             return
         }
-        if !categoryAllBtn.isHittable {
-            app.swipeUp()
-            sleep(1)
+        let screenHeight = app.frame.height
+        for _ in 0..<4 {
+            let f = categoryAllBtn.frame
+            if categoryAllBtn.isHittable && f.minY > 90 && f.maxY < screenHeight - 135 {
+                break
+            }
+            if f.maxY >= screenHeight - 135 {
+                let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
+                let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+                start.press(forDuration: 0.02, thenDragTo: end)
+            } else {
+                let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+                let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
+                start.press(forDuration: 0.02, thenDragTo: end)
+            }
+            usleep(350_000)
         }
         categoryAllBtn.tap()
-        sleep(2)
+
+        let categoryRoot = element(in: app, id: "category_screen_root")
+        if !categoryRoot.waitForExistence(timeout: 8) {
+            // 若首次点击被手势或底栏吞掉，再重试一次点中心
+            if categoryAllBtn.exists {
+                categoryAllBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            }
+            _ = categoryRoot.waitForExistence(timeout: 8)
+        }
 
         let firstCard = app.descendants(matching: .any)
             .matching(NSPredicate(format: "identifier BEGINSWITH 'category_item_'"))
             .firstMatch
         guard firstCard.waitForExistence(timeout: 25) else {
-            XCTFail("[E2E] 分类页未加载出 category_item_ 卡片")
+            let diagFail = requireDiagnostics(app, step: "category_fail")
+            NSLog("[E2E] CATEGORY_FAIL entered=%d catPath=%@ catCount=%d total=%d", categoryRoot.exists ? 1 : 0, diagFail.catPath, diagFail.catCount, diagFail.total)
+            XCTFail("[E2E] 分类页未加载出 category_item_ 卡片 (entered=\(categoryRoot.exists), catPath=\(diagFail.catPath), catCount=\(diagFail.catCount))")
             return
         }
+
+        // 分类页快速滑 3 次并输出 [E2E] SCROLL
+        for _ in 0..<3 {
+            app.swipeUp(velocity: .fast)
+        }
+        for _ in 0..<3 {
+            app.swipeDown(velocity: .fast)
+        }
+        let diagAfterScroll = requireDiagnostics(app, step: "after_scroll")
+        let scrollHitches = max(0, diagAfterScroll.hitches - diagBeforeScroll.hitches)
+        let scrollFrames = max(0, diagAfterScroll.frames - diagBeforeScroll.frames)
+        NSLog("[E2E] SCROLL hitches=%d worstMs=%d frames=%d", scrollHitches, diagAfterScroll.worstMs, scrollFrames)
+
+        // 11.4 记录从点击卡片到详情页探针出现的时间
+        let detailTapStart = Date()
         firstCard.tap()
-        sleep(2)
+        let detailPlayBtn = element(in: app, id: "detail_play_button")
+        if detailPlayBtn.waitForExistence(timeout: 15) {
+            Self.measuredDetailOpenMs = Int(Date().timeIntervalSince(detailTapStart) * 1000.0)
+        }
+        sleep(1)
 
         let diagDetail = requireDiagnostics(app, step: "detail")
         detailCount = diagDetail.total
@@ -345,6 +417,7 @@ final class E2ESmokeTests: XCTestCase {
             }
 
             let diagBeforePlay = requireDiagnostics(app, step: "detail_\(itemId)")
+            let playerOpenStart = Date()
             playBtn.tap()
 
             // 等待播放页探针出现并在 30 秒内 restart=1
@@ -354,6 +427,7 @@ final class E2ESmokeTests: XCTestCase {
                 XCTFail("[E2E] PLAY id=\(itemId) 未找到播放器探针 (lg_e2e_player_probe)")
                 return
             }
+            let playerOpenMs = Int(Date().timeIntervalSince(playerOpenStart) * 1000.0)
 
             var startedSnap: PlayerProbeSnapshot? = nil
             let waitDeadline = Date().addingTimeInterval(30)
@@ -425,11 +499,17 @@ final class E2ESmokeTests: XCTestCase {
                 app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
                 _ = backBtn.waitForExistence(timeout: 3)
             }
+            let playerCloseStart = Date()
             if backBtn.exists {
                 backBtn.tap()
             } else {
                 app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5))
                     .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)))
+            }
+            _ = playBtn.waitForExistence(timeout: 10)
+            let playerCloseMs = Int(Date().timeIntervalSince(playerCloseStart) * 1000.0)
+            if itemId == itemIds.first {
+                NSLog("[E2E] NAV detailOpenMs=%d playerOpenMs=%d playerCloseMs=%d", Self.measuredDetailOpenMs, playerOpenMs, playerCloseMs)
             }
             // 退出播放页 3 秒后断言存活 mpv 实例数为 0
             sleep(3)

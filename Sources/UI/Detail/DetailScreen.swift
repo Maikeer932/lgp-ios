@@ -46,6 +46,75 @@ struct DetailInfoTableUi: Equatable {
     var isEmpty: Bool { pairs.isEmpty && fullRows.isEmpty }
 }
 
+/// 详情页头图区域类型标签策略（照抄安卓 DetailScreen.kt 1053-1060 行：最多显示前 4 个）。
+enum DetailHeroGenrePolicy {
+    static let maxVisibleCount = 4
+
+    static func visibleGenres(_ genres: [String]) -> [String] {
+        Array(genres.prefix(maxVisibleCount))
+    }
+}
+
+/// iOS 16 原生居中流式布局（用于详情页类型标签自动换行，避免单行挤成竖条）。
+struct LgCenteredFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 8
+    var verticalSpacing: CGFloat = 6
+
+    struct Row {
+        var indices: [Int] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    private func computeRows(maxWidth: CGFloat, subviews: Subviews) -> [Row] {
+        let limit = maxWidth.isFinite && maxWidth > 0 ? maxWidth : UIScreen.main.bounds.width
+        var rows: [Row] = []
+        var current = Row()
+        for (idx, subview) in subviews.enumerated() {
+            let size = subview.sizeThatFits(ProposedViewSize(width: limit, height: nil))
+            let addedWidth = current.indices.isEmpty ? size.width : (horizontalSpacing + size.width)
+            if !current.indices.isEmpty && current.width + addedWidth > limit {
+                rows.append(current)
+                current = Row(indices: [idx], width: size.width, height: size.height)
+            } else {
+                current.indices.append(idx)
+                current.width += addedWidth
+                current.height = max(current.height, size.height)
+            }
+        }
+        if !current.indices.isEmpty {
+            rows.append(current)
+        }
+        return rows
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? UIScreen.main.bounds.width
+        let rows = computeRows(maxWidth: maxWidth, subviews: subviews)
+        let totalHeight = rows.enumerated().reduce(CGFloat(0)) { acc, pair in
+            acc + pair.element.height + (pair.offset > 0 ? verticalSpacing : 0)
+        }
+        let maxRowWidth = rows.map(\.width).max() ?? 0
+        return CGSize(width: min(maxWidth, maxRowWidth), height: totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let rows = computeRows(maxWidth: bounds.width, subviews: subviews)
+        var y = bounds.minY
+        for row in rows {
+            var x = bounds.minX + max(0, (bounds.width - row.width) / 2)
+            for idx in row.indices {
+                let subview = subviews[idx]
+                let size = subview.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+                let itemY = y + (row.height - size.height) / 2
+                subview.place(at: CGPoint(x: x, y: itemY), proposal: ProposedViewSize(size))
+                x += size.width + horizontalSpacing
+            }
+            y += row.height + verticalSpacing
+        }
+    }
+}
+
 /// 详情页主内容（1:1 照抄安卓 DetailScreen.kt & §4.7，对应 03_detail_* 与 03b_detail_minimal）。
 struct DetailScreenContent: View {
     let title: String
@@ -55,6 +124,7 @@ struct DetailScreenContent: View {
     var duration: String? = nil
     var techSummary: String? = nil
     var communityRating: Double? = nil
+    var criticRating: Double? = nil
     var genres: [String] = []
     var playButtonText: String = "播放"
     var progressFraction: CGFloat = 0
@@ -83,9 +153,11 @@ struct DetailScreenContent: View {
     var onCastClick: (DetailCastUi) -> Void = { _ in }
     var onStillClick: (Int) -> Void = { _ in }
     var onSimilarClick: (DetailSimilarUi) -> Void = { _ in }
+    var onCopyCode: ((String) -> Void)? = nil
 
     @State private var overviewExpanded = false
     @State private var showMoreSheet = false
+    @State private var scrollOffsetY: CGFloat = 0
 
     private var metaLine2: String {
         var parts: [String] = []
@@ -111,13 +183,27 @@ struct DetailScreenContent: View {
                 LgDetailExtendedPosterBackdrop(
                     posterURL: posterURL,
                     heroHeight: heroHeight,
-                    isLandscapeCover: isLandscapeHero
+                    isLandscapeCover: isLandscapeHero,
+                    width: screen.width,
+                    scrollOffsetY: scrollOffsetY
                 )
             }
 
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 0) {
+                        // 追踪滚动顶部偏移：上滑时背景跟着上移，顶部下拉回弹时 minY > 0 -> scrolled = 0 背景不动
+                        Color.clear
+                            .frame(height: 0)
+                            .background(
+                                GeometryReader { geo in
+                                    Color.clear.preference(
+                                        key: LgScrollOffsetPreferenceKey.self,
+                                        value: geo.frame(in: .named("detailScrollSpace")).minY
+                                    )
+                                }
+                            )
+
                         // 头图占位 + 标题 + 信息行 + 播放胶囊 + 操作行
                         heroAndHeaderSection(heroHeight: heroHeight)
                             .id("hero")
@@ -162,7 +248,15 @@ struct DetailScreenContent: View {
                                 .id("info")
                         }
                     }
+                    .frame(width: screen.width, alignment: .leading)
                     .padding(.bottom, 48)
+                }
+                .coordinateSpace(name: "detailScrollSpace")
+                .onPreferenceChange(LgScrollOffsetPreferenceKey.self) { minY in
+                    let scrolled = max(0, -minY)
+                    if abs(scrolled - scrollOffsetY) >= 0.5 {
+                        scrollOffsetY = scrolled
+                    }
                 }
                 .onAppear {
                     if let anchor = initialScrollAnchor {
@@ -267,15 +361,27 @@ struct DetailScreenContent: View {
                     .padding(.bottom, 10)
             }
 
-            // 第 1 行：评分 + 番号小框
-            if communityRating != nil || (code?.isEmpty == false) {
+            // 第 1 行：星级评分 + 番茄影评率 + 番号小框（三项均无时不显示）
+            let hasStar = (communityRating ?? 0) > 0
+            let hasCritic = (criticRating ?? 0) > 0
+            let hasCode = !(code?.isEmpty ?? true)
+            if hasStar || hasCritic || hasCode {
                 HStack(spacing: 12) {
                     if let rating = communityRating, rating > 0 {
                         HStack(spacing: 4) {
-                            Image(systemName: "star.fill")
-                                .font(.system(size: 12))
+                            Text("★")
+                                .lgTextStyle(LgType.footnote)
                                 .foregroundColor(LgColors.ratingStarCoral)
                             Text(String(format: "%.1f", rating))
+                                .lgTextStyle(LgType.footnote.withWeight(.semibold), tabularNums: true)
+                                .foregroundColor(Color.white.opacity(0.92))
+                        }
+                    }
+                    if let critic = criticRating, critic > 0 {
+                        HStack(spacing: 4) {
+                            Text("🍅")
+                                .lgTextStyle(LgType.caption1)
+                            Text("\(Int(critic.rounded()))%")
                                 .lgTextStyle(LgType.footnote.withWeight(.semibold), tabularNums: true)
                                 .foregroundColor(Color.white.opacity(0.92))
                         }
@@ -283,13 +389,22 @@ struct DetailScreenContent: View {
                     if let code, !code.isEmpty {
                         Text(code)
                             .lgTextStyle(LgType.caption1.withWeight(.medium), tabularNums: true)
-                            .foregroundColor(Color.white.opacity(0.92))
+                            .foregroundColor(Color.white.opacity(0.90))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .overlay {
                                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                                     .strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8)
                             }
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                copyCodeToClipboard(code)
+                            }
+                            .simultaneousGesture(
+                                LongPressGesture(minimumDuration: 0.4).onEnded { _ in
+                                    copyCodeToClipboard(code)
+                                }
+                            )
                     }
                 }
                 .padding(.bottom, 8)
@@ -305,13 +420,15 @@ struct DetailScreenContent: View {
                     .padding(.bottom, 10)
             }
 
-            // 第 3 行：类型胶囊
-            if !genres.isEmpty {
-                HStack(spacing: 8) {
-                    ForEach(genres, id: \.self) { g in
+            // 第 3 行：类型胶囊（最多前 4 个 + 自动居中换行）
+            let visibleGenres = DetailHeroGenrePolicy.visibleGenres(genres)
+            if !visibleGenres.isEmpty {
+                LgCenteredFlowLayout(horizontalSpacing: 8, verticalSpacing: 6) {
+                    ForEach(visibleGenres, id: \.self) { g in
                         Text(g)
                             .lgTextStyle(LgType.caption1.withWeight(.medium))
                             .foregroundColor(Color.white.opacity(0.94))
+                            .lineLimit(1)
                             .padding(.horizontal, 11)
                             .padding(.vertical, 4)
                             .background(Color.white.opacity(0.11))
@@ -382,6 +499,12 @@ struct DetailScreenContent: View {
             .padding(.horizontal, 36)
             .padding(.top, 10)
         }
+    }
+
+    private func copyCodeToClipboard(_ code: String) {
+        UIPasteboard.general.string = code
+        LgHaptics.perform(.tick)
+        onCopyCode?(code)
     }
 
     private func actionPill(title: String, systemImage: String, activeColor: Color?, action: @escaping () -> Void) -> some View {

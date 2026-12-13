@@ -3,6 +3,7 @@ import SwiftUI
 
 @main
 struct LiuguangPlayerApp: App {
+    @UIApplicationDelegateAdaptor(LgAppDelegate.self) private var appDelegate
     private let snapshotScene: SnapshotScene?
     private let isSnapshotTour: Bool
     @StateObject private var appEnv: AppEnvironment

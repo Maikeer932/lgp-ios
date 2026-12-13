@@ -27,6 +27,8 @@ enum SnapshotScene: String, CaseIterable {
     case playerSubtitleSheet = "19_player_subtitle_sheet"
     case watchPartyOverlay = "20_watch_party_overlay"
     case updateDialogAndStates = "21_update_dialog_and_states"
+    case serverEdit = "22_server_edit"
+    case serverIconPicker = "23_server_icon_picker"
     case components = "components"
 }
 
@@ -57,47 +59,102 @@ enum SnapshotRouter {
         LgBottomBarItem(id: "settings", label: "设置", outlineSystemName: "gearshape", filledSystemName: "gearshape.fill"),
     ]
 
-    private static let sampleResume: [HomeResumeCardUi] = [
-        HomeResumeCardUi(id: "r1", title: "海边来信", subtitle: "流光剧情", remainingLabel: "剩余 38 分钟", progressFraction: 0.62, placeholderColor: Color(hex: 0x2F3A48)),
-        HomeResumeCardUi(id: "r2", title: "示例番剧 第 5 集", subtitle: "流光动画", remainingLabel: "剩余 18 分钟", progressFraction: 0.35, placeholderColor: Color(hex: 0x3A3042)),
-    ]
-
-    private static let sampleLibraries: [HomeLibraryCardUi] = [
-        HomeLibraryCardUi(id: "l1", name: "流光剧情", collectionType: "movies", placeholderColor: Color(hex: 0x2B3441)),
-        HomeLibraryCardUi(id: "l2", name: "流光剧情 4K", collectionType: "movies", placeholderColor: Color(hex: 0x3A2F2C)),
-        HomeLibraryCardUi(id: "l3", name: "演员合集", collectionType: "boxsets", placeholderColor: Color(hex: 0x3D2C33)),
-        HomeLibraryCardUi(id: "l4", name: "流光动画", collectionType: "tvshows", placeholderColor: Color(hex: 0x2D3A33)),
-    ]
-
-    private static let sampleHomeRows: [HomeCategoryRowUi] = [
-        HomeCategoryRowUi(
-            viewId: "l1",
-            viewName: "流光剧情",
-            items: [
-                HomePosterCardUi(id: "p1", title: "城市夜色", year: "2024", badge: "4K", placeholderColor: Color(hex: 0x33323B)),
-                HomePosterCardUi(id: "p2", title: "午后的车站", year: "2023", badge: nil, placeholderColor: Color(hex: 0x2A3B3D)),
-                HomePosterCardUi(id: "p3", title: "雨季", year: "2024", badge: "中字", placeholderColor: Color(hex: 0x41382B)),
-                HomePosterCardUi(id: "p4", title: "旧照片", year: "2022", badge: nil, placeholderColor: Color(hex: 0x2E3340)),
-            ]
-        ),
-    ]
-
-    private static let sampleDetailCast: [DetailCastUi] = [
-        DetailCastUi(id: "dir1", name: "キョウセイ", role: "导演", isDirector: true, placeholderColor: Color(hex: 0x2F3A48)),
-        DetailCastUi(id: "a1", name: "星野遥", role: "演员", placeholderColor: Color(hex: 0x3A3042)),
-        DetailCastUi(id: "a2", name: "森下凛", role: "演员", placeholderColor: Color(hex: 0x2D3A33)),
-        DetailCastUi(id: "a3", name: "白石枫", role: "演员", placeholderColor: Color(hex: 0x41382B)),
-    ]
-
-    private static let sampleDetailStills: [DetailStillUi] = (1...7).map { idx in
-        DetailStillUi(index: idx, placeholderColor: LgColors.placeholderTones[(idx - 1) % LgColors.placeholderTones.count])
+    private static func fixtureURL(_ name: String) -> URL? {
+        if let url = Bundle.main.url(forResource: name, withExtension: "png", subdirectory: "SnapshotFixtures") {
+            return url
+        }
+        return Bundle.main.url(forResource: name, withExtension: "png")
     }
 
-    private static let sampleDetailSimilar: [DetailSimilarUi] = [
-        DetailSimilarUi(id: "s1", title: "午后的车站", year: "2023", rating: "8.4", placeholderColor: Color(hex: 0x2A3B3D)),
-        DetailSimilarUi(id: "s2", title: "旧照片", year: "2022", rating: "8.1", placeholderColor: Color(hex: 0x2E3340)),
-        DetailSimilarUi(id: "s3", title: "雨季来信", year: "2024", rating: "8.6", placeholderColor: Color(hex: 0x3D2C33)),
+    private static var portraitFixture: URL? { fixtureURL("fixture_portrait_1000x1500") }
+    private static var landscapeFixture: URL? { fixtureURL("fixture_landscape_1920x1080") }
+    private static var ultrawideFixture: URL? { fixtureURL("fixture_ultrawide_2560x1080") }
+    private static var avatarFixture: URL? { fixtureURL("fixture_avatar_400x400") }
+    private static var iconAFixture: URL? { fixtureURL("fixture_icon_a") }
+    private static var iconBFixture: URL? { fixtureURL("fixture_icon_b") }
+
+    private static let extremeTitle80Chars = "海边来信：在夏末潮汐声与老车站灯塔之间跨越十年的长信物语以及无数个静谧夜晚的回忆记录与重逢时刻的完整典藏版导演剪辑特别篇第四章终曲序章特别纪念版"
+    private static let extremeGenres11: [String] = [
+        "剧情", "恋爱", "单体作品", "高清画质", "经典收藏",
+        "夏末物语", "海边小镇", "长篇叙事", "导演剪辑", "双语字幕", "年度精选"
     ]
+    private static let extremeOverview400Chars = String(
+        repeating: "海边小镇的一封旧信牵出跨越十年的约定，夏末潮汐声里重逢的两人重新翻开尘封日记，在老车站、海堤与灯塔之间逐步找回失落的记忆与温度。",
+        count: 6
+    )
+
+    private static var sampleShowcase: [HomeShowcaseItemUi] {
+        [
+            HomeShowcaseItemUi(id: "sc1", title: "海边来信", subtitle: "2024 · 4K HDR", badge: "流光剧情", imageURL: portraitFixture, placeholderColor: Color(hex: 0x2F3A48)),
+            HomeShowcaseItemUi(id: "sc2", title: "午后的车站", subtitle: "2023 · 剧情精选", badge: "流光剧情", imageURL: landscapeFixture, placeholderColor: Color(hex: 0x2A3B3D)),
+            HomeShowcaseItemUi(id: "sc3", title: "雨季来信", subtitle: "2024 · 导演剪辑", badge: "流光剧情 4K", imageURL: portraitFixture, placeholderColor: Color(hex: 0x3D2C33)),
+        ]
+    }
+
+    private static var sampleResume: [HomeResumeCardUi] {
+        [
+            HomeResumeCardUi(id: "r1", title: "海边来信", subtitle: "流光剧情", remainingLabel: "剩余 38 分钟", progressFraction: 0.62, imageURL: landscapeFixture, placeholderColor: Color(hex: 0x2F3A48)),
+            HomeResumeCardUi(id: "r2", title: "示例番剧 第 5 集", subtitle: "流光动画", remainingLabel: "剩余 18 分钟", progressFraction: 0.35, imageURL: ultrawideFixture, placeholderColor: Color(hex: 0x3A3042)),
+        ]
+    }
+
+    private static var sampleLibraries: [HomeLibraryCardUi] {
+        [
+            HomeLibraryCardUi(id: "l1", name: "流光剧情", collectionType: "movies", imageURL: landscapeFixture, placeholderColor: Color(hex: 0x2B3441)),
+            HomeLibraryCardUi(id: "l2", name: "流光剧情 4K", collectionType: "movies", imageURL: ultrawideFixture, placeholderColor: Color(hex: 0x3A2F2C)),
+            HomeLibraryCardUi(id: "l3", name: "演员合集", collectionType: "boxsets", imageURL: landscapeFixture, placeholderColor: Color(hex: 0x3D2C33)),
+            HomeLibraryCardUi(id: "l4", name: "流光动画", collectionType: "tvshows", imageURL: landscapeFixture, placeholderColor: Color(hex: 0x2D3A33)),
+        ]
+    }
+
+    private static var sampleHomeRows: [HomeCategoryRowUi] {
+        [
+            HomeCategoryRowUi(
+                viewId: "l1",
+                viewName: "流光剧情",
+                items: [
+                    HomePosterCardUi(id: "p1", title: "城市夜色", year: "2024", badge: "4K", imageURL: portraitFixture, placeholderColor: Color(hex: 0x33323B)),
+                    HomePosterCardUi(id: "p2", title: "午后的车站", year: "2023", badge: nil, imageURL: portraitFixture, placeholderColor: Color(hex: 0x2A3B3D)),
+                    HomePosterCardUi(id: "p3", title: "雨季", year: "2024", badge: "中字", imageURL: portraitFixture, placeholderColor: Color(hex: 0x41382B)),
+                    HomePosterCardUi(id: "p4", title: "旧照片", year: "2022", badge: nil, imageURL: portraitFixture, placeholderColor: Color(hex: 0x2E3340)),
+                ]
+            ),
+        ]
+    }
+
+    private static var sampleDetailCast: [DetailCastUi] {
+        let names = ["キョウセイ", "星野遥", "森下凛", "白石枫", "秋山葵", "月见汐", "早川音", "松井芽", "高桥凛", "藤原咲", "神谷铃", "朝仓晴"]
+        return names.enumerated().map { idx, name in
+            DetailCastUi(
+                id: idx == 0 ? "dir1" : "a\(idx)",
+                name: name,
+                role: idx == 0 ? "导演" : "演员",
+                isDirector: idx == 0,
+                imageURL: avatarFixture,
+                placeholderColor: LgColors.placeholderTones[idx % LgColors.placeholderTones.count]
+            )
+        }
+    }
+
+    private static var sampleDetailStills: [DetailStillUi] {
+        (1...7).map { idx in
+            let url = (idx % 2 == 0) ? ultrawideFixture : landscapeFixture
+            return DetailStillUi(
+                index: idx,
+                thumbURL: url,
+                fullURL: url,
+                placeholderColor: LgColors.placeholderTones[(idx - 1) % LgColors.placeholderTones.count]
+            )
+        }
+    }
+
+    private static var sampleDetailSimilar: [DetailSimilarUi] {
+        [
+            DetailSimilarUi(id: "s1", title: "午后的车站", year: "2023", rating: "8.4", imageURL: portraitFixture, placeholderColor: Color(hex: 0x2A3B3D)),
+            DetailSimilarUi(id: "s2", title: "旧照片", year: "2022", rating: "8.1", imageURL: portraitFixture, placeholderColor: Color(hex: 0x2E3340)),
+            DetailSimilarUi(id: "s3", title: "雨季来信", year: "2024", rating: "8.6", imageURL: portraitFixture, placeholderColor: Color(hex: 0x3D2C33)),
+        ]
+    }
 
     private static let sampleDetailInfoTable = DetailInfoTableUi(
         pairs: [
@@ -141,6 +198,9 @@ enum SnapshotRouter {
                     serverName: "流光画廊",
                     serverInitial: "流",
                     serverAvatarColor: LgColors.galleryAvatar,
+                    showcaseItems: sampleShowcase,
+                    isShowcaseActive: false,
+                    countsText: HomeLibraryCountFormatter.format(movieCount: 9967, seriesCount: 1234),
                     resumeItems: sampleResume,
                     libraries: sampleLibraries,
                     categoryRows: sampleHomeRows
@@ -148,10 +208,10 @@ enum SnapshotRouter {
                 LgBottomBar(
                     items: galleryTabs,
                     selectedId: "home",
-                    onSelect: { _ in }
+                    onSelect: { _ in },
+                    onSearchClick: {}
                 )
             }
-            .ignoresSafeArea(edges: .bottom)
             .environment(\.lgDecorativeMotionOverride, false)
         case .homeLandscapeRow:
             ZStack {
@@ -165,8 +225,8 @@ enum SnapshotRouter {
                             viewId: "land",
                             viewName: "流光横版",
                             items: [
-                                HomePosterCardUi(id: "h1", title: "横版作品 A", year: "", badge: "4K", placeholderColor: Color(hex: 0x2F3A48)),
-                                HomePosterCardUi(id: "h2", title: "横版作品 B", year: "", badge: nil, placeholderColor: Color(hex: 0x2F3A48)),
+                                HomePosterCardUi(id: "h1", title: "横版作品 A", year: "", badge: "4K", imageURL: landscapeFixture, placeholderColor: Color(hex: 0x2F3A48)),
+                                HomePosterCardUi(id: "h2", title: "横版作品 B", year: "", badge: nil, imageURL: ultrawideFixture, placeholderColor: Color(hex: 0x2F3A48)),
                             ],
                             isLandscape: true
                         ),
@@ -174,9 +234,9 @@ enum SnapshotRouter {
                             viewId: "port",
                             viewName: "流光竖版",
                             items: [
-                                HomePosterCardUi(id: "v1", title: "竖版作品 A", year: "2024", badge: nil, placeholderColor: Color(hex: 0x3A3042)),
-                                HomePosterCardUi(id: "v2", title: "竖版作品 B", year: "2024", badge: nil, placeholderColor: Color(hex: 0x3A3042)),
-                                HomePosterCardUi(id: "v3", title: "竖版作品 C", year: "2024", badge: nil, placeholderColor: Color(hex: 0x3A3042)),
+                                HomePosterCardUi(id: "v1", title: "竖版作品 A", year: "2024", badge: nil, imageURL: portraitFixture, placeholderColor: Color(hex: 0x3A3042)),
+                                HomePosterCardUi(id: "v2", title: "竖版作品 B", year: "2024", badge: nil, imageURL: portraitFixture, placeholderColor: Color(hex: 0x3A3042)),
+                                HomePosterCardUi(id: "v3", title: "竖版作品 C", year: "2024", badge: nil, imageURL: portraitFixture, placeholderColor: Color(hex: 0x3A3042)),
                             ],
                             isLandscape: false
                         ),
@@ -186,43 +246,50 @@ enum SnapshotRouter {
             .environment(\.lgDecorativeMotionOverride, false)
         case .detailHero:
             DetailScreenContent(
-                title: "海边来信",
-                logoSpacedTitle: "海 边 来 信",
+                title: extremeTitle80Chars,
                 code: "SSIS-888",
                 date: "2024-06-15",
                 duration: "1 小时 52 分钟",
                 techSummary: "4K  HEVC  23.4 Mbps",
                 communityRating: 8.8,
-                genres: ["剧情", "恋爱", "单体作品"],
+                criticRating: 89,
+                genres: extremeGenres11,
                 playButtonText: "播放  00:24:59",
                 progressFraction: 0.36,
                 showWatchTogether: true,
                 isFavorite: true,
-                overview: "海边小镇的一封旧信牵出跨越十年的约定，夏末潮汐声里重逢的两人重新翻开尘封日记。",
+                overview: extremeOverview400Chars,
                 cast: sampleDetailCast,
                 stills: sampleDetailStills,
                 similarItems: sampleDetailSimilar,
-                infoTable: sampleDetailInfoTable
+                infoTable: sampleDetailInfoTable,
+                posterURL: ultrawideFixture,
+                ambientSampleURL: ultrawideFixture,
+                posterAspectRatio: 2560.0 / 1080.0
             )
             .environment(\.lgDecorativeMotionOverride, false)
         case .detailHeroNoLogo:
             DetailScreenContent(
-                title: "海边来信",
+                title: extremeTitle80Chars,
                 code: "SSIS-888",
                 date: "2024-06-15",
                 duration: "1 小时 52 分钟",
                 techSummary: "4K  HEVC  23.4 Mbps",
                 communityRating: 8.8,
-                genres: ["剧情", "恋爱", "单体作品"],
+                criticRating: 89,
+                genres: extremeGenres11,
                 playButtonText: "播放  00:24:59",
                 progressFraction: 0.36,
                 showWatchTogether: true,
                 isFavorite: true,
-                overview: "海边小镇的一封旧信牵出跨越十年的约定，夏末潮汐声里重逢的两人重新翻开尘封日记。",
+                overview: extremeOverview400Chars,
                 cast: sampleDetailCast,
                 stills: sampleDetailStills,
                 similarItems: sampleDetailSimilar,
-                infoTable: sampleDetailInfoTable
+                infoTable: sampleDetailInfoTable,
+                posterURL: portraitFixture,
+                ambientSampleURL: portraitFixture,
+                posterAspectRatio: 1000.0 / 1500.0
             )
             .environment(\.lgDecorativeMotionOverride, false)
         case .detailMid:
@@ -233,16 +300,19 @@ enum SnapshotRouter {
                 duration: "1 小时 52 分钟",
                 techSummary: "4K  HEVC  23.4 Mbps",
                 communityRating: 8.8,
-                genres: ["剧情", "恋爱"],
+                criticRating: 89,
+                genres: extremeGenres11,
                 playButtonText: "播放  00:24:59",
                 progressFraction: 0.36,
                 showWatchTogether: true,
                 isFavorite: true,
-                overview: "海边小镇的一封旧信牵出跨越十年的约定，夏末潮汐声里重逢的两人重新翻开尘封日记，在老车站与灯塔之间找回失落的记忆与温度。",
+                overview: extremeOverview400Chars,
                 cast: sampleDetailCast,
                 stills: sampleDetailStills,
                 similarItems: sampleDetailSimilar,
                 infoTable: sampleDetailInfoTable,
+                posterURL: portraitFixture,
+                ambientSampleURL: portraitFixture,
                 initialScrollAnchor: "overview"
             )
             .environment(\.lgDecorativeMotionOverride, false)
@@ -254,38 +324,44 @@ enum SnapshotRouter {
                 duration: "1 小时 52 分钟",
                 techSummary: "4K  HEVC  23.4 Mbps",
                 communityRating: 8.8,
+                criticRating: 89,
                 genres: ["剧情", "恋爱"],
                 playButtonText: "播放  00:24:59",
                 progressFraction: 0.36,
                 showWatchTogether: true,
                 isFavorite: true,
-                overview: "海边小镇的一封旧信牵出跨越十年的约定。",
+                overview: extremeOverview400Chars,
                 cast: sampleDetailCast,
                 stills: sampleDetailStills,
                 similarItems: sampleDetailSimilar,
                 infoTable: sampleDetailInfoTable,
+                posterURL: portraitFixture,
+                ambientSampleURL: portraitFixture,
                 initialScrollAnchor: "similar"
             )
             .environment(\.lgDecorativeMotionOverride, false)
         case .detailScrolled:
             DetailScreenContent(
-                title: "海边来信",
-                logoSpacedTitle: "海 边 来 信",
+                title: extremeTitle80Chars,
                 code: "SSIS-888",
                 date: "2024-06-15",
                 duration: "1 小时 52 分钟",
                 techSummary: "4K  HEVC  23.4 Mbps",
                 communityRating: 8.8,
-                genres: ["剧情", "恋爱"],
+                criticRating: 89,
+                genres: extremeGenres11,
                 playButtonText: "播放  00:24:59",
                 progressFraction: 0.36,
                 showWatchTogether: true,
                 isFavorite: true,
-                overview: "海边小镇的一封旧信牵出跨越十年的约定。",
+                overview: extremeOverview400Chars,
                 cast: sampleDetailCast,
                 stills: sampleDetailStills,
                 similarItems: sampleDetailSimilar,
                 infoTable: sampleDetailInfoTable,
+                posterURL: ultrawideFixture,
+                ambientSampleURL: ultrawideFixture,
+                posterAspectRatio: 2560.0 / 1080.0,
                 initialScrollAnchor: "cast"
             )
             .environment(\.lgDecorativeMotionOverride, false)
@@ -312,9 +388,12 @@ enum SnapshotRouter {
                         numberText: "\(idx)",
                         isCurrent: idx == 5,
                         isWatched: idx < 5,
-                        progressFraction: idx == 5 ? 0.45 : 0
+                        progressFraction: idx == 5 ? 0.45 : 0,
+                        imageURL: landscapeFixture
                     )
-                }
+                },
+                posterURL: portraitFixture,
+                ambientSampleURL: portraitFixture
             )
             .environment(\.lgDecorativeMotionOverride, false)
         case .photoViewer:
@@ -331,8 +410,8 @@ enum SnapshotRouter {
                     libraries: sampleLibraries,
                     categoryRows: sampleHomeRows
                 )
-                LgColors.modalScrim.ignoresSafeArea()
-                ServerSwitchSheetContent(
+                ServerSwitchSheetOverlay(
+                    isPresented: .constant(true),
                     servers: [
                         ServerSheetItemUi(
                             id: "gallery",
@@ -340,7 +419,8 @@ enum SnapshotRouter {
                             subtitle: "主线路 · 已连接",
                             avatarLetter: "流",
                             isGallery: true,
-                            isSelected: true
+                            isSelected: true,
+                            iconUrl: iconAFixture?.absoluteString
                         ),
                         ServerSheetItemUi(
                             id: "home",
@@ -348,12 +428,66 @@ enum SnapshotRouter {
                             subtitle: "2 条线路 · 最快 86 ms",
                             avatarLetter: "E",
                             isGallery: false,
-                            isSelected: false
+                            isSelected: false,
+                            iconUrl: iconBFixture?.absoluteString
                         ),
                     ]
                 )
             }
-            .ignoresSafeArea(edges: .bottom)
+            .environment(\.lgDecorativeMotionOverride, false)
+        case .serverEdit:
+            ZStack {
+                LgAmbientBackdrop(preset: .settings)
+                LgBottomSheet(
+                    isPresented: .constant(true),
+                    title: "编辑服务器",
+                    initialDetent: .full
+                ) {
+                    ServerEditSheetContent(
+                        serverName: "家庭影音服",
+                        initialRemark: "客厅 NAS",
+                        initialUrls: ["https://nas.example.local:8096", "https://backup.example.local:8096"],
+                        initialLockedIndex: 0,
+                        initialUsername: "viewer01",
+                        isGallery: false,
+                        isActiveServer: false,
+                        initialIconUrl: iconAFixture?.absoluteString
+                    )
+                }
+            }
+            .environment(\.lgDecorativeMotionOverride, false)
+        case .serverIconPicker:
+            let iconA = iconAFixture?.absoluteString ?? ""
+            let iconB = iconBFixture?.absoluteString ?? ""
+            let demoPacks = [
+                ServerIconPackSource(
+                    url: "https://example.invalid/demo-pack.json",
+                    name: "示例图标库",
+                    icons: [
+                        ServerIconItem(name: "影院 A", url: iconA),
+                        ServerIconItem(name: "画廊 B", url: iconB),
+                        ServerIconItem(name: "客厅 NAS", url: iconA + "#1"),
+                        ServerIconItem(name: "书房服", url: iconB + "#2"),
+                        ServerIconItem(name: "4K 专线", url: iconA + "#3"),
+                        ServerIconItem(name: "剧集库", url: iconB + "#4"),
+                        ServerIconItem(name: "备用服", url: iconA + "#5"),
+                        ServerIconItem(name: "离线库", url: iconB + "#6"),
+                    ]
+                )
+            ]
+            ZStack {
+                LgAmbientBackdrop(preset: .settings)
+                LgBottomSheet(
+                    isPresented: .constant(true),
+                    title: "选择服务器图标",
+                    initialDetent: .full
+                ) {
+                    ServerIconPickerSheetContent(
+                        currentIconUrl: iconA,
+                        previewPacks: demoPacks
+                    )
+                }
+            }
             .environment(\.lgDecorativeMotionOverride, false)
         case .allLibraries:
             AllLibrariesScreen(libraries: sampleLibraries)

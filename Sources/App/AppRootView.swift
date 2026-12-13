@@ -1,3 +1,4 @@
+import QuartzCore
 import SwiftUI
 
 /// 真实应用根视图（替代 BlankRootView：NavigationStack + 三 tab 保活 + 底部胶囊导航栏 + 服务器切换弹层 + 全局顶部横幅）。
@@ -22,6 +23,7 @@ struct AppRootView: View {
                 E2EDiagnosticsProbeView(env: env)
             }
         }
+        .background(PlayerFullScreenPresenter(env: env))
         .preferredColorScheme(.dark)
     }
 
@@ -72,37 +74,32 @@ struct AppRootView: View {
                 }
             )
 
-            // 切换服务器底部弹层
-            LgBottomSheet(
+            // 切换服务器底部弹层（单层 LgBottomSheet 外壳 + ServerSwitchSheetContent）
+            ServerSwitchSheetOverlay(
                 isPresented: $env.showServerSwitchSheet,
-                title: "切换服务器",
-                initialDetent: .half
-            ) {
-                let sheetItems: [ServerSheetItemUi] = env.sessionStore.servers.map { s in
+                servers: env.sessionStore.servers.map { s in
                     ServerSheetItemUi(
                         id: s.id,
                         name: s.displayName,
                         subtitle: s.hasValidSession ? "\(s.username) · \(s.activeUrl)" : s.activeUrl,
                         avatarLetter: String(s.displayName.prefix(1)).uppercased(),
                         isGallery: s.isGallery,
-                        isSelected: s.id == env.activeServer?.id
+                        isSelected: s.id == env.activeServer?.id,
+                        iconUrl: s.iconUrl
                     )
+                },
+                onSelect: { picked in
+                    env.switchServer(to: picked.id)
+                },
+                onManage: {
+                    env.showServerSwitchSheet = false
+                    env.navPath.append(.manageServers)
+                },
+                onAddServer: {
+                    env.showServerSwitchSheet = false
+                    env.navPath.append(.addServer)
                 }
-                ServerSwitchSheetContent(
-                    servers: sheetItems,
-                    onSelect: { picked in
-                        env.switchServer(to: picked.id)
-                    },
-                    onManage: {
-                        env.showServerSwitchSheet = false
-                        env.navPath.append(.manageServers)
-                    },
-                    onAddServer: {
-                        env.showServerSwitchSheet = false
-                        env.navPath.append(.addServer)
-                    }
-                )
-            }
+            )
         }
     }
 
@@ -134,6 +131,13 @@ struct AppRootView: View {
         case .manageServers:
             ServerManageScreen(
                 sessionStore: env.sessionStore,
+                apiClient: env.apiClient,
+                onSwitchServer: { serverId in
+                    env.switchServer(to: serverId)
+                },
+                onBanner: { msg, tone in
+                    env.bannerState.show(msg, tone: tone)
+                },
                 onAddServer: {
                     env.navPath.append(.addServer)
                 },
@@ -178,24 +182,82 @@ struct AppRootView: View {
                 env: env,
                 vm: env.personViewModel(personId: personId, name: name)
             )
-
-        case let .playerPlaceholder(itemId, title, resumeTicks, _):
-            PlayerCoreScreen(
-                apiClient: env.apiClient,
-                sessionStore: env.sessionStore,
-                itemId: itemId,
-                title: title,
-                resumeTicks: resumeTicks,
-                onBack: { env.pop() }
-            )
         }
     }
 }
 
-/// 仅在 -e2e-reset 下挂载的只读请求计数探针，供 E2ESmokeTests 在任意页面读取实时请求数。
+/// 仅在 E2E 模式下记录最近一次分类页请求的路径模板与返回条数（不含任何片名）。
+enum E2ECategoryDiagTracker {
+    private static let lock = NSLock()
+    private static var lastPathTemplate: String = "none"
+    private static var lastItemCount: Int = -1
+
+    static func record(pathTemplate: String, count: Int) {
+        lock.lock()
+        lastPathTemplate = pathTemplate
+        lastItemCount = count
+        lock.unlock()
+    }
+
+    static func snapshot() -> (path: String, count: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (lastPathTemplate, lastItemCount)
+    }
+}
+
+/// 仅在 -e2e-reset 下启用的 CADisplayLink 掉帧统计器（相邻两帧间隔 > 1.5x 标称帧时长计为 1 次卡顿）。
+final class E2EFrameHitchMonitor: ObservableObject {
+    private var displayLink: CADisplayLink?
+    private var lastTimestamp: CFTimeInterval = 0
+    private var totalFrames: Int = 0
+    private var hitchCount: Int = 0
+    private var worstFrameMs: Double = 0
+
+    func start() {
+        guard displayLink == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(step(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    func stop() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    func snapshot() -> (hitches: Int, worstMs: Int, frames: Int) {
+        (hitchCount, Int(worstFrameMs.rounded()), totalFrames)
+    }
+
+    @objc private func step(_ link: CADisplayLink) {
+        let now = link.timestamp
+        if lastTimestamp > 0 {
+            let dt = now - lastTimestamp
+            let nominal = link.targetTimestamp > now ? (link.targetTimestamp - now) : (1.0 / 60.0)
+            let safeNominal = max(nominal, 1.0 / 120.0)
+            let dtMs = dt * 1000.0
+            totalFrames += 1
+            if dtMs > worstFrameMs {
+                worstFrameMs = dtMs
+            }
+            if dt > safeNominal * 1.5 {
+                hitchCount += 1
+            }
+        }
+        lastTimestamp = now
+    }
+
+    deinit {
+        displayLink?.invalidate()
+    }
+}
+
+/// 仅在 -e2e-reset 下挂载的只读请求计数探针，供 E2ESmokeTests 在任意页面读取实时请求数与掉帧统计。
 private struct E2EDiagnosticsProbeView: View {
     @ObservedObject var env: AppEnvironment
-    @State private var probeValue: String = "total=0;max1m=0;latestDistinct=0;latestMaxPerParent=0;activeMpv=0;path="
+    @StateObject private var hitchMonitor = E2EFrameHitchMonitor()
+    @State private var probeValue: String = "total=0;max1m=0;latestDistinct=0;latestMaxPerParent=0;activeMpv=0;hitches=0;worstMs=0;frames=0;catCount=-1;catPath=none;path="
 
     private func refreshProbe() {
         let sid = env.apiClient.activeServerId()
@@ -203,7 +265,9 @@ private struct E2EDiagnosticsProbeView: View {
         let worst = env.requestCounter.maxRequestsInOneMinute(serverId: sid)
         let latest = env.requestCounter.latestParentIdStats(serverId: sid)
         let activeMpv = MpvLifecycleTracker.activeCount
-        probeValue = "total=\(total);max1m=\(worst.count);latestDistinct=\(latest.distinctCount);latestMaxPerParent=\(latest.maxPerParent);activeMpv=\(activeMpv);path=\(worst.path)"
+        let frameStats = hitchMonitor.snapshot()
+        let cat = E2ECategoryDiagTracker.snapshot()
+        probeValue = "total=\(total);max1m=\(worst.count);latestDistinct=\(latest.distinctCount);latestMaxPerParent=\(latest.maxPerParent);activeMpv=\(activeMpv);hitches=\(frameStats.hitches);worstMs=\(frameStats.worstMs);frames=\(frameStats.frames);catCount=\(cat.count);catPath=\(cat.path);path=\(worst.path)"
     }
 
     var body: some View {
@@ -214,7 +278,13 @@ private struct E2EDiagnosticsProbeView: View {
             .accessibilityElement(children: .ignore)
             .accessibilityIdentifier("lg_e2e_diag_probe")
             .accessibilityValue(probeValue)
-            .onAppear { refreshProbe() }
+            .onAppear {
+                hitchMonitor.start()
+                refreshProbe()
+            }
+            .onDisappear {
+                hitchMonitor.stop()
+            }
             .task {
                 while !Task.isCancelled {
                     refreshProbe()

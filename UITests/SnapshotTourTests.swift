@@ -29,6 +29,8 @@ final class SnapshotTourTests: XCTestCase {
         "19_player_subtitle_sheet",
         "20_watch_party_overlay",
         "21_update_dialog_and_states",
+        "22_server_edit",
+        "23_server_icon_picker",
         "components",
     ]
 
@@ -53,6 +55,7 @@ final class SnapshotTourTests: XCTestCase {
         let dirURL = URL(fileURLWithPath: shotDirPath, isDirectory: true)
         try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
 
+        let tourStart = Date()
         var app = launchTour(startIndex: 0)
         var failedScenes: [String] = []
 
@@ -102,6 +105,8 @@ final class SnapshotTourTests: XCTestCase {
         }
 
         app.terminate()
+        let totalElapsed = Date().timeIntervalSince(tourStart)
+        NSLog("[SHOT] TOTAL count=%d failed=%d elapsed=%.1fs", Self.allScenes.count, failedScenes.count, totalElapsed)
         XCTAssertTrue(failedScenes.isEmpty, "[SHOT] 以下场景截图失败：\(failedScenes.joined(separator: ", "))")
     }
 }

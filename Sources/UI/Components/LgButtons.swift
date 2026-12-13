@@ -39,7 +39,7 @@ struct LgLiquidGlassIconButton: View {
     var iconTint: Color = .white
     var enabled: Bool = true
     var darkScrim: Bool = false
-    var useMaterial: Bool = true
+    var useMaterial: Bool = false
     let action: () -> Void
 
     var body: some View {
@@ -63,7 +63,7 @@ struct LgPrimaryButton: View {
     var systemImage: String? = nil
     var enabled: Bool = true
     var cornerRadius: CGFloat = 26
-    var useMaterial: Bool = true
+    var useMaterial: Bool = false
     var fullWidth: Bool = true
     let action: () -> Void
 
@@ -98,7 +98,7 @@ struct LgSecondaryButton: View {
     var systemImage: String? = nil
     var enabled: Bool = true
     var cornerRadius: CGFloat = 26
-    var useMaterial: Bool = true
+    var useMaterial: Bool = false
     var fullWidth: Bool = true
     let action: () -> Void
 
@@ -132,7 +132,7 @@ struct LgTextButton: View {
     let title: String
     var enabled: Bool = true
     var destructive: Bool = false
-    var useMaterial: Bool = true
+    var useMaterial: Bool = false
     let action: () -> Void
 
     private var contentColor: Color {

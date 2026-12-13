@@ -1,4 +1,24 @@
 import SwiftUI
+import UIKit
+
+enum LgBottomBarMetrics {
+    static var safeAreaBottom: CGFloat {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let keyWindow = scenes.flatMap(\.windows).first(where: { $0.isKeyWindow }) ?? scenes.first?.windows.first
+        return keyWindow?.safeAreaInsets.bottom ?? 0
+    }
+
+    /// 导航栏离屏幕最底边的距离（照安卓：手势条机型 safeAreaBottom + 14 ≈ 48pt；Home 键机型 24pt）。
+    static var barBottomDistance: CGFloat {
+        let safe = safeAreaBottom
+        return safe > 0 ? (safe + 14) : 24
+    }
+
+    /// 首页底部滚动留白：导航栏高 60 + 离底距离 + 16。
+    static var homeContentBottomPadding: CGFloat {
+        60 + barBottomDistance + 16
+    }
+}
 
 struct LgBottomBarItem: Identifiable, Equatable {
     let id: String
@@ -32,8 +52,10 @@ struct LgBottomBar: View {
             EmptyView()
         } else {
             let scrimBase = warmTint ? LgColors.navScrimWarm : LgColors.navScrimCool
+            let safeBottom = LgBottomBarMetrics.safeAreaBottom
+            let barBottom = LgBottomBarMetrics.barBottomDistance
             ZStack(alignment: .bottom) {
-                // 底部 130pt 渐暗
+                // 底部 130pt + 底部安全区渐暗，铺到屏幕最底，不出现硬边截断
                 LinearGradient(
                     stops: [
                         .init(color: scrimBase.opacity(0), location: 0.0),
@@ -43,7 +65,7 @@ struct LgBottomBar: View {
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(height: 130)
+                .frame(height: 130 + safeBottom)
                 .allowsHitTesting(false)
 
                 HStack(spacing: 12) {
@@ -64,9 +86,10 @@ struct LgBottomBar: View {
                     }
                 }
                 .padding(.horizontal, onSearchClick != nil ? 18 : 32)
-                .padding(.bottom, 24)
+                .padding(.bottom, barBottom)
             }
             .frame(maxWidth: .infinity)
+            .ignoresSafeArea(edges: .bottom)
         }
     }
 

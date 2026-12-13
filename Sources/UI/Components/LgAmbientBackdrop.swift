@@ -433,11 +433,20 @@ struct LgDetailDynamicAmbientBackground: View {
     }
 }
 
+/// 滚动内容顶部 Y 偏移 PreferenceKey（用于详情页 / 番剧页跟踪已上滑距离，下拉回弹时保持背景固定）。
+struct LgScrollOffsetPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
 /// 详情页单层满宽延伸封面背景（1:1 照抄安卓 LgDetailExtendedPosterBackdrop.kt 210-301 行）。
 struct LgDetailExtendedPosterBackdrop: View {
     let posterURL: URL?
     let heroHeight: CGFloat
     var isLandscapeCover: Bool = false
+    var width: CGFloat = UIScreen.main.bounds.width
     var scrollOffsetY: CGFloat = 0
 
     private var extendedHeight: CGFloat {
@@ -448,9 +457,11 @@ struct LgDetailExtendedPosterBackdrop: View {
         let clampedTranslation = -min(max(scrollOffsetY, 0), extendedHeight)
         ZStack(alignment: .top) {
             if let posterURL {
-                LgCachedImage(url: posterURL, contentMode: .fill, alignment: .top)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: extendedHeight, alignment: .top)
+                Color.clear
+                    .frame(width: width, height: extendedHeight)
+                    .overlay {
+                        LgCachedImage(url: posterURL, contentMode: .fill, alignment: .top, placeholderColor: .clear)
+                    }
                     .clipped()
                     .mask {
                         LinearGradient(
@@ -478,12 +489,12 @@ struct LgDetailExtendedPosterBackdrop: View {
                 startPoint: .top,
                 endPoint: .bottom
             )
-            .frame(height: 88)
+            .frame(width: width, height: 88)
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: extendedHeight, alignment: .top)
+        .frame(width: width, height: extendedHeight, alignment: .top)
         .offset(y: clampedTranslation)
         .clipped()
+        .allowsHitTesting(false)
         .ignoresSafeArea(edges: .top)
     }
 }

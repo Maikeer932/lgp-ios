@@ -102,14 +102,16 @@ final class MpvPlayerController: ObservableObject {
     }
 
     func attachLayerAndStart(_ layer: CAMetalLayer) {
-        guard attachedLayer == nil else { return }
+        guard attachedLayer == nil, !isShuttingDown else { return }
         attachedLayer = layer
         startupBeginTime = ProcessInfo.processInfo.systemUptime
         configureAudioSession()
-        initMpvIfNeeded(layer: layer)
-        Task {
-            await startPlayback(forceFresh: false, reason: .startPlayback)
-        }
+
+        // 主线程仅取 CAMetalLayer 指针与轻量配置，mpv_create + 40+ 参数 + mpv_initialize 全部放后台队列，避免冻住主线程
+        let wid = Int64(Int(bitPattern: Unmanaged.passUnretained(layer).toOpaque()))
+        let decodeMode = sessionStore.decodeMode
+        let caPath = Bundle.main.path(forResource: "cacert", ofType: "pem")
+        initMpvAsyncAndRunLoop(wid: wid, decodeMode: decodeMode, caPath: caPath)
     }
 
     func retry() {
@@ -337,91 +339,104 @@ final class MpvPlayerController: ObservableObject {
         }
     }
 
-    // MARK: - libmpv 初始化与事件循环（§6.3）
+    // MARK: - libmpv 后台初始化与事件循环（§6.3 & 问题 11.2）
 
-    private func initMpvIfNeeded(layer: CAMetalLayer) {
-        guard mpv == nil else { return }
-        guard let handle = mpv_create() else {
-            isLoading = false
-            errorMessage = "播放器内核初始化失败"
-            return
-        }
-        MpvLifecycleTracker.increment()
-
-        // §6.3 通用性能与缓存参数
-        mpv_set_option_string(handle, "profile", "fast")
-        mpv_set_option_string(handle, "scale", "bilinear")
-        mpv_set_option_string(handle, "dscale", "bilinear")
-        mpv_set_option_string(handle, "cscale", "bilinear")
-        mpv_set_option_string(handle, "deband", "no")
-        mpv_set_option_string(handle, "interpolation", "no")
-        mpv_set_option_string(handle, "video-sync", "audio")
-        mpv_set_option_string(handle, "framedrop", "vo")
-        mpv_set_option_string(handle, "vd-lavc-dr", "yes")
-
-        mpv_set_option_string(handle, "demuxer-readahead-secs", "5")
-        mpv_set_option_string(handle, "demuxer-lavf-probesize", "2097152")
-        mpv_set_option_string(handle, "demuxer-lavf-analyzeduration", "1.5")
-        mpv_set_option_string(handle, "cache-pause-initial", "no")
-        mpv_set_option_string(handle, "cache", "yes")
-        mpv_set_option_string(handle, "cache-on-disk", "no")
-        mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
-        mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
-
-        mpv_set_option_string(handle, "network-timeout", "20")
-        mpv_set_option_string(handle, "tls-verify", "yes")
-        if let caPath = Bundle.main.path(forResource: "cacert", ofType: "pem") {
-            mpv_set_option_string(handle, "tls-ca-file", caPath)
-        }
-        mpv_set_option_string(handle, "audio-pitch-correction", "yes")
-
-        mpv_set_option_string(handle, "sub-auto", "no")
-        mpv_set_option_string(handle, "sub-font", "PingFang SC")
-        mpv_set_option_string(handle, "sub-scale-with-window", "yes")
-        mpv_set_option_string(handle, "sub-back-color", "#00000000")
-        mpv_set_option_string(handle, "keep-open", "yes")
-        mpv_set_option_string(handle, "save-position-on-quit", "no")
-
-        // iOS Metal / MoltenVK；模拟器用软解 hwdec=no，真机照常用 videotoolbox
-        var wid = Int64(Int(bitPattern: Unmanaged.passUnretained(layer).toOpaque()))
-        mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &wid)
-        mpv_set_option_string(handle, "vo", "gpu-next")
-        mpv_set_option_string(handle, "gpu-api", "vulkan")
-        mpv_set_option_string(handle, "gpu-context", "moltenvk")
-        #if targetEnvironment(simulator)
-        let hwdec = "no"
-        #else
-        let hwdec = (sessionStore.decodeMode == .software) ? "no" : "videotoolbox"
-        #endif
-        mpv_set_option_string(handle, "hwdec", hwdec)
-        mpv_set_option_string(handle, "hwdec-codecs", "all")
-
-        mpv_request_log_messages(handle, "warn")
-
-        let initStatus = mpv_initialize(handle)
-        if initStatus < 0 {
-            mpv_terminate_destroy(handle)
-            MpvLifecycleTracker.decrement()
-            isLoading = false
-            errorMessage = "播放器内核启动失败 (\(initStatus))"
-            return
-        }
-
-        mpv = handle
-
-        mpv_observe_property(handle, 1, "time-pos", MPV_FORMAT_DOUBLE)
-        mpv_observe_property(handle, 2, "duration", MPV_FORMAT_DOUBLE)
-        mpv_observe_property(handle, 3, "pause", MPV_FORMAT_FLAG)
-        mpv_observe_property(handle, 4, "paused-for-cache", MPV_FORMAT_FLAG)
-        mpv_observe_property(handle, 5, "track-list/count", MPV_FORMAT_INT64)
-        mpv_observe_property(handle, 6, "video-params/w", MPV_FORMAT_INT64)
-        mpv_observe_property(handle, 7, "video-params/h", MPV_FORMAT_INT64)
-
-        startEventLoop(handle: handle)
-    }
-
-    private func startEventLoop(handle: OpaquePointer) {
+    private func initMpvAsyncAndRunLoop(wid: Int64, decodeMode: DecodeModeOption, caPath: String?) {
         mpvQueue.async { [weak self] in
+            guard let self else { return }
+            guard let handle = mpv_create() else {
+                Task { @MainActor [weak self] in
+                    self?.isLoading = false
+                    self?.errorMessage = "播放器内核初始化失败"
+                }
+                return
+            }
+            MpvLifecycleTracker.increment()
+
+            // §6.3 通用性能与缓存参数
+            mpv_set_option_string(handle, "profile", "fast")
+            mpv_set_option_string(handle, "scale", "bilinear")
+            mpv_set_option_string(handle, "dscale", "bilinear")
+            mpv_set_option_string(handle, "cscale", "bilinear")
+            mpv_set_option_string(handle, "deband", "no")
+            mpv_set_option_string(handle, "interpolation", "no")
+            mpv_set_option_string(handle, "video-sync", "audio")
+            mpv_set_option_string(handle, "framedrop", "vo")
+            mpv_set_option_string(handle, "vd-lavc-dr", "yes")
+
+            mpv_set_option_string(handle, "demuxer-readahead-secs", "5")
+            mpv_set_option_string(handle, "demuxer-lavf-probesize", "2097152")
+            mpv_set_option_string(handle, "demuxer-lavf-analyzeduration", "1.5")
+            mpv_set_option_string(handle, "cache-pause-initial", "no")
+            mpv_set_option_string(handle, "cache", "yes")
+            mpv_set_option_string(handle, "cache-on-disk", "no")
+            mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
+            mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
+
+            mpv_set_option_string(handle, "network-timeout", "20")
+            mpv_set_option_string(handle, "tls-verify", "yes")
+            if let caPath {
+                mpv_set_option_string(handle, "tls-ca-file", caPath)
+            }
+            mpv_set_option_string(handle, "audio-pitch-correction", "yes")
+
+            mpv_set_option_string(handle, "sub-auto", "no")
+            mpv_set_option_string(handle, "sub-font", "PingFang SC")
+            mpv_set_option_string(handle, "sub-scale-with-window", "yes")
+            mpv_set_option_string(handle, "sub-back-color", "#00000000")
+            mpv_set_option_string(handle, "keep-open", "yes")
+            mpv_set_option_string(handle, "save-position-on-quit", "no")
+
+            // iOS Metal / MoltenVK；模拟器用软解 hwdec=no，真机照常用 videotoolbox
+            var widVal = wid
+            mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &widVal)
+            mpv_set_option_string(handle, "vo", "gpu-next")
+            mpv_set_option_string(handle, "gpu-api", "vulkan")
+            mpv_set_option_string(handle, "gpu-context", "moltenvk")
+            #if targetEnvironment(simulator)
+            let hwdec = "no"
+            #else
+            let hwdec = (decodeMode == .software) ? "no" : "videotoolbox"
+            #endif
+            mpv_set_option_string(handle, "hwdec", hwdec)
+            mpv_set_option_string(handle, "hwdec-codecs", "all")
+
+            mpv_request_log_messages(handle, "warn")
+
+            let initStatus = mpv_initialize(handle)
+            if initStatus < 0 {
+                mpv_terminate_destroy(handle)
+                MpvLifecycleTracker.decrement()
+                Task { @MainActor [weak self] in
+                    self?.isLoading = false
+                    self?.errorMessage = "播放器内核启动失败 (\(initStatus))"
+                }
+                return
+            }
+
+            mpv_observe_property(handle, 1, "time-pos", MPV_FORMAT_DOUBLE)
+            mpv_observe_property(handle, 2, "duration", MPV_FORMAT_DOUBLE)
+            mpv_observe_property(handle, 3, "pause", MPV_FORMAT_FLAG)
+            mpv_observe_property(handle, 4, "paused-for-cache", MPV_FORMAT_FLAG)
+            mpv_observe_property(handle, 5, "track-list/count", MPV_FORMAT_INT64)
+            mpv_observe_property(handle, 6, "video-params/w", MPV_FORMAT_INT64)
+            mpv_observe_property(handle, 7, "video-params/h", MPV_FORMAT_INT64)
+
+            // 切回主线程挂载 handle 并开始起播；若用户在初始化期间已退出则直接发 quit 销毁
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    Self.sendQuitCommand(to: handle)
+                    return
+                }
+                if self.isShuttingDown {
+                    Self.sendQuitCommand(to: handle)
+                    return
+                }
+                self.mpv = handle
+                await self.startPlayback(forceFresh: false, reason: .startPlayback)
+            }
+
+            // 当前 mpvQueue 线程直接进入事件循环，收到 MPV_EVENT_SHUTDOWN 后退出并就地销毁
             var lastTimePosDispatch: TimeInterval = 0
             while true {
                 guard let eventPtr = mpv_wait_event(handle, 0.25) else { continue }

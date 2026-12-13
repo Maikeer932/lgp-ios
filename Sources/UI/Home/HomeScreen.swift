@@ -43,6 +43,31 @@ struct HomeShowcaseItemUi: Identifiable, Equatable {
     let badge: String
     var imageURL: URL? = nil
     var placeholderColor: Color = LgColors.defaultHeroPlaceholder
+    var isPerson: Bool = false
+}
+
+/// 首页片库数量胶囊格式化器（1:1 照抄安卓 HomeScreen.kt 848-860 行）。
+enum HomeLibraryCountFormatter {
+    private static let formatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.numberStyle = .decimal
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f
+    }()
+
+    static func format(movieCount: Int, seriesCount: Int) -> String? {
+        var parts: [String] = []
+        if movieCount > 0 {
+            let num = formatter.string(from: NSNumber(value: movieCount)) ?? "\(movieCount)"
+            parts.append("电影 \(num)")
+        }
+        if seriesCount > 0 {
+            let num = formatter.string(from: NSNumber(value: seriesCount)) ?? "\(seriesCount)"
+            parts.append("剧集 \(num)")
+        }
+        guard !parts.isEmpty else { return nil }
+        return parts.joined(separator: "  ·  ")
+    }
 }
 
 /// 首页主内容视图（1:1 照抄安卓 HomeScreen.kt，对应截图 02_home_gallery & 17_home_landscape_row）。
@@ -50,7 +75,9 @@ struct HomeScreenContent: View {
     let serverName: String
     let serverInitial: String
     var serverAvatarColor: Color = LgColors.galleryAvatar
+    var serverIconUrl: String? = nil
     var showcaseItems: [HomeShowcaseItemUi] = []
+    var isShowcaseActive: Bool = true
     var countsText: String? = nil
     var resumeItems: [HomeResumeCardUi] = []
     var libraries: [HomeLibraryCardUi] = []
@@ -62,6 +89,8 @@ struct HomeScreenContent: View {
     var onFavoritesClick: () -> Void = {}
     var onRefreshClick: () -> Void = {}
     var onPullRefresh: (() async -> Void)? = nil
+    var onShowcaseClick: (HomeShowcaseItemUi) -> Void = { _ in }
+    var onShowcaseIndexChanged: ((Int) -> Void)? = nil
     var onAllLibrariesClick: () -> Void = {}
     var onLibraryClick: (HomeLibraryCardUi) -> Void = { _ in }
     var onResumeClick: (HomeResumeCardUi) -> Void = { _ in }
@@ -70,8 +99,11 @@ struct HomeScreenContent: View {
     var onCategoryRowAppear: ((String) -> Void)? = nil
     var onPosterClick: (HomePosterCardUi) -> Void = { _ in }
 
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.lgDecorativeMotionEnabled) private var motionEnabled
     @State private var deleteTarget: HomeResumeCardUi? = nil
     @State private var showcaseIndex: Int = 0
+    @State private var autoAdvanceResetKey: Int = 0
 
     var body: some View {
         ZStack {
@@ -134,7 +166,7 @@ struct HomeScreenContent: View {
                         }
                     }
                     .padding(.top, 12)
-                    .padding(.bottom, 128)
+                    .padding(.bottom, LgBottomBarMetrics.homeContentBottomPadding)
                 }
                 .refreshable {
                     if let onPullRefresh {
@@ -177,13 +209,13 @@ struct HomeScreenContent: View {
     private var topBar: some View {
         HStack(spacing: 10) {
             HStack(spacing: 8) {
-                ZStack {
-                    Circle().fill(serverAvatarColor)
-                    Text(serverInitial)
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(.white)
-                }
-                .frame(width: 28, height: 28)
+                ServerAvatarBadge(
+                    iconUrl: serverIconUrl,
+                    letter: serverInitial,
+                    backgroundColor: serverAvatarColor,
+                    size: 28,
+                    fontSize: 13
+                )
 
                 Text(serverName)
                     .lgTextStyle(LgType.headline)
@@ -227,79 +259,129 @@ struct HomeScreenContent: View {
     }
 
     private var showcaseSection: some View {
-        let safeIdx = min(max(showcaseIndex, 0), showcaseItems.count - 1)
+        let safeIdx = min(max(showcaseIndex, 0), max(showcaseItems.count - 1, 0))
         let current = showcaseItems[safeIdx]
-        return ZStack(alignment: .bottomLeading) {
-            Rectangle()
-                .fill(current.placeholderColor)
-                .overlay {
-                    if let url = current.imageURL {
-                        LgCachedImage(url: url, contentMode: .fill)
-                    }
-                }
-                .aspectRatio(0.75, contentMode: .fit)
-                .clipped()
-
-            // 顶部暗角 72pt
-            VStack {
-                LinearGradient(colors: [Color.black.opacity(0.42), .clear], startPoint: .top, endPoint: .bottom)
-                    .frame(height: 72)
-                Spacer()
-            }
-
-            // 左上角标胶囊
-            VStack {
-                HStack {
-                    Text(current.badge)
-                        .lgTextStyle(LgType.caption1.withWeight(.semibold))
-                        .foregroundColor(Color.white.opacity(0.94))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Color.black.opacity(0.48))
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    Spacer()
-                }
-                .padding(14)
-                Spacer()
-            }
-
-            // 底部渐暗 + 片名/副标题/指示点
-            VStack(alignment: .leading, spacing: 6) {
-                Text(current.title)
-                    .lgTextStyle(LgType.headline.withWeight(.bold))
-                    .foregroundColor(.white)
-                    .lineLimit(2)
-                Text(current.subtitle)
-                    .lgTextStyle(LgType.caption1, tabularNums: true)
-                    .foregroundColor(Color.white.opacity(0.78))
-                    .lineLimit(1)
-                if showcaseItems.count > 1 {
-                    HStack(spacing: 5) {
-                        ForEach(0..<showcaseItems.count, id: \.self) { i in
-                            Capsule(style: .continuous)
-                                .fill(i == safeIdx ? Color.white : Color.white.opacity(0.36))
-                                .frame(width: i == safeIdx ? 16 : 5, height: 5)
+        let taskKey = "\(showcaseItems.count)-\(safeIdx)-\(autoAdvanceResetKey)-\(isShowcaseActive)-\(scenePhase == .active)-\(motionEnabled)"
+        return Color.clear
+            .frame(maxWidth: .infinity)
+            .aspectRatio(0.75, contentMode: .fit)
+            .overlay {
+                ZStack(alignment: .bottomLeading) {
+                    // 480ms 交叉淡入淡出背景图
+                    ZStack {
+                        current.placeholderColor
+                        if let url = current.imageURL {
+                            LgCachedImage(url: url, contentMode: .fill, placeholderColor: current.placeholderColor)
                         }
                     }
-                    .padding(.top, 2)
+                    .id(current.id)
+                    .transition(.opacity)
+                    .animation(motionEnabled ? .easeInOut(duration: 0.48) : nil, value: safeIdx)
+
+                    // 顶部暗角 72pt
+                    VStack {
+                        LinearGradient(colors: [Color.black.opacity(0.42), .clear], startPoint: .top, endPoint: .bottom)
+                            .frame(height: 72)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+
+                    // 左上角标胶囊
+                    VStack {
+                        HStack {
+                            Text(current.badge)
+                                .lgTextStyle(LgType.caption1.withWeight(.semibold))
+                                .foregroundColor(Color.white.opacity(0.94))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Color.black.opacity(0.48))
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            Spacer()
+                        }
+                        .padding(14)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+
+                    // 底部渐暗 + 片名/副标题/指示点
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(current.title)
+                            .lgTextStyle(LgType.headline.withWeight(.bold))
+                            .foregroundColor(.white)
+                            .lineLimit(2)
+                        Text(current.subtitle)
+                            .lgTextStyle(LgType.caption1, tabularNums: true)
+                            .foregroundColor(Color.white.opacity(0.78))
+                            .lineLimit(1)
+                        if showcaseItems.count > 1 {
+                            HStack(spacing: 5) {
+                                ForEach(0..<showcaseItems.count, id: \.self) { i in
+                                    Capsule(style: .continuous)
+                                        .fill(i == safeIdx ? Color.white : Color.white.opacity(0.36))
+                                        .frame(width: i == safeIdx ? 16 : 5, height: 5)
+                                }
+                            }
+                            .padding(.top, 2)
+                        }
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: Color.black.opacity(0.58), location: 0.55),
+                                .init(color: Color.black.opacity(0.88), location: 1.0),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .allowsHitTesting(false)
                 }
             }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0.0),
-                        .init(color: Color.black.opacity(0.58), location: 0.55),
-                        .init(color: Color.black.opacity(0.88), location: 1.0),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
+            .clipShape(LgShapes.l)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                onShowcaseClick(current)
+            }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 20)
+                    .onEnded { value in
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        guard showcaseItems.count > 1, abs(dx) > abs(dy) else { return }
+                        if dx < -60 {
+                            withAnimation(motionEnabled ? .easeInOut(duration: 0.48) : nil) {
+                                showcaseIndex = (safeIdx + 1) % showcaseItems.count
+                            }
+                            autoAdvanceResetKey += 1
+                        } else if dx > 60 {
+                            withAnimation(motionEnabled ? .easeInOut(duration: 0.48) : nil) {
+                                showcaseIndex = (safeIdx - 1 + showcaseItems.count) % showcaseItems.count
+                            }
+                            autoAdvanceResetKey += 1
+                        }
+                    }
             )
-        }
-        .clipShape(LgShapes.l)
-        .padding(.horizontal, 16)
+            .onChange(of: showcaseIndex) { newIdx in
+                let clamped = min(max(newIdx, 0), max(showcaseItems.count - 1, 0))
+                onShowcaseIndexChanged?(clamped)
+            }
+            .onAppear {
+                onShowcaseIndexChanged?(safeIdx)
+            }
+            .task(id: taskKey) {
+                guard showcaseItems.count > 1, isShowcaseActive, scenePhase == .active, motionEnabled else {
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeInOut(duration: 0.48)) {
+                    showcaseIndex = (safeIdx + 1) % showcaseItems.count
+                }
+            }
+            .padding(.horizontal, 16)
     }
 
     private var resumeSection: some View {

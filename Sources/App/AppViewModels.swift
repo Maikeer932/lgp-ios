@@ -15,6 +15,7 @@ final class AppEnvironment: ObservableObject {
     @Published var enteredMainShell: Bool
     @Published var selectedTab: LgBottomTab = .home
     @Published var navPath: [AppRoute] = []
+    @Published var presentedPlayback: PlaybackLaunchRequest? = nil
     @Published var showServerSwitchSheet: Bool = false
     @Published var scrollToTopToken: [LgBottomTab: Int] = [.home: 0, .rooms: 0, .settings: 0]
     @Published var activeServerVersion: Int = 0
@@ -100,9 +101,6 @@ final class AppEnvironment: ObservableObject {
 
         navPath = []
         Task {
-            if sessionStore.activeServer?.isGallery == true {
-                _ = await apiClient.refreshGalleryLine2Entitlement()
-            }
             await homeViewModel.ensureLoaded()
         }
     }
@@ -123,9 +121,6 @@ final class AppEnvironment: ObservableObject {
         if let active = sessionStore.activeServer, active.hasValidSession {
             enteredMainShell = true
             Task {
-                if active.isGallery {
-                    _ = await apiClient.refreshGalleryLine2Entitlement()
-                }
                 await homeViewModel.ensureLoaded()
             }
         } else {
@@ -176,7 +171,20 @@ final class AppEnvironment: ObservableObject {
     }
 
     func openPlayer(itemId: String, title: String, resumeTicks: Int64 = 0, seriesId: String? = nil) {
-        navPath.append(.playerPlaceholder(itemId: itemId, title: title, resumeTicks: resumeTicks, seriesId: seriesId))
+        presentedPlayback = PlaybackLaunchRequest(
+            itemId: itemId,
+            title: title,
+            resumeTicks: resumeTicks,
+            seriesId: seriesId
+        )
+    }
+
+    func dismissPlayer(itemId: String? = nil, lastPositionSeconds: Double? = nil) {
+        if let itemId, let secs = lastPositionSeconds, secs > 0 {
+            let key = "\(apiClient.activeServerId())::\(itemId)"
+            detailVMs[key]?.updateLocalPlaybackPosition(seconds: secs)
+        }
+        presentedPlayback = nil
     }
 
     func pop() {
@@ -248,6 +256,8 @@ final class HomeViewModel: ObservableObject {
     @Published var resumeItems: [EmbyItem] = []
     @Published var rowsByViewId: [String: [EmbyItem]] = [:]
     @Published var loadingRowIds: Set<String> = []
+    @Published var movieCount: Int = 0
+    @Published var seriesCount: Int = 0
     @Published var totalLibraryCount: Int = 0
     @Published var isInitialLoading: Bool = false
     @Published var isRefreshing: Bool = false
@@ -269,6 +279,8 @@ final class HomeViewModel: ObservableObject {
         resumeItems = []
         rowsByViewId = [:]
         loadingRowIds = []
+        movieCount = 0
+        seriesCount = 0
         totalLibraryCount = 0
         isInitialLoading = false
         isRefreshing = false
@@ -298,6 +310,8 @@ final class HomeViewModel: ObservableObject {
             for (k, v) in cached.latestByViewId {
                 self.rowsByViewId[k] = v
             }
+            self.movieCount = cached.movieCount
+            self.seriesCount = cached.seriesCount
             self.totalLibraryCount = cached.movieCount + cached.seriesCount
             let lastSuccess = cacheStore.lastRefreshSuccessMs(userId: active.userId, serverId: active.id)
             if !HomeRefreshPolicy.shouldAutoRefresh(hasInMemoryData: !cached.views.isEmpty, lastRefreshSuccessMs: lastSuccess) {
@@ -324,6 +338,8 @@ final class HomeViewModel: ObservableObject {
             for (k, v) in visible.rows {
                 self.rowsByViewId[k] = v
             }
+            self.movieCount = counts.movieCount
+            self.seriesCount = counts.seriesCount
             self.totalLibraryCount = counts.movieCount + counts.seriesCount
             hasLoadedOnce = true
             isInitialLoading = false
@@ -367,6 +383,8 @@ final class HomeViewModel: ObservableObject {
             for (k, v) in visible.rows {
                 self.rowsByViewId[k] = v
             }
+            self.movieCount = counts.movieCount
+            self.seriesCount = counts.seriesCount
             self.totalLibraryCount = counts.movieCount + counts.seriesCount
             hasLoadedOnce = true
 
@@ -513,6 +531,7 @@ final class CategoryViewModel: ObservableObject {
             )
             items = resp.items
             totalCount = resp.totalRecordCount
+            E2ECategoryDiagTracker.record(pathTemplate: "/Users/{id}/Items?listMode=\(listMode)", count: resp.items.count)
             reachedEnd = resp.items.count < pageSize || (totalCount > 0 && items.count >= totalCount)
             hasLoadedOnce = true
             isInitialLoading = false
@@ -684,6 +703,14 @@ final class DetailViewModel: ObservableObject {
     @Published var isPlayed: Bool
     @Published var isLoading: Bool = false
     @Published var hasLoadedOnce: Bool = false
+    @Published var localResumeTicksOverride: Int64? = nil
+
+    func updateLocalPlaybackPosition(seconds: Double) {
+        let ticks = TimeTicks.secondsToTicks(seconds)
+        if ticks > 0 {
+            localResumeTicksOverride = ticks
+        }
+    }
 
     init(apiClient: EmbyApiClient, sessionStore: SessionStore, itemId: String, preview: EmbyItemPreview?) {
         self.apiClient = apiClient

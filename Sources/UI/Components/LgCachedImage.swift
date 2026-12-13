@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 带内存 + 100MB 磁盘缓存的图片视图（替代 AsyncImage，滚动不重复下载）。
+/// 带内存 + 100MB 磁盘缓存的图片视图（内部通过 GeometryReader 严格锁在外框尺寸内，永不对外上报原图尺寸撑宽父容器）。
 struct LgCachedImage: View {
     let url: URL?
     var contentMode: ContentMode = .fill
@@ -28,15 +28,20 @@ struct LgCachedImage: View {
     }
 
     var body: some View {
-        Group {
-            if let image = displayedImage {
-                Image(uiImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: contentMode)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
-            } else {
-                Color.clear
+        GeometryReader { geo in
+            ZStack(alignment: alignment) {
+                if let image = displayedImage {
+                    Image(uiImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: contentMode)
+                        .frame(width: geo.size.width, height: geo.size.height, alignment: alignment)
+                        .clipped()
+                } else {
+                    Color.clear
+                }
             }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: alignment)
+            .clipped()
         }
         .task(id: url) {
             guard let url else {

@@ -35,6 +35,7 @@ struct SeriesScreenContent: View {
 
     @State private var descendingOrder = false
     @State private var inspectedEpisode: SeriesEpisodeCellUi? = nil
+    @State private var scrollOffsetY: CGFloat = 0
 
     init(
         title: String,
@@ -92,12 +93,25 @@ struct SeriesScreenContent: View {
                 LgDetailExtendedPosterBackdrop(
                     posterURL: posterURL,
                     heroHeight: heroHeight,
-                    isLandscapeCover: isLandscapeHero
+                    isLandscapeCover: isLandscapeHero,
+                    width: screen.width,
+                    scrollOffsetY: scrollOffsetY
                 )
             }
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
+                    Color.clear
+                        .frame(height: 0)
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear.preference(
+                                    key: LgScrollOffsetPreferenceKey.self,
+                                    value: geo.frame(in: .named("seriesScrollSpace")).minY
+                                )
+                            }
+                        )
+
                     // 头部信息 + 主播放胶囊 + 已看按钮
                     VStack(spacing: 0) {
                         Spacer().frame(height: heroHeight)
@@ -294,7 +308,15 @@ struct SeriesScreenContent: View {
                     }
                     .padding(.top, 24)
                 }
+                .frame(width: screen.width, alignment: .leading)
                 .padding(.bottom, 40)
+            }
+            .coordinateSpace(name: "seriesScrollSpace")
+            .onPreferenceChange(LgScrollOffsetPreferenceKey.self) { minY in
+                let scrolled = max(0, -minY)
+                if abs(scrolled - scrollOffsetY) >= 0.5 {
+                    scrollOffsetY = scrolled
+                }
             }
 
             LgLiquidGlassIconButton(

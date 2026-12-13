@@ -53,6 +53,15 @@ struct EmbyItemPreview: Hashable, Sendable {
     }
 }
 
+/// 播放器独立全屏弹出请求（不进 NavigationStack，由 AppEnvironment + PlayerFullScreenPresenter 统一驱动）。
+struct PlaybackLaunchRequest: Identifiable, Equatable {
+    let id = UUID()
+    let itemId: String
+    let title: String
+    let resumeTicks: Int64
+    let seriesId: String?
+}
+
 /// 全量导航路由表（对齐安卓 MainActivity.kt AppNavHost & 任务单 §2）。
 enum AppRoute: Hashable {
     case login(serverId: String?)
@@ -65,7 +74,6 @@ enum AppRoute: Hashable {
     case series(seriesId: String, preview: EmbyItemPreview?)
     case detail(itemId: String, preview: EmbyItemPreview?)
     case person(personId: String, name: String)
-    case playerPlaceholder(itemId: String, title: String, resumeTicks: Int64, seriesId: String?)
 }
 
 /// 隐藏系统 NavigationBar 后恢复 iOS 原生左边缘右滑跟手返回。

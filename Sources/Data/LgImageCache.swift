@@ -1,8 +1,9 @@
-import Foundation
 import CryptoKit
+import Foundation
+import ImageIO
 import UIKit
 
-/// 图片内存 + 磁盘缓存（100MB 磁盘上限 + 内存缓存 + 并发去重，支持单服自签证书）。
+/// 图片内存 + 磁盘缓存（100MB 磁盘上限 + 36MB 内存缓存 + 后台降采样/preparingForDisplay 解码 + 并发去重）。
 final class LgImageCache: @unchecked Sendable {
     static let shared = LgImageCache()
 
@@ -10,6 +11,7 @@ final class LgImageCache: @unchecked Sendable {
     private let diskDirectory: URL
     private let maxDiskBytes: UInt64 = 100 * 1024 * 1024
     private let ioQueue = DispatchQueue(label: "com.liuguang.player.imagecache.io", qos: .utility)
+    private let screenScale: CGFloat
 
     private let lock = NSLock()
     private var inFlight: [String: Task<UIImage?, Never>] = [:]
@@ -18,6 +20,7 @@ final class LgImageCache: @unchecked Sendable {
     init(diskDirectory: URL? = nil, urlSession: URLSession? = nil) {
         self.memoryCache.countLimit = 180
         self.memoryCache.totalCostLimit = 36 * 1024 * 1024
+        self.screenScale = min(max(UIScreen.main.scale, 1.0), 3.0)
 
         let baseDir = diskDirectory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
             .appendingPathComponent("LgImageCache", isDirectory: true)
@@ -36,7 +39,6 @@ final class LgImageCache: @unchecked Sendable {
         }
     }
 
-    /// 绑定和 EmbyApiClient 相同的 URLSession（共享自签证书信任代理与 HTTP/2 连接池）。
     func configure(session: URLSession) {
         lock.lock()
         self.session = session
@@ -63,6 +65,7 @@ final class LgImageCache: @unchecked Sendable {
             return await existingTask.value
         }
 
+        let maxPixel = targetMaxPixelSize(for: url)
         let task = Task<UIImage?, Never> { [weak self] in
             guard let self else { return nil }
             defer {
@@ -71,7 +74,16 @@ final class LgImageCache: @unchecked Sendable {
                 self.lock.unlock()
             }
 
-            if let diskImage = await self.readFromDisk(key: key) {
+            // 支持 file:// 本地测试图（截图场景用）
+            if url.isFileURL {
+                if let decoded = await Self.decodeInBackground(fileURL: url, maxPixelSize: maxPixel) {
+                    self.storeInMemory(decoded, key: key)
+                    return decoded
+                }
+                return nil
+            }
+
+            if let diskImage = await self.readFromDisk(key: key, maxPixelSize: maxPixel) {
                 self.storeInMemory(diskImage, key: key)
                 return diskImage
             }
@@ -89,7 +101,9 @@ final class LgImageCache: @unchecked Sendable {
                 if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                     return nil
                 }
-                guard let image = UIImage(data: data) else { return nil }
+                guard let image = await Self.decodeInBackground(data: data, maxPixelSize: maxPixel) else {
+                    return nil
+                }
                 self.storeInMemory(image, key: key)
                 self.writeToDisk(data: data, key: key)
                 return image
@@ -125,6 +139,15 @@ final class LgImageCache: @unchecked Sendable {
         }
     }
 
+    private func targetMaxPixelSize(for url: URL) -> Int {
+        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let rawW = comps.queryItems?.first(where: { $0.name.caseInsensitiveCompare("maxWidth") == .orderedSame })?.value,
+           let w = Int(rawW), w > 0 {
+            return min(max(Int(CGFloat(w) * screenScale), 180), 2880)
+        }
+        return Int(720 * screenScale)
+    }
+
     private func cacheKey(for url: URL) -> String {
         let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
@@ -135,16 +158,54 @@ final class LgImageCache: @unchecked Sendable {
     }
 
     private func storeInMemory(_ image: UIImage, key: String) {
-        let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
-        memoryCache.setObject(image, forKey: key as NSString, cost: max(1, cost))
+        let cost: Int
+        if let cg = image.cgImage {
+            cost = max(1, cg.width * cg.height * 4)
+        } else {
+            cost = max(1, Int(image.size.width * image.size.height * image.scale * image.scale * 4))
+        }
+        memoryCache.setObject(image, forKey: key as NSString, cost: cost)
     }
 
-    private func readFromDisk(key: String) async -> UIImage? {
+    /// 后台线程降采样（CGImageSourceCreateThumbnailAtIndex）+ preparingForDisplay 强制解码，避免主线程卡顿。
+    private static func decodeInBackground(data: Data, maxPixelSize: Int) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) {
+            decodeSync(data: data, maxPixelSize: maxPixelSize)
+        }.value
+    }
+
+    private static func decodeInBackground(fileURL: URL, maxPixelSize: Int) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) {
+            guard let data = try? Data(contentsOf: fileURL) else { return nil }
+            return decodeSync(data: data, maxPixelSize: maxPixelSize)
+        }.value
+    }
+
+    private static func decodeSync(data: Data, maxPixelSize: Int) -> UIImage? {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+            return UIImage(data: data)?.preparingForDisplay()
+        }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize),
+        ]
+        if let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
+            let uiImg = UIImage(cgImage: cgThumb)
+            return uiImg.preparingForDisplay() ?? uiImg
+        }
+        guard let fallback = UIImage(data: data) else { return nil }
+        return fallback.preparingForDisplay() ?? fallback
+    }
+
+    private func readFromDisk(key: String, maxPixelSize: Int) async -> UIImage? {
         let fileURL = diskFileURL(for: key)
         return await withCheckedContinuation { continuation in
             ioQueue.async {
                 guard let data = try? Data(contentsOf: fileURL),
-                      let image = UIImage(data: data) else {
+                      let image = Self.decodeSync(data: data, maxPixelSize: maxPixelSize) else {
                     continuation.resume(returning: nil)
                     return
                 }

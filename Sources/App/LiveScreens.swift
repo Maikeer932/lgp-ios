@@ -5,6 +5,7 @@ import SwiftUI
 struct LiveHomeScreen: View {
     @ObservedObject var env: AppEnvironment
     @ObservedObject var vm: HomeViewModel
+    @State private var currentShowcaseIndex: Int = 0
 
     var body: some View {
         let server = env.activeServer
@@ -86,10 +87,18 @@ struct LiveHomeScreen: View {
             return picks
         }()
 
-        let countsText: String? = vm.totalLibraryCount > 0 ? "片库共 \(vm.totalLibraryCount) 部影片" : nil
+        let countsText = HomeLibraryCountFormatter.format(
+            movieCount: vm.movieCount,
+            seriesCount: vm.seriesCount
+        )
+        let activeShowcaseURL: URL? = {
+            guard !showcaseItems.isEmpty else { return nil }
+            let idx = min(max(currentShowcaseIndex, 0), showcaseItems.count - 1)
+            return showcaseItems[idx].imageURL
+        }()
 
         ZStack {
-            LgAmbientBackdrop(preset: .home)
+            LgAmbientBackdrop(preset: .home, imageURL: activeShowcaseURL)
 
             if vm.isInitialLoading && vm.views.isEmpty && vm.resumeItems.isEmpty {
                 VStack(spacing: 12) {
@@ -107,7 +116,9 @@ struct LiveHomeScreen: View {
                     serverName: serverName,
                     serverInitial: serverInitial.isEmpty ? "L" : serverInitial,
                     serverAvatarColor: isGallery ? LgColors.galleryAvatar : LgColors.otherServerAvatar,
+                    serverIconUrl: server?.iconUrl,
                     showcaseItems: showcaseItems,
+                    isShowcaseActive: env.selectedTab == .home && env.navPath.isEmpty && env.presentedPlayback == nil,
                     countsText: countsText,
                     resumeItems: resumeCards,
                     libraries: libraryCards,
@@ -118,6 +129,18 @@ struct LiveHomeScreen: View {
                     onFavoritesClick: { env.navPath.append(.favorites) },
                     onRefreshClick: { Task { await vm.refresh() } },
                     onPullRefresh: { await vm.refresh() },
+                    onShowcaseClick: { entry in
+                        if entry.isPerson {
+                            env.navPath.append(.person(personId: entry.id, name: entry.title))
+                        } else if let item = vm.rowsByViewId.values.flatMap({ $0 }).first(where: { $0.id == entry.id }) {
+                            env.navigateToItem(item)
+                        } else {
+                            env.navPath.append(.detail(itemId: entry.id, preview: nil))
+                        }
+                    },
+                    onShowcaseIndexChanged: { idx in
+                        currentShowcaseIndex = idx
+                    },
                     onAllLibrariesClick: { env.navPath.append(.allLibraries) },
                     onLibraryClick: { lib in
                         let mode = CategoryListMode.fromCollectionType(lib.collectionType)
@@ -408,7 +431,7 @@ struct LiveDetailScreen: View {
 
         let aspectRatio = item?.primaryImageAspectRatio ?? preview?.primaryImageAspectRatio
         let runtimeTicks = item?.runTimeTicks ?? preview?.runTimeTicks ?? 0
-        let posTicks = item?.userData?.playbackPositionTicks ?? preview?.playbackPositionTicks ?? 0
+        let posTicks = vm.localResumeTicksOverride ?? item?.userData?.playbackPositionTicks ?? preview?.playbackPositionTicks ?? 0
         let progressFraction: CGFloat = runtimeTicks > 0 ? CGFloat(min(max(Double(posTicks) / Double(runtimeTicks), 0), 1)) : 0
         let playButtonText: String = {
             if posTicks >= TimeTicks.ticksPerSecond && runtimeTicks > 0 {
@@ -485,6 +508,7 @@ struct LiveDetailScreen: View {
                 duration: durationText,
                 techSummary: techSummary,
                 communityRating: item?.communityRating ?? preview?.communityRating,
+                criticRating: item?.criticRating,
                 genres: item?.genres ?? [],
                 playButtonText: playButtonText,
                 progressFraction: progressFraction,
@@ -554,6 +578,9 @@ struct LiveDetailScreen: View {
                     } else {
                         env.navPath.append(.detail(itemId: sim.id, preview: nil))
                     }
+                },
+                onCopyCode: { code in
+                    env.bannerState.show("已复制番号：\(code)", tone: .success)
                 }
             )
         }
