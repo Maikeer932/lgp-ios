@@ -75,6 +75,7 @@ final class E2ESmokeTests: XCTestCase {
         let frames: Int
         let catCount: Int
         let catPath: String
+        let navCount: Int
         let path: String
     }
 
@@ -95,7 +96,7 @@ final class E2ESmokeTests: XCTestCase {
         let probe = element(in: app, id: "lg_e2e_diag_probe")
         guard probe.waitForExistence(timeout: 8) else {
             XCTFail("[E2E] 无法读取请求计数探针（步骤：\(step)）")
-            return DiagnosticsSnapshot(total: -1, max1m: -1, latestDistinct: -1, latestMaxPerParent: -1, activeMpv: -1, hitches: 0, worstMs: 0, frames: 0, catCount: -1, catPath: "none", path: "probe_missing")
+            return DiagnosticsSnapshot(total: -1, max1m: -1, latestDistinct: -1, latestMaxPerParent: -1, activeMpv: -1, hitches: 0, worstMs: 0, frames: 0, catCount: -1, catPath: "none", navCount: -1, path: "probe_missing")
         }
         let raw = (probe.value as? String) ?? probe.label
         var total = -1
@@ -108,6 +109,7 @@ final class E2ESmokeTests: XCTestCase {
         var frames = 0
         var catCount = -1
         var catPath = "none"
+        var navCount = -1
         var worstPath = ""
         for part in raw.split(separator: ";") {
             let kv = part.split(separator: "=", maxSplits: 1)
@@ -123,6 +125,7 @@ final class E2ESmokeTests: XCTestCase {
             case "frames": frames = Int(kv[1]) ?? 0
             case "catCount": catCount = Int(kv[1]) ?? -1
             case "catPath": catPath = String(kv[1])
+            case "navCount": navCount = Int(kv[1]) ?? -1
             case "path": worstPath = String(kv[1])
             default: break
             }
@@ -141,6 +144,7 @@ final class E2ESmokeTests: XCTestCase {
             frames: frames,
             catCount: catCount,
             catPath: catPath,
+            navCount: navCount,
             path: worstPath
         )
     }
@@ -333,32 +337,19 @@ final class E2ESmokeTests: XCTestCase {
             app.swipeDown(velocity: .fast)
         }
 
-        // 首页有展台+继续观看+媒体库，首个分类行在 LazyVStack 首屏下方：向上滚动直到 home_category_all_button 露出并处于底栏上方安全区
+        // 首页有展台+继续观看+媒体库，首个分类行在 LazyVStack 首屏下方：向上滚动露出 home_category_all_button（循环内不直接读 .frame，避免滚动惯性中 snapshot 消失）
         let categoryAllBtn = element(in: app, id: "home_category_all_button")
         let screenHeight = app.frame.height
-        for _ in 0..<8 {
+        for _ in 0..<6 {
             if categoryAllBtn.exists {
-                let f = categoryAllBtn.frame
-                if f.width > 1 && f.height > 1 && f.minY > 90 && f.maxY < screenHeight - 135 {
-                    break
-                }
-                if f.minY <= 90 {
-                    let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
-                    let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
-                    start.press(forDuration: 0.02, thenDragTo: end)
-                } else {
-                    let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.68))
-                    let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.32))
-                    start.press(forDuration: 0.02, thenDragTo: end)
-                }
-            } else {
-                let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
-                let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
-                start.press(forDuration: 0.02, thenDragTo: end)
+                break
             }
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
+            start.press(forDuration: 0.02, thenDragTo: end)
             usleep(400_000)
         }
-        guard categoryAllBtn.waitForExistence(timeout: 8) else {
+        guard categoryAllBtn.waitForExistence(timeout: 10) else {
             var seen = Set<String>()
             var ids: [String] = []
             for el in app.descendants(matching: .any).allElementsBoundByIndex {
@@ -843,6 +834,7 @@ final class E2ESmokeTests: XCTestCase {
         let mainShell = element(in: app, id: "main_tab_shell_root")
         let bottomBar = element(in: app, id: "lg_bottom_bar_pill")
         let detailBackBtn = element(in: app, id: "detail_back_button")
+        let diagBeforeBack = requireDiagnostics(app, step: "before_detail_back")
         if detailBackBtn.waitForExistence(timeout: 3) {
             if detailBackBtn.isHittable {
                 detailBackBtn.tap()
@@ -850,6 +842,9 @@ final class E2ESmokeTests: XCTestCase {
                 detailBackBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
             }
         }
+        sleep(1)
+        let diagAfterBack = requireDiagnostics(app, step: "after_detail_back")
+        NSLog("[E2E] NAVSTACK before=%d after=%d", diagBeforeBack.navCount, diagAfterBack.navCount)
         if !mainShell.waitForExistence(timeout: 5) {
             let homeTab = element(in: app, id: "bottom_tab_home")
             if homeTab.waitForExistence(timeout: 3) {

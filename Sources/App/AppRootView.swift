@@ -611,43 +611,48 @@ private struct E2EDiagnosticsProbeView: View {
         let activeMpv = MpvLifecycleTracker.activeCount
         let frameStats = hitchMonitor.snapshot()
         let cat = E2ECategoryDiagTracker.snapshot()
-        probeValue = "total=\(total);max1m=\(worst.count);latestDistinct=\(latest.distinctCount);latestMaxPerParent=\(latest.maxPerParent);activeMpv=\(activeMpv);hitches=\(frameStats.hitches);worstMs=\(frameStats.worstMs);frames=\(frameStats.frames);catCount=\(cat.count);catPath=\(cat.path);path=\(worst.path)"
+        let navCount = env.navPath.count
+        probeValue = "total=\(total);max1m=\(worst.count);latestDistinct=\(latest.distinctCount);latestMaxPerParent=\(latest.maxPerParent);activeMpv=\(activeMpv);hitches=\(frameStats.hitches);worstMs=\(frameStats.worstMs);frames=\(frameStats.frames);catCount=\(cat.count);catPath=\(cat.path);navCount=\(navCount);path=\(worst.path)"
         traceValue = E2ETraceBuffer.dumpTraces()
         hitchValue = E2ETraceBuffer.dumpHitches()
         pdiagValue = E2ETraceBuffer.dumpPlayerDiag()
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            Text(probeValue)
-                .font(.system(size: 1))
-                .opacity(0.01)
-                .allowsHitTesting(false)
-                .accessibilityElement(children: .ignore)
-                .accessibilityIdentifier("lg_e2e_diag_probe")
-                .accessibilityValue(probeValue)
-            Text("t")
-                .font(.system(size: 1))
-                .opacity(0.01)
-                .allowsHitTesting(false)
-                .accessibilityElement(children: .ignore)
-                .accessibilityIdentifier("lg_e2e_trace_probe")
-                .accessibilityValue(traceValue)
-            Text("h")
-                .font(.system(size: 1))
-                .opacity(0.01)
-                .allowsHitTesting(false)
-                .accessibilityElement(children: .ignore)
-                .accessibilityIdentifier("lg_e2e_hitch_probe")
-                .accessibilityValue(hitchValue)
-            Text("p")
-                .font(.system(size: 1))
-                .opacity(0.01)
-                .allowsHitTesting(false)
-                .accessibilityElement(children: .ignore)
-                .accessibilityIdentifier("lg_e2e_pdiag_probe")
-                .accessibilityValue(pdiagValue)
-            Spacer()
+        ZStack(alignment: .trailing) {
+            HStack(spacing: 0) {
+                Text(probeValue)
+                    .font(.system(size: 1))
+                    .opacity(0.01)
+                    .allowsHitTesting(false)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityIdentifier("lg_e2e_diag_probe")
+                    .accessibilityValue(probeValue)
+                Text("t")
+                    .font(.system(size: 1))
+                    .opacity(0.01)
+                    .allowsHitTesting(false)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityIdentifier("lg_e2e_trace_probe")
+                    .accessibilityValue(traceValue)
+                Text("h")
+                    .font(.system(size: 1))
+                    .opacity(0.01)
+                    .allowsHitTesting(false)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityIdentifier("lg_e2e_hitch_probe")
+                    .accessibilityValue(hitchValue)
+                Text("p")
+                    .font(.system(size: 1))
+                    .opacity(0.01)
+                    .allowsHitTesting(false)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityIdentifier("lg_e2e_pdiag_probe")
+                    .accessibilityValue(pdiagValue)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+            .allowsHitTesting(false)
+
             Button(action: {
                 env.advanceE2EDetailQueue()
             }) {
@@ -657,9 +662,9 @@ private struct E2EDiagnosticsProbeView: View {
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("lg_e2e_next_detail_button")
+            .padding(.trailing, 4)
         }
-        .padding(.top, 56)
-        .padding(.trailing, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             hitchMonitor.start()
             refreshProbe()

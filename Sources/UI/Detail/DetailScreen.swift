@@ -196,17 +196,16 @@ struct DetailScreenContent: View {
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 0) {
-                        // 追踪滚动顶部偏移：height: 1 确保 SwiftUI ScrollView 100% 触发 GeometryReader 布局更新
-                        Color.clear
-                            .frame(height: 1)
-                            .background(
-                                GeometryReader { geo in
-                                    Color.clear.preference(
-                                        key: LgScrollOffsetPreferenceKey.self,
-                                        value: geo.frame(in: .named("detailScrollSpace")).minY
-                                    )
-                                }
-                            )
+                        // 通过 UIScrollView KVO 监听真实滚动偏移（替代 PreferenceKey）
+                        LgScrollViewOffsetObserver { rawY in
+                            lastRawScrollMinY = rawY
+                            scrollPrefCallbackCount += 1
+                            let scrolled = max(0, rawY)
+                            if abs(scrolled - scrollOffsetY) >= 0.5 {
+                                scrollOffsetY = scrolled
+                            }
+                        }
+                        .frame(width: 0, height: 0)
 
                         // 头图占位 + 标题 + 信息行 + 播放胶囊 + 操作行
                         heroAndHeaderSection(heroHeight: heroHeight)
@@ -261,14 +260,6 @@ struct DetailScreenContent: View {
                             proxy.scrollTo(anchor, anchor: .top)
                         }
                     }
-                }
-            }
-            .onPreferenceChange(LgScrollOffsetPreferenceKey.self) { minY in
-                lastRawScrollMinY = minY
-                scrollPrefCallbackCount += 1
-                let scrolled = max(0, -minY)
-                if abs(scrolled - scrollOffsetY) >= 0.5 {
-                    scrollOffsetY = scrolled
                 }
             }
 

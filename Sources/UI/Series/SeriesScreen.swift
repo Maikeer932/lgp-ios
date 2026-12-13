@@ -102,16 +102,13 @@ struct SeriesScreenContent: View {
             ZStack {
                 ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
-                    Color.clear
-                        .frame(height: 1)
-                        .background(
-                            GeometryReader { geo in
-                                Color.clear.preference(
-                                    key: LgScrollOffsetPreferenceKey.self,
-                                    value: geo.frame(in: .named("seriesScrollSpace")).minY
-                                )
-                            }
-                        )
+                    LgScrollViewOffsetObserver { rawY in
+                        let scrolled = max(0, rawY)
+                        if abs(scrolled - scrollOffsetY) >= 0.5 {
+                            scrollOffsetY = scrolled
+                        }
+                    }
+                    .frame(width: 0, height: 0)
 
                     // 头部信息 + 主播放胶囊 + 已看按钮
                     VStack(spacing: 0) {
@@ -313,12 +310,6 @@ struct SeriesScreenContent: View {
                 .frame(width: screen.width, alignment: .leading)
                 .padding(.bottom, 40)
             }
-            }
-            .onPreferenceChange(LgScrollOffsetPreferenceKey.self) { minY in
-                let scrolled = max(0, -minY)
-                if abs(scrolled - scrollOffsetY) >= 0.5 {
-                    scrollOffsetY = scrolled
-                }
             }
 
             LgLiquidGlassIconButton(

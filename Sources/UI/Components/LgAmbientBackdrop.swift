@@ -503,3 +503,89 @@ struct LgDetailExtendedPosterBackdrop: View {
         .ignoresSafeArea(edges: .top)
     }
 }
+
+/// 通过 KVO 监听外层 UIScrollView.contentOffset.y，稳定上报真实滚动偏移（替代 SwiftUI PreferenceKey）。
+struct LgScrollViewOffsetObserver: UIViewRepresentable {
+    var onOffsetChange: (CGFloat) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onOffsetChange: onOffsetChange)
+    }
+
+    func makeUIView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.onAttach = { [weak coordinator = context.coordinator] probe in
+            coordinator?.attachIfNeeded(from: probe)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        context.coordinator.onOffsetChange = onOffsetChange
+        context.coordinator.attachIfNeeded(from: uiView)
+    }
+
+    final class ProbeView: UIView {
+        var onAttach: ((UIView) -> Void)?
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            onAttach?(self)
+        }
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onAttach?(self)
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var onOffsetChange: (CGFloat) -> Void
+        private weak var observedScrollView: UIScrollView?
+        private var observation: NSKeyValueObservation?
+        private var lastReportedY: CGFloat? = nil
+
+        init(onOffsetChange: @escaping (CGFloat) -> Void) {
+            self.onOffsetChange = onOffsetChange
+        }
+
+        func attachIfNeeded(from view: UIView) {
+            guard let sv = findEnclosingScrollView(from: view) else { return }
+            if observedScrollView === sv, observation != nil { return }
+            observation?.invalidate()
+            observedScrollView = sv
+            lastReportedY = nil
+            observation = sv.observe(\.contentOffset, options: [.initial, .new]) { [weak self] scrollView, _ in
+                let rawY = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
+                let handle = { [weak self] in
+                    guard let self else { return }
+                    if let prev = self.lastReportedY, abs(rawY - prev) < 0.5 {
+                        return
+                    }
+                    self.lastReportedY = rawY
+                    self.onOffsetChange(rawY)
+                }
+                if Thread.isMainThread {
+                    handle()
+                } else {
+                    DispatchQueue.main.async(execute: handle)
+                }
+            }
+        }
+
+        private func findEnclosingScrollView(from view: UIView) -> UIScrollView? {
+            var current = view.superview
+            while let v = current {
+                if let sv = v as? UIScrollView {
+                    return sv
+                }
+                current = v.superview
+            }
+            return nil
+        }
+
+        deinit {
+            observation?.invalidate()
+        }
+    }
+}
