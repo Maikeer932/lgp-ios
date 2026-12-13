@@ -53,7 +53,7 @@ final class MpvPlayerController: ObservableObject {
     private var alreadyRetried403: Bool = false
     private var lastUpstreamStatusCode: Int? = nil
     private var lastMpvErrorCode: Int32 = 0
-    private var lastMpvErrorDetail: String = ""
+    private var recentMpvErrors: [String] = []
     private var appliedDefaultSubtitle: Bool = false
 
     private let progressPolicy = ProgressReportPolicy()
@@ -256,10 +256,13 @@ final class MpvPlayerController: ObservableObject {
             // 续播起播预读设为 0，首次 playback-restart 后恢复 5
             let initialReadahead = PlaybackReadaheadPolicy.initialReadaheadSecs(startPositionSec: startSec)
             usedResumeZeroReadahead = (initialReadahead == PlaybackReadaheadPolicy.resumeInitialReadaheadSecs)
+            recentMpvErrors.removeAll()
             if let mpv {
                 mpv_set_property_string(mpv, "demuxer-readahead-secs", initialReadahead)
                 let authHeader = sessionStore.currentAuthHeader()
-                mpv_set_property_string(mpv, "http-header-fields", "X-Emby-Authorization: \(authHeader)")
+                // 用 -clr + -add 避免 authHeader 中的英文逗号被 mpv 拆成多个非法 HTTP 头
+                mpv_set_option_string(mpv, "http-header-fields-clr", "")
+                mpv_set_option_string(mpv, "http-header-fields-add", "X-Emby-Authorization: \(authHeader)")
             }
 
             let mpvStartSec = resolved.isTranscoding ? 0 : startSec
@@ -453,7 +456,11 @@ final class MpvPlayerController: ObservableObject {
                             if !clean.isEmpty {
                                 let detail = "\(prefix): \(clean)"
                                 Task { @MainActor [weak self] in
-                                    self?.lastMpvErrorDetail = String(detail.prefix(120))
+                                    guard let self else { return }
+                                    self.recentMpvErrors.append(String(detail.prefix(80)))
+                                    if self.recentMpvErrors.count > 3 {
+                                        self.recentMpvErrors.removeFirst(self.recentMpvErrors.count - 3)
+                                    }
                                 }
                             }
                         }
@@ -548,10 +555,11 @@ final class MpvPlayerController: ObservableObject {
         isLoading = false
         isBuffering = false
         let errStr = mpv_error_string(lastMpvErrorCode).map { String(cString: $0) } ?? "unknown"
-        if lastMpvErrorDetail.isEmpty {
+        let detailJoined = recentMpvErrors.joined(separator: " | ")
+        if detailJoined.isEmpty {
             errorMessage = "mpv_error(\(lastMpvErrorCode)): \(errStr)"
         } else {
-            errorMessage = "mpv_error(\(lastMpvErrorCode)): \(errStr) [\(lastMpvErrorDetail)]"
+            errorMessage = "mpv_error(\(lastMpvErrorCode)): \(errStr) [\(detailJoined)]"
         }
     }
 
