@@ -940,7 +940,13 @@ final class E2ESmokeTests: XCTestCase {
         }
         sleep(1)
         let diagAfterBack = requireDiagnostics(app, step: "after_detail_back")
+        let visibleTop1 = mainShell.exists ? "main_tab_shell_root" : (detailBackBtn.exists ? "detail_back_button" : "other")
+        NSLog("[E2E] BACKSTATE t=1 navCount=%d visibleTop=%@", diagAfterBack.navCount, visibleTop1)
         NSLog("[E2E] NAVSTACK before=%d after=%d", diagBeforeBack.navCount, diagAfterBack.navCount)
+        sleep(2)
+        let diagAfterBack3 = requireDiagnostics(app, step: "after_detail_back_3s")
+        let visibleTop3 = mainShell.exists ? "main_tab_shell_root" : (detailBackBtn.exists ? "detail_back_button" : "other")
+        NSLog("[E2E] BACKSTATE t=3 navCount=%d visibleTop=%@", diagAfterBack3.navCount, visibleTop3)
         if !mainShell.waitForExistence(timeout: 5) {
             let homeTab = element(in: app, id: "bottom_tab_home")
             if homeTab.waitForExistence(timeout: 3) {

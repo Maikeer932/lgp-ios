@@ -36,6 +36,7 @@ struct SeriesScreenContent: View {
     @State private var descendingOrder = false
     @State private var inspectedEpisode: SeriesEpisodeCellUi? = nil
     @State private var scrollOffsetY: CGFloat = 0
+    @State private var containerSize: CGSize = .zero
 
     init(
         title: String,
@@ -78,28 +79,27 @@ struct SeriesScreenContent: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-            let containerW = geo.size.width
-            let containerH = geo.size.height
-            let isLandscapeHero = DetailLayoutPolicy.isLandscapeHero(posterAspectRatio: posterAspectRatio)
-            let heroHeight = DetailLayoutPolicy.heroHeight(
-                screenWidth: containerW,
-                screenHeight: containerH,
-                posterAspectRatio: posterAspectRatio
-            )
+        let containerW = containerSize.width
+        let containerH = containerSize.height
+        let isLandscapeHero = DetailLayoutPolicy.isLandscapeHero(posterAspectRatio: posterAspectRatio)
+        let heroHeight = DetailLayoutPolicy.heroHeight(
+            screenWidth: containerW,
+            screenHeight: containerH,
+            posterAspectRatio: posterAspectRatio
+        )
 
-            ZStack(alignment: .topLeading) {
-                LgDetailDynamicAmbientBackground(sampleURL: ambientSampleURL ?? posterURL)
+        ZStack(alignment: .topLeading) {
+            LgDetailDynamicAmbientBackground(sampleURL: ambientSampleURL ?? posterURL)
 
-                if posterURL != nil {
-                    LgDetailExtendedPosterBackdrop(
-                        posterURL: posterURL,
-                        heroHeight: heroHeight,
-                        isLandscapeCover: isLandscapeHero,
-                        width: containerW,
-                        scrollOffsetY: scrollOffsetY
-                    )
-                }
+            if posterURL != nil {
+                LgDetailExtendedPosterBackdrop(
+                    posterURL: posterURL,
+                    heroHeight: heroHeight,
+                    isLandscapeCover: isLandscapeHero,
+                    width: containerW,
+                    scrollOffsetY: scrollOffsetY
+                )
+            }
 
             ZStack {
                 ScrollView(.vertical, showsIndicators: false) {
@@ -309,7 +309,7 @@ struct SeriesScreenContent: View {
                     }
                     .padding(.top, 24)
                 }
-                .frame(width: containerW, alignment: .leading)
+                .frame(width: containerW > 0 ? containerW : nil, alignment: .leading)
                 .padding(.bottom, 40)
             }
             }
@@ -356,9 +356,19 @@ struct SeriesScreenContent: View {
                     .padding(.bottom, 16)
                 }
             }
+        }
+        .background {
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear {
+                        if geo.size.width > 0 && geo.size.height > 0 { containerSize = geo.size }
+                    }
+                    .onChange(of: geo.size) { newSize in
+                        if newSize.width > 0 && newSize.height > 0 && newSize != containerSize {
+                            containerSize = newSize
+                        }
+                    }
             }
-            .frame(width: containerW, height: containerH)
-            .clipped()
         }
         .coordinateSpace(name: "seriesScrollSpace")
         .preferredColorScheme(.dark)

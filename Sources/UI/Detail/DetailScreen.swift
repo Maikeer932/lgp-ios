@@ -116,6 +116,16 @@ struct LgCenteredFlowLayout: Layout {
     }
 }
 
+private struct LgContainerSizePreferenceKey: PreferenceKey {
+    static var defaultValue: CGSize = .zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        let next = nextValue()
+        if next.width > 0 && next.height > 0 {
+            value = next
+        }
+    }
+}
+
 /// 详情页主内容（1:1 照抄安卓 DetailScreen.kt & §4.7，对应 03_detail_* 与 03b_detail_minimal）。
 struct DetailScreenContent: View {
     let title: String
@@ -161,6 +171,7 @@ struct DetailScreenContent: View {
     @State private var scrollOffsetY: CGFloat = 0
     @State private var lastRawScrollMinY: CGFloat = 0
     @State private var scrollPrefCallbackCount: Int = 0
+    @State private var containerSize: CGSize = .zero
 
     private var metaLine2: String {
         var parts: [String] = []
@@ -171,30 +182,29 @@ struct DetailScreenContent: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-            let containerW = geo.size.width
-            let containerH = geo.size.height
-            let isLandscapeHero = DetailLayoutPolicy.isLandscapeHero(posterAspectRatio: posterAspectRatio)
-            let heroHeight = DetailLayoutPolicy.heroHeight(
-                screenWidth: containerW,
-                screenHeight: containerH,
-                posterAspectRatio: posterAspectRatio
-            )
+        let containerW = containerSize.width
+        let containerH = containerSize.height
+        let isLandscapeHero = DetailLayoutPolicy.isLandscapeHero(posterAspectRatio: posterAspectRatio)
+        let heroHeight = DetailLayoutPolicy.heroHeight(
+            screenWidth: containerW,
+            screenHeight: containerH,
+            posterAspectRatio: posterAspectRatio
+        )
 
-            ZStack(alignment: .top) {
-                LgDetailDynamicAmbientBackground(sampleURL: ambientSampleURL ?? posterURL)
+        ZStack(alignment: .top) {
+            LgDetailDynamicAmbientBackground(sampleURL: ambientSampleURL ?? posterURL)
 
-                if posterURL != nil {
-                    LgDetailExtendedPosterBackdrop(
-                        posterURL: posterURL,
-                        heroHeight: heroHeight,
-                        isLandscapeCover: isLandscapeHero,
-                        width: containerW,
-                        scrollOffsetY: scrollOffsetY,
-                        rawScrollMinY: lastRawScrollMinY,
-                        scrollCallbackCount: scrollPrefCallbackCount
-                    )
-                }
+            if posterURL != nil {
+                LgDetailExtendedPosterBackdrop(
+                    posterURL: posterURL,
+                    heroHeight: heroHeight,
+                    isLandscapeCover: isLandscapeHero,
+                    width: containerW,
+                    scrollOffsetY: scrollOffsetY,
+                    rawScrollMinY: lastRawScrollMinY,
+                    scrollCallbackCount: scrollPrefCallbackCount
+                )
+            }
 
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: false) {
@@ -254,7 +264,7 @@ struct DetailScreenContent: View {
                                 .id("info")
                         }
                     }
-                    .frame(width: containerW, alignment: .leading)
+                    .frame(width: containerW > 0 ? containerW : nil, alignment: .leading)
                     .padding(.bottom, 48)
                 }
                 .onAppear {
@@ -339,9 +349,16 @@ struct DetailScreenContent: View {
                 }
                 .padding(.horizontal, 16)
             }
+        }
+        .background {
+            GeometryReader { geo in
+                Color.clear.preference(key: LgContainerSizePreferenceKey.self, value: geo.size)
             }
-            .frame(width: containerW, height: containerH)
-            .clipped()
+        }
+        .onPreferenceChange(LgContainerSizePreferenceKey.self) { newSize in
+            if newSize.width > 0 && newSize.height > 0 && newSize != containerSize {
+                containerSize = newSize
+            }
         }
         .coordinateSpace(name: "detailScrollSpace")
         .preferredColorScheme(.dark)
