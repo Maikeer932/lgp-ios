@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 struct ApiError: Error, LocalizedError, Equatable {
@@ -415,19 +416,30 @@ final class EmbyApiClient: HomeDataSource, @unchecked Sendable {
 
     // --- 播放接口（PlaybackInfo / Playing / Progress / Stopped / ActiveEncodings / 外挂字幕） ---
 
+    private func deviceIdHash8() -> String {
+        let digest = SHA256.hash(data: Data(sessionStore.deviceId.utf8))
+        return digest.prefix(4).map { String(format: "%02x", $0) }.joined()
+    }
+
     func getPlaybackInfo(
         userId: String,
         itemId: String,
         reason: PlaybackInfoReason = .startPlayback
     ) async throws -> PlaybackInfoResponse {
         requestCounter.recordPlaybackInfoReason(reason, serverId: activeServerId())
+        let isPlayback = (reason != .prefetch)
+        E2ETraceBuffer.recordPlayerDiag("[E2E] SESSION op=info isPlayback=\(isPlayback ? 1 : 0) devHash=\(deviceIdHash8())")
         let body = PlaybackInfoRequestBody(
             userId: userId,
             maxStreamingBitrate: EmbyDeviceProfile.defaultOriginalBitrate,
-            autoOpenLiveStream: true,
+            autoOpenLiveStream: isPlayback,
+            isPlayback: isPlayback,
             deviceProfile: EmbyDeviceProfile.forMpv()
         )
-        let urlStr = Self.buildURL("\(activeBaseUrl())/Items/\(itemId)/PlaybackInfo", query: [("UserId", userId)])
+        let urlStr = Self.buildURL("\(activeBaseUrl())/Items/\(itemId)/PlaybackInfo", query: [
+            ("UserId", userId),
+            ("IsPlayback", isPlayback ? "true" : "false"),
+        ])
         var req = try makeRequest(urlString: urlStr, method: "POST")
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.httpBody = try encoder.encode(body)
@@ -435,6 +447,7 @@ final class EmbyApiClient: HomeDataSource, @unchecked Sendable {
     }
 
     func reportPlaybackStart(_ report: PlaybackReportRequest) async throws {
+        E2ETraceBuffer.recordPlayerDiag("[E2E] SESSION op=playing isPlayback=1 devHash=\(deviceIdHash8())")
         var req = try makeRequest(urlString: "\(activeBaseUrl())/Sessions/Playing", method: "POST")
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.httpBody = try encoder.encode(report)
@@ -449,6 +462,7 @@ final class EmbyApiClient: HomeDataSource, @unchecked Sendable {
     }
 
     func reportPlaybackStopped(_ report: PlaybackReportRequest) async throws {
+        E2ETraceBuffer.recordPlayerDiag("[E2E] SESSION op=stopped isPlayback=0 devHash=\(deviceIdHash8())")
         var req = try makeRequest(urlString: "\(activeBaseUrl())/Sessions/Playing/Stopped", method: "POST")
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.httpBody = try encoder.encode(report)

@@ -4,6 +4,7 @@ import SwiftUI
 @main
 struct LiuguangPlayerApp: App {
     @UIApplicationDelegateAdaptor(LgAppDelegate.self) private var appDelegate
+    @Environment(\.scenePhase) private var scenePhase
     private let snapshotScene: SnapshotScene?
     private let isSnapshotTour: Bool
     @StateObject private var appEnv: AppEnvironment
@@ -17,6 +18,7 @@ struct LiuguangPlayerApp: App {
         let resetForE2E = CommandLine.arguments.contains("-e2e-reset")
             || ProcessInfo.processInfo.environment["LG_E2E_RESET"] == "1"
         LgVideoToolboxProbe.prepareOnce()
+        LocalStreamProxy.shared.ensureListening()
         LgCrashAndSessionMonitor.shared.installIfNeeded(suppressAlert: resetForE2E || tourMode || scene != nil)
         _appEnv = StateObject(wrappedValue: AppEnvironment(resetForE2E: resetForE2E))
 
@@ -44,6 +46,11 @@ struct LiuguangPlayerApp: App {
                 }
             }
             .preferredColorScheme(.dark)
+            .onChange(of: scenePhase) { newPhase in
+                if newPhase == .active {
+                    LocalStreamProxy.shared.ensureListeningOnForeground()
+                }
+            }
         }
     }
 }

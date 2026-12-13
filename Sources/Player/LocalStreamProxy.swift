@@ -125,6 +125,35 @@ final class LocalStreamProxy: @unchecked Sendable {
         return finalPort
     }
 
+    /// 查询当前 listener 状态与端口（用于每次 loadfile 前自检与 [E2E] PROXY 日志）。
+    func listenerStatus() -> (state: String, port: UInt16) {
+        lock.lock()
+        let curListener = listener
+        let curPort = listenPort
+        lock.unlock()
+        guard let curListener else {
+            return ("none", 0)
+        }
+        let stateStr: String
+        switch curListener.state {
+        case .ready: stateStr = "ready"
+        case .setup: stateStr = "setup"
+        case .waiting: stateStr = "waiting"
+        case .failed: stateStr = "failed"
+        case .cancelled: stateStr = "cancelled"
+        @unknown default: stateStr = "unknown"
+        }
+        return (stateStr, curPort)
+    }
+
+    /// App 回到前台时自检 listener：若非 ready 则自动重建。
+    func ensureListeningOnForeground() {
+        let status = listenerStatus()
+        if status.state != "ready" || status.port == 0 {
+            _ = ensureListening()
+        }
+    }
+
     /// 注册一个直放代理会话，返回 `http://127.0.0.1:<port>/stream/<token>/<sessionId>`。
     func registerSession(
         itemId: String,

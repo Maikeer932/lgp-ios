@@ -268,21 +268,21 @@ final class MpvPlayerController: ObservableObject {
         transcodeSeekTask?.cancel()
         subtitleDownloadTask?.cancel()
 
-        let shouldReportStop = didReportPlaying && !activeMediaSourceId.isEmpty
+        let shouldReportStop = (didReportPlaying || !activePlaySessionId.isEmpty) && !activeMediaSourceId.isEmpty
         let report = currentReportRequest(paused: true)
         let wasTranscoding = isTranscoding
         let sessionId = activePlaySessionId
         let client = apiClient
 
         if shouldReportStop {
-            Task.detached(priority: .utility) {
+            Task.detached(priority: .userInitiated) {
                 try? await client.reportPlaybackStopped(report)
                 if wasTranscoding && !sessionId.isEmpty {
                     await client.stopActiveEncodings(playSessionId: sessionId)
                 }
             }
         } else if wasTranscoding && !sessionId.isEmpty {
-            Task.detached(priority: .utility) {
+            Task.detached(priority: .userInitiated) {
                 await client.stopActiveEncodings(playSessionId: sessionId)
             }
         }
@@ -396,38 +396,45 @@ final class MpvPlayerController: ObservableObject {
             var usingProxy = false
             let effectivePlayURL: String = {
                 if useLocalProxy, let upstreamURL = URL(string: resolved.url) {
-                    let capturedApiClient = apiClient
-                    let capturedUserId = active.userId
-                    let capturedItemId = itemId
-                    let capturedBaseUrl = active.activeUrl
-                    let capturedToken = active.accessToken
-                    if let proxyURL = LocalStreamProxy.shared.registerSession(
-                        itemId: itemId,
-                        upstreamURL: upstreamURL,
-                        headers: ["X-Emby-Authorization": authHeader],
-                        isGallery: active.isGallery,
-                        refreshCallback: {
-                            guard let refreshed = try? await capturedApiClient.getPlaybackInfo(
-                                userId: capturedUserId,
-                                itemId: capturedItemId,
-                                reason: .retry403
-                            ), let src = refreshed.mediaSources.first else {
-                                return nil
+                    _ = LocalStreamProxy.shared.ensureListening()
+                    let status = LocalStreamProxy.shared.listenerStatus()
+                    E2ETraceBuffer.recordPlayerDiag("[E2E] PROXY state=\(status.state) port=\(status.port)")
+                    if status.state == "ready", status.port > 0 {
+                        let capturedApiClient = apiClient
+                        let capturedUserId = active.userId
+                        let capturedItemId = itemId
+                        let capturedBaseUrl = active.activeUrl
+                        let capturedToken = active.accessToken
+                        if let proxyURL = LocalStreamProxy.shared.registerSession(
+                            itemId: itemId,
+                            upstreamURL: upstreamURL,
+                            headers: ["X-Emby-Authorization": authHeader],
+                            isGallery: active.isGallery,
+                            refreshCallback: {
+                                guard let refreshed = try? await capturedApiClient.getPlaybackInfo(
+                                    userId: capturedUserId,
+                                    itemId: capturedItemId,
+                                    reason: .retry403
+                                ), let src = refreshed.mediaSources.first else {
+                                    return nil
+                                }
+                                let res = PlaybackStreamResolver.resolve(
+                                    baseUrl: capturedBaseUrl,
+                                    itemId: capturedItemId,
+                                    mediaSource: src,
+                                    playSessionId: refreshed.playSessionId,
+                                    token: capturedToken,
+                                    startTimeTicks: 0
+                                )
+                                return URL(string: res.url)
                             }
-                            let res = PlaybackStreamResolver.resolve(
-                                baseUrl: capturedBaseUrl,
-                                itemId: capturedItemId,
-                                mediaSource: src,
-                                playSessionId: refreshed.playSessionId,
-                                token: capturedToken,
-                                startTimeTicks: 0
-                            )
-                            return URL(string: res.url)
+                        ) {
+                            usingProxy = true
+                            return proxyURL.absoluteString
                         }
-                    ) {
-                        usingProxy = true
-                        return proxyURL.absoluteString
                     }
+                } else {
+                    E2ETraceBuffer.recordPlayerDiag("[E2E] PROXY state=bypass port=0")
                 }
                 if !resolved.isTranscoding,
                    let cached = PlaybackPrewarmer.shared.redirectCache.get(key: resolved.url) {

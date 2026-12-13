@@ -613,7 +613,7 @@ final class E2ESmokeTests: XCTestCase {
         let isFullSuite = (ProcessInfo.processInfo.environment["LG_E2E_FULL_PLAYBACK"] == "1")
         let itemIds: [String] = isFullSuite
             ? ["93715", "91616", "94795", "93094", "92251"]
-            : ["93715", "91616", "93715"]
+            : ["93715", "91616", "93715", "91616"]
 
         let queueArg = itemIds.joined(separator: ",")
         guard let app = launchAndLogin(openDetailItemId: queueArg) else { return }
@@ -730,8 +730,11 @@ final class E2ESmokeTests: XCTestCase {
             // M1-P2：只对 93715 第 1 部在播放完成后做拖动（seek）测试，跳到片长 50% 处，读数以 App 侧 SEEKTRACE 为准
             if seqIdx == 0 && itemId == "93715" {
                 let dur = latestSnap.dur
-                let targetSec = dur > 0 ? (dur * 0.5) : 0.0
                 let posBeforeSeek = latestSnap.pos
+                let thumbDx = dur > 0 ? max(0.02, min(0.95, posBeforeSeek / dur)) : 0.05
+                // 若续播起点已在片长 50% 附近导致拖动距离过短，改拖到 25% 处以确保真正触发拖动事件
+                let targetDx: CGFloat = abs(thumbDx - 0.5) < 0.12 ? 0.25 : 0.5
+                let targetSec = dur > 0 ? (dur * Double(targetDx)) : 0.0
                 var seekMs = -1
                 var advancedAfter = 0.0
 
@@ -742,9 +745,8 @@ final class E2ESmokeTests: XCTestCase {
                 }
 
                 if dur > 20.0 && seekSlider.exists {
-                    let thumbDx = max(0.02, min(0.95, posBeforeSeek / dur))
                     let dragStart = seekSlider.coordinate(withNormalizedOffset: CGVector(dx: thumbDx, dy: 0.5))
-                    let dragEnd = seekSlider.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                    let dragEnd = seekSlider.coordinate(withNormalizedOffset: CGVector(dx: targetDx, dy: 0.5))
                     dragStart.press(forDuration: 0.1, thenDragTo: dragEnd)
 
                     // 等待 App 侧 SEEKTRACE 落盘（包含 firstAdvance 和 firstAdvance 后 5 秒的 advancedAfter）

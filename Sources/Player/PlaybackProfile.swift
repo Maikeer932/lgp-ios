@@ -4,12 +4,14 @@ struct PlaybackInfoRequestBody: Encodable, Equatable {
     let userId: String
     let maxStreamingBitrate: Int64
     var autoOpenLiveStream: Bool = true
+    var isPlayback: Bool = true
     let deviceProfile: EmbyDeviceProfile
 
     enum CodingKeys: String, CodingKey {
         case userId = "UserId"
         case maxStreamingBitrate = "MaxStreamingBitrate"
         case autoOpenLiveStream = "AutoOpenLiveStream"
+        case isPlayback = "IsPlayback"
         case deviceProfile = "DeviceProfile"
     }
 }
