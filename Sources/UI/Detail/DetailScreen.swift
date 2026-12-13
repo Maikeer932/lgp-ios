@@ -192,9 +192,9 @@ struct DetailScreenContent: View {
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 0) {
-                        // 追踪滚动顶部偏移：上滑时背景跟着上移，顶部下拉回弹时 minY > 0 -> scrolled = 0 背景不动
+                        // 追踪滚动顶部偏移：height: 1 确保 SwiftUI ScrollView 100% 触发 GeometryReader 布局更新
                         Color.clear
-                            .frame(height: 0)
+                            .frame(height: 1)
                             .background(
                                 GeometryReader { geo in
                                     Color.clear.preference(

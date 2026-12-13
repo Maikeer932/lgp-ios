@@ -84,6 +84,8 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
         }
 
         func sync(request: PlaybackLaunchRequest?, from anchor: UIViewController) {
+            let ts = ProcessInfo.processInfo.systemUptime
+            NSLog("[E2E] TRACE presenter.sync t=%.3f req=%@ isDismissing=%d hasVC=%d", ts, request?.itemId ?? "nil", isDismissing ? 1 : 0, presentedVC != nil ? 1 : 0)
             if let request {
                 if presentedRequestId == request.id, presentedVC != nil {
                     return
@@ -97,6 +99,7 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
                     pendingRequest = request
                     existing.dismiss(animated: false) { [weak self] in
                         guard let self else { return }
+                        NSLog("[E2E] TRACE presenter.replaceDismissDone t=%.3f", ProcessInfo.processInfo.systemUptime)
                         self.isDismissing = false
                         self.presentedVC = nil
                         self.presentedRequestId = nil
@@ -149,6 +152,7 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
             presentedVC = vc
 
             host.present(vc, animated: true) { [weak self] in
+                NSLog("[E2E] TRACE presenter.presentDone t=%.3f itemId=%@", ProcessInfo.processInfo.systemUptime, request.itemId)
                 self?.requestWindowOrientation(.landscapeRight, on: vc)
             }
         }
@@ -159,6 +163,7 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
                 requestWindowOrientation(.portrait, on: anchor.view.window?.rootViewController ?? anchor)
                 return
             }
+            NSLog("[E2E] TRACE presenter.dismissStart t=%.3f", ProcessInfo.processInfo.systemUptime)
             isDismissing = true
             LgOrientationManager.allowedOrientations = .portrait
             let presenter = vc.presentingViewController ?? anchor
@@ -166,6 +171,7 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
             requestWindowOrientation(.portrait, on: presenter)
             vc.dismiss(animated: true) { [weak self] in
                 guard let self else { return }
+                NSLog("[E2E] TRACE presenter.dismissCallback t=%.3f", ProcessInfo.processInfo.systemUptime)
                 self.requestWindowOrientation(.portrait, on: presenter)
                 // 等待一帧确认竖屏几何更新后再释放关闭状态
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
@@ -176,6 +182,7 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
                     self.isDismissing = false
                     self.presentedVC = nil
                     self.presentedRequestId = nil
+                    NSLog("[E2E] TRACE presenter.dismissFinished t=%.3f hasPending=%d", ProcessInfo.processInfo.systemUptime, self.pendingRequest != nil ? 1 : 0)
                     if let next = self.pendingRequest {
                         self.pendingRequest = nil
                         self.present(request: next, from: anchor)

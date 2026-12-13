@@ -194,9 +194,12 @@ final class AppEnvironment: ObservableObject {
 
     /// 仅在 -e2e-reset 下供连播 3 部用例在同一会话内切到下一部详情页。
     func advanceE2EDetailQueue() {
-        guard !e2ePendingDetailQueue.isEmpty else { return }
+        guard !e2ePendingDetailQueue.isEmpty else {
+            NSLog("[E2E] TRACE advanceE2EDetailQueue empty t=%.3f", ProcessInfo.processInfo.systemUptime)
+            return
+        }
         let nextId = e2ePendingDetailQueue.removeFirst()
-        // 清理该目标的旧缓存以验证退出后主线程能立刻发出新请求
+        NSLog("[E2E] TRACE advanceE2EDetailQueue nextId=%@ t=%.3f", nextId, ProcessInfo.processInfo.systemUptime)
         let key = "\(apiClient.activeServerId())::\(nextId)"
         detailVMs.removeValue(forKey: key)
         navPath = [.detail(itemId: nextId, preview: nil)]

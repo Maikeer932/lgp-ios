@@ -256,6 +256,9 @@ final class E2EFrameHitchMonitor: ObservableObject {
             }
             if dt > safeNominal * 1.5 {
                 hitchCount += 1
+                if dtMs > 250 {
+                    NSLog("[E2E] HITCH dtMs=%d totalFrames=%d", Int(dtMs.rounded()), totalFrames)
+                }
             }
         }
         lastTimestamp = now

@@ -102,7 +102,7 @@ struct SeriesScreenContent: View {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
                     Color.clear
-                        .frame(height: 0)
+                        .frame(height: 1)
                         .background(
                             GeometryReader { geo in
                                 Color.clear.preference(
@@ -145,6 +145,7 @@ struct SeriesScreenContent: View {
                             useMaterial: false,
                             action: onPrimaryPlay
                         )
+                        .accessibilityIdentifier("detail_play_button")
                         .padding(.horizontal, 36)
 
                         HStack(spacing: 6) {

@@ -594,9 +594,10 @@ struct LiveDetailScreen: View {
                 }
             }
         }
-        .task {
+        .task(id: vm.itemId) {
             await vm.ensureLoaded()
         }
+        .id(vm.itemId)
         .lgHideNavBarWithSwipeBack()
     }
 }

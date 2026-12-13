@@ -58,9 +58,12 @@ final class SnapshotTourTests: XCTestCase {
         let tourStart = Date()
         var app = launchTour(startIndex: 0)
         var failedScenes: [String] = []
+        var restartCount = 0
 
         for (idx, sceneName) in Self.allScenes.enumerated() {
+            let sceneStart = Date()
             if app.state != .runningForeground {
+                restartCount += 1
                 app = launchTour(startIndex: idx)
             }
 
@@ -78,27 +81,27 @@ final class SnapshotTourTests: XCTestCase {
                 Thread.sleep(forTimeInterval: 0.1)
             }
             if !matched {
-                // 仅在异常时重启到当前 scene 恢复
+                restartCount += 1
                 app.terminate()
                 app = launchTour(startIndex: idx)
                 let retryReady = app.descendants(matching: .any)["lg_shot_current_scene"].firstMatch.waitForExistence(timeout: 8)
                 if !retryReady {
-                    NSLog("[SHOT] %@ fail", sceneName)
+                    NSLog("[SHOT] %@ fail (%.2fs)", sceneName, Date().timeIntervalSince(sceneStart))
                     failedScenes.append(sceneName)
                     continue
                 }
             }
 
             // 等待本地图片与布局渲染稳定（一次启动连续切换）
-            Thread.sleep(forTimeInterval: 0.8)
+            Thread.sleep(forTimeInterval: 0.4)
 
             let shot = XCUIScreen.main.screenshot()
             let fileURL = dirURL.appendingPathComponent("\(sceneName).png")
             do {
                 try shot.pngRepresentation.write(to: fileURL, options: .atomic)
-                NSLog("[SHOT] %@ ok", sceneName)
+                NSLog("[SHOT] %@ ok (%.2fs)", sceneName, Date().timeIntervalSince(sceneStart))
             } catch {
-                NSLog("[SHOT] %@ fail", sceneName)
+                NSLog("[SHOT] %@ fail (%.2fs)", sceneName, Date().timeIntervalSince(sceneStart))
                 failedScenes.append(sceneName)
             }
 
@@ -108,6 +111,7 @@ final class SnapshotTourTests: XCTestCase {
                 if nextBtn.exists {
                     nextBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
                 } else {
+                    restartCount += 1
                     app.terminate()
                     app = launchTour(startIndex: idx + 1)
                 }
@@ -116,7 +120,7 @@ final class SnapshotTourTests: XCTestCase {
 
         app.terminate()
         let totalElapsed = Date().timeIntervalSince(tourStart)
-        NSLog("[SHOT] TOTAL count=%d failed=%d elapsed=%.1fs", Self.allScenes.count, failedScenes.count, totalElapsed)
+        NSLog("[SHOT] TOTAL count=%d failed=%d restarts=%d elapsed=%.1fs", Self.allScenes.count, failedScenes.count, restartCount, totalElapsed)
         XCTAssertTrue(failedScenes.isEmpty, "[SHOT] 以下场景截图失败：\(failedScenes.joined(separator: ", "))")
     }
 }

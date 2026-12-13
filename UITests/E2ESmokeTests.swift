@@ -439,18 +439,24 @@ final class E2ESmokeTests: XCTestCase {
             if seqIdx == 0 {
                 let backdrop = element(in: app, id: "detail_backdrop_layer")
                 if backdrop.waitForExistence(timeout: 5) {
-                    let y0 = backdrop.frame.minY
+                    let readOffset: () -> Double = {
+                        if let raw = backdrop.value as? String, let v = Double(raw) {
+                            return v
+                        }
+                        return Double(backdrop.frame.minY)
+                    }
+                    let y0 = readOffset()
                     let pullStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
                     let pullEnd = pullStart.withOffset(CGVector(dx: 0, dy: 200))
                     pullStart.press(forDuration: 0.05, thenDragTo: pullEnd, withVelocity: .slow, thenHoldForDuration: 0.2)
-                    let yPull = backdrop.frame.minY
+                    let yPull = readOffset()
                     let pullDownDelta = abs(yPull - y0)
 
                     let scrollStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
                     let scrollEnd = scrollStart.withOffset(CGVector(dx: 0, dy: -300))
                     scrollStart.press(forDuration: 0.05, thenDragTo: scrollEnd)
                     usleep(400_000)
-                    let yUp = backdrop.frame.minY
+                    let yUp = readOffset()
                     let scrollUpDelta = y0 - yUp
 
                     NSLog("[E2E] BACKDROP pullDownDelta=%.1f scrollUpDelta=%.1f", pullDownDelta, scrollUpDelta)

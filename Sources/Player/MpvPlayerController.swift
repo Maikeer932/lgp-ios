@@ -19,7 +19,7 @@ final class MpvPlayerController: ObservableObject {
     @Published var videoWidth: Int = 0
     @Published var videoHeight: Int = 0
     @Published var videoCodec: String = "-"
-    @Published var hwdecCurrent: String = "no"
+    @Published var hwdecCurrent: String = "pending"
     @Published var frameDropCount: Int = 0
     @Published var decoderFrameDropCount: Int = 0
     @Published var bufferAheadSeconds: Double = 0
@@ -208,6 +208,7 @@ final class MpvPlayerController: ObservableObject {
     func shutdown() {
         guard !isShuttingDown else { return }
         isShuttingDown = true
+        NSLog("[E2E] TRACE mpv.shutdownStart t=%.3f itemId=%@ didReportPlaying=%d", ProcessInfo.processInfo.systemUptime, itemId, didReportPlaying ? 1 : 0)
 
         progressTimerTask?.cancel()
         transcodeSeekTask?.cancel()
@@ -272,11 +273,14 @@ final class MpvPlayerController: ObservableObject {
         progressPolicy.reset()
 
         do {
+            let t0 = ProcessInfo.processInfo.systemUptime
             let info = try await apiClient.getPlaybackInfo(
                 userId: active.userId,
                 itemId: itemId,
                 reason: reason
             )
+            let tInfo = ProcessInfo.processInfo.systemUptime - t0
+            NSLog("[E2E] TRACE mpv.playbackInfoDone t=%.3f elapsed=%.2fs itemId=%@", ProcessInfo.processInfo.systemUptime, tInfo, itemId)
             guard !isShuttingDown else { return }
             guard let source = info.mediaSources.first else {
                 isLoading = false
@@ -400,7 +404,7 @@ final class MpvPlayerController: ObservableObject {
             mpv_set_option_string(handle, "framedrop", "vo")
             mpv_set_option_string(handle, "vd-lavc-dr", "yes")
 
-            // 问题 C：显式设置 cache-secs=10，防止 cache=yes 时默认 3600s 疯狂预读爆拉流量
+            // 问题 C：显式设置 cache-secs=10，防止 cache=yes 时默认 3600s 疯狂预读爆拉流量（不改 stream-buffer-size 保持默认避免拖慢起播）
             mpv_set_option_string(handle, "cache", "yes")
             mpv_set_option_string(handle, "cache-secs", "10")
             mpv_set_option_string(handle, "cache-on-disk", "no")
@@ -410,7 +414,6 @@ final class MpvPlayerController: ObservableObject {
             mpv_set_option_string(handle, "demuxer-lavf-analyzeduration", "1.5")
             mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
             mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
-            mpv_set_option_string(handle, "stream-buffer-size", "256KiB")
 
             mpv_set_option_string(handle, "network-timeout", "20")
             mpv_set_option_string(handle, "tls-verify", "yes")
@@ -696,10 +699,23 @@ final class MpvPlayerController: ObservableObject {
             playbackRestarted = true
             let elapsed = max(0, ProcessInfo.processInfo.systemUptime - startupBeginTime)
             startupElapsedSeconds = elapsed
-            NSLog(
-                "[Player] 起播 %.2f 秒 itemId=%@ transcoding=%@ hwdec=%@ codec=%@ res=%dx%d drops=%d/%d",
-                elapsed, itemId, isTranscoding ? "yes" : "no", hwdecCurrent, videoCodec, videoWidth, videoHeight, frameDropCount, decoderFrameDropCount
-            )
+            // 主动在 mpvCommandQueue 上读回真实 hwdec-current 与 video-codec，不依赖初始默认值
+            if let handle = mpv {
+                mpvCommandQueue.async { [weak self] in
+                    Self.assertNotMainThread("read_hwdec_current_on_restart")
+                    let realHwdec = Self.getStringOnQueue(handle: handle, name: "hwdec-current") ?? ""
+                    let realCodec = Self.getStringOnQueue(handle: handle, name: "video-codec") ?? ""
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.isShuttingDown else { return }
+                        self.hwdecCurrent = realHwdec.isEmpty ? "no" : realHwdec
+                        if !realCodec.isEmpty { self.videoCodec = realCodec }
+                        NSLog(
+                            "[Player] 起播 %.2f 秒 itemId=%@ transcoding=%@ hwdec=%@ codec=%@ res=%dx%d drops=%d/%d",
+                            elapsed, self.itemId, self.isTranscoding ? "yes" : "no", self.hwdecCurrent, self.videoCodec, self.videoWidth, self.videoHeight, self.frameDropCount, self.decoderFrameDropCount
+                        )
+                    }
+                }
+            }
             reportStartNonBlocking()
             startPeriodicProgressTimer()
         }
