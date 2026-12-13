@@ -84,7 +84,7 @@ struct LgBottomBar: View {
                             )
                     }
                 }
-                .overlay {
+                .background {
                     Color.clear
                         .allowsHitTesting(false)
                         .accessibilityElement()

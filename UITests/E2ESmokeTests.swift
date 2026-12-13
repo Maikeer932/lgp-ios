@@ -770,6 +770,24 @@ final class E2ESmokeTests: XCTestCase {
             let playerCloseMs = Int(Date().timeIntervalSince(playerCloseStart) * 1000.0)
             if seqIdx == 0 {
                 NSLog("[E2E] NAV detailOpenMs=%d playerOpenMs=%d playerCloseMs=%d", Self.measuredDetailOpenMs, playerOpenMs, playerCloseMs)
+                if playBtn.exists {
+                    let screenW = Int(app.frame.width.rounded())
+                    let pf = playBtn.frame
+                    let playW = Int(pf.width.rounded())
+                    let playMinX = Int(pf.minX.rounded())
+                    let playMaxX = Int(pf.maxX.rounded())
+                    NSLog("[E2E] DETAILW playW=%d screenW=%d minX=%d maxX=%d", playW, screenW, playMinX, playMaxX)
+                    XCTAssertGreaterThanOrEqual(
+                        playMinX,
+                        -E2EThresholds.layoutWidthTolerancePt,
+                        "[E2E] 退出播放器后详情页左偏：minX=\(playMinX) < 0"
+                    )
+                    XCTAssertLessThanOrEqual(
+                        playMaxX,
+                        screenW + E2EThresholds.layoutWidthTolerancePt,
+                        "[E2E] 退出播放器后详情页横向溢出：maxX=\(playMaxX) > screenW=\(screenW)"
+                    )
+                }
             }
 
             // 退出播放页 3 秒后检查存活 mpv 实例数并输出完整 MPVOPTS / PTRACE / PSTAGE / MEM

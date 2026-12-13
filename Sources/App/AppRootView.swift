@@ -172,7 +172,7 @@ struct AppRootView: View {
             }
             .frame(width: w)
             .frame(maxHeight: .infinity)
-            .overlay {
+            .background {
                 Color.clear
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .allowsHitTesting(false)
@@ -292,6 +292,7 @@ enum E2ETraceBuffer {
         case presentDone
         case mpvCreated
         case loadfileSent
+        case firstByte
         case firstFrame
         case backTap
         case quitSent
@@ -306,6 +307,7 @@ enum E2ETraceBuffer {
         var presentDone: Int = -1
         var mpvCreated: Int = -1
         var loadfileSent: Int = -1
+        var firstByte: Int = -1
         var firstFrame: Int = -1
         var backTap: Int = -1
         var quitSent: Int = -1
@@ -314,7 +316,7 @@ enum E2ETraceBuffer {
         var emitted: Bool = false
 
         func formatLine() -> String {
-            "[E2E] PSTAGE id=\(itemId) seq=\(seq) tap=0 presentDone=\(presentDone) mpvCreated=\(mpvCreated) loadfileSent=\(loadfileSent) firstFrame=\(firstFrame) backTap=\(backTap) quitSent=\(quitSent) destroyed=\(destroyed) dismissDone=\(dismissDone)"
+            "[E2E] PSTAGE id=\(itemId) seq=\(seq) tap=0 presentDone=\(presentDone) mpvCreated=\(mpvCreated) loadfileSent=\(loadfileSent) firstByte=\(firstByte) firstFrame=\(firstFrame) backTap=\(backTap) quitSent=\(quitSent) destroyed=\(destroyed) dismissDone=\(dismissDone)"
         }
     }
 
@@ -392,6 +394,8 @@ enum E2ETraceBuffer {
             if session.mpvCreated < 0 { session.mpvCreated = ms }
         case .loadfileSent:
             if session.loadfileSent < 0 { session.loadfileSent = ms }
+        case .firstByte:
+            if session.firstByte < 0 { session.firstByte = ms }
         case .firstFrame:
             if session.firstFrame < 0 { session.firstFrame = ms }
         case .backTap:

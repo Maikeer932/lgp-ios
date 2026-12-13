@@ -75,9 +75,9 @@ struct PlayerCoreScreen: View {
                     .scaleEffect(1.2)
             }
 
-            if let err = controller.errorMessage {
+            if controller.errorMessage != nil {
                 VStack(spacing: 14) {
-                    Text(err)
+                    Text("播放失败")
                         .lgTextStyle(LgType.subhead)
                         .foregroundColor(.white)
                         .multilineTextAlignment(.center)
@@ -199,6 +199,10 @@ struct PlayerCoreScreen: View {
                             Text("布局：n=\(controller.diagLayoutCount) bounds=\(controller.diagBoundsText) drawable=\(controller.diagDrawableText) scale=\(controller.diagScaleText)")
                             Text(String(format: "swapchain 重建：%d · 内存：%.1f MB", controller.diagSwapchainRebuildCount, controller.diagMemoryMB))
                             Text(String(format: "缓冲领先：%.1f 秒 · 速度：%@", controller.bufferAheadSeconds, Self.formatSpeed(controller.cacheSpeedBytesPerSec)))
+                            if controller.networkRetryCount > 0 || !controller.diagLastError.isEmpty {
+                                Text("重试次数：\(controller.networkRetryCount)\(controller.diagLastError.isEmpty ? "" : " · \(controller.diagLastError)")")
+                                    .foregroundColor(.orange)
+                            }
                         }
                         .lgTextStyle(LgType.caption2, tabularNums: true)
                         .foregroundColor(Color.white.opacity(0.92))
@@ -220,7 +224,8 @@ struct PlayerCoreScreen: View {
 
             // 仅在 -e2e-reset 模式下挂载播放器状态探针（不输出片名）
             if CommandLine.arguments.contains("-e2e-reset") {
-                let errClean = (controller.errorMessage ?? "")
+                let rawErr = controller.diagLastError.isEmpty ? (controller.errorMessage ?? "") : controller.diagLastError
+                let errClean = rawErr
                     .replacingOccurrences(of: ";", with: " ")
                     .replacingOccurrences(of: "\n", with: " ")
                 let hwClean = controller.hwdecCurrent

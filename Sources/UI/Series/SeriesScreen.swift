@@ -78,26 +78,28 @@ struct SeriesScreenContent: View {
     }
 
     var body: some View {
-        let screen = UIScreen.main.bounds
-        let isLandscapeHero = DetailLayoutPolicy.isLandscapeHero(posterAspectRatio: posterAspectRatio)
-        let heroHeight = DetailLayoutPolicy.heroHeight(
-            screenWidth: screen.width,
-            screenHeight: screen.height,
-            posterAspectRatio: posterAspectRatio
-        )
+        GeometryReader { geo in
+            let containerW = geo.size.width
+            let containerH = geo.size.height
+            let isLandscapeHero = DetailLayoutPolicy.isLandscapeHero(posterAspectRatio: posterAspectRatio)
+            let heroHeight = DetailLayoutPolicy.heroHeight(
+                screenWidth: containerW,
+                screenHeight: containerH,
+                posterAspectRatio: posterAspectRatio
+            )
 
-        ZStack(alignment: .topLeading) {
-            LgDetailDynamicAmbientBackground(sampleURL: ambientSampleURL ?? posterURL)
+            ZStack(alignment: .topLeading) {
+                LgDetailDynamicAmbientBackground(sampleURL: ambientSampleURL ?? posterURL)
 
-            if posterURL != nil {
-                LgDetailExtendedPosterBackdrop(
-                    posterURL: posterURL,
-                    heroHeight: heroHeight,
-                    isLandscapeCover: isLandscapeHero,
-                    width: screen.width,
-                    scrollOffsetY: scrollOffsetY
-                )
-            }
+                if posterURL != nil {
+                    LgDetailExtendedPosterBackdrop(
+                        posterURL: posterURL,
+                        heroHeight: heroHeight,
+                        isLandscapeCover: isLandscapeHero,
+                        width: containerW,
+                        scrollOffsetY: scrollOffsetY
+                    )
+                }
 
             ZStack {
                 ScrollView(.vertical, showsIndicators: false) {
@@ -307,7 +309,7 @@ struct SeriesScreenContent: View {
                     }
                     .padding(.top, 24)
                 }
-                .frame(width: screen.width, alignment: .leading)
+                .frame(width: containerW, alignment: .leading)
                 .padding(.bottom, 40)
             }
             }
@@ -354,6 +356,9 @@ struct SeriesScreenContent: View {
                     .padding(.bottom, 16)
                 }
             }
+            }
+            .frame(width: containerW, height: containerH)
+            .clipped()
         }
         .coordinateSpace(name: "seriesScrollSpace")
         .preferredColorScheme(.dark)

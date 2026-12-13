@@ -67,13 +67,13 @@ struct LgCenteredFlowLayout: Layout {
     }
 
     private func computeRows(maxWidth: CGFloat, subviews: Subviews) -> [Row] {
-        let limit = maxWidth.isFinite && maxWidth > 0 ? maxWidth : UIScreen.main.bounds.width
+        let limit = maxWidth.isFinite && maxWidth > 0 ? maxWidth : 0
         var rows: [Row] = []
         var current = Row()
         for (idx, subview) in subviews.enumerated() {
-            let size = subview.sizeThatFits(ProposedViewSize(width: limit, height: nil))
+            let size = subview.sizeThatFits(ProposedViewSize(width: limit > 0 ? limit : nil, height: nil))
             let addedWidth = current.indices.isEmpty ? size.width : (horizontalSpacing + size.width)
-            if !current.indices.isEmpty && current.width + addedWidth > limit {
+            if !current.indices.isEmpty && limit > 0 && current.width + addedWidth > limit {
                 rows.append(current)
                 current = Row(indices: [idx], width: size.width, height: size.height)
             } else {
@@ -89,13 +89,14 @@ struct LgCenteredFlowLayout: Layout {
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? UIScreen.main.bounds.width
+        let maxWidth = proposal.width ?? 0
         let rows = computeRows(maxWidth: maxWidth, subviews: subviews)
         let totalHeight = rows.enumerated().reduce(CGFloat(0)) { acc, pair in
             acc + pair.element.height + (pair.offset > 0 ? verticalSpacing : 0)
         }
         let maxRowWidth = rows.map(\.width).max() ?? 0
-        return CGSize(width: min(maxWidth, maxRowWidth), height: totalHeight)
+        let resolvedWidth = maxWidth > 0 ? min(maxWidth, maxRowWidth) : maxRowWidth
+        return CGSize(width: resolvedWidth, height: totalHeight)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
@@ -170,28 +171,30 @@ struct DetailScreenContent: View {
     }
 
     var body: some View {
-        let screen = UIScreen.main.bounds
-        let isLandscapeHero = DetailLayoutPolicy.isLandscapeHero(posterAspectRatio: posterAspectRatio)
-        let heroHeight = DetailLayoutPolicy.heroHeight(
-            screenWidth: screen.width,
-            screenHeight: screen.height,
-            posterAspectRatio: posterAspectRatio
-        )
+        GeometryReader { geo in
+            let containerW = geo.size.width
+            let containerH = geo.size.height
+            let isLandscapeHero = DetailLayoutPolicy.isLandscapeHero(posterAspectRatio: posterAspectRatio)
+            let heroHeight = DetailLayoutPolicy.heroHeight(
+                screenWidth: containerW,
+                screenHeight: containerH,
+                posterAspectRatio: posterAspectRatio
+            )
 
-        ZStack(alignment: .top) {
-            LgDetailDynamicAmbientBackground(sampleURL: ambientSampleURL ?? posterURL)
+            ZStack(alignment: .top) {
+                LgDetailDynamicAmbientBackground(sampleURL: ambientSampleURL ?? posterURL)
 
-            if posterURL != nil {
-                LgDetailExtendedPosterBackdrop(
-                    posterURL: posterURL,
-                    heroHeight: heroHeight,
-                    isLandscapeCover: isLandscapeHero,
-                    width: screen.width,
-                    scrollOffsetY: scrollOffsetY,
-                    rawScrollMinY: lastRawScrollMinY,
-                    scrollCallbackCount: scrollPrefCallbackCount
-                )
-            }
+                if posterURL != nil {
+                    LgDetailExtendedPosterBackdrop(
+                        posterURL: posterURL,
+                        heroHeight: heroHeight,
+                        isLandscapeCover: isLandscapeHero,
+                        width: containerW,
+                        scrollOffsetY: scrollOffsetY,
+                        rawScrollMinY: lastRawScrollMinY,
+                        scrollCallbackCount: scrollPrefCallbackCount
+                    )
+                }
 
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: false) {
@@ -251,7 +254,7 @@ struct DetailScreenContent: View {
                                 .id("info")
                         }
                     }
-                    .frame(width: screen.width, alignment: .leading)
+                    .frame(width: containerW, alignment: .leading)
                     .padding(.bottom, 48)
                 }
                 .onAppear {
@@ -336,6 +339,9 @@ struct DetailScreenContent: View {
                 }
                 .padding(.horizontal, 16)
             }
+            }
+            .frame(width: containerW, height: containerH)
+            .clipped()
         }
         .coordinateSpace(name: "detailScrollSpace")
         .preferredColorScheme(.dark)

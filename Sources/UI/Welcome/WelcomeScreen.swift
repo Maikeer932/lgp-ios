@@ -16,12 +16,13 @@ struct AnimatedPosterWall: View {
     ]
 
     var body: some View {
-        let wallWidth = max(UIScreen.main.bounds.width, 320)
-        let tileWidth = (wallWidth - 5 * 12) / 6
-        let tileHeight = tileWidth * 1.5
+        GeometryReader { geo in
+            let wallWidth = max(geo.size.width, 320)
+            let tileWidth = (wallWidth - 5 * 12) / 6
+            let tileHeight = tileWidth * 1.5
 
-        Color.clear
-            .overlay(alignment: .topLeading) {
+            Color.clear
+                .overlay(alignment: .topLeading) {
                 VStack(spacing: 12) {
                     ForEach(0..<5, id: \.self) { rowIdx in
                         let direction: CGFloat = (rowIdx % 2 == 0) ? 1 : -1
@@ -60,6 +61,7 @@ struct AnimatedPosterWall: View {
                     driftForward = true
                 }
             }
+        }
     }
 }
 

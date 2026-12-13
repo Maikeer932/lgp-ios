@@ -452,7 +452,7 @@ struct LgDetailExtendedPosterBackdrop: View {
     let posterURL: URL?
     let heroHeight: CGFloat
     var isLandscapeCover: Bool = false
-    var width: CGFloat = UIScreen.main.bounds.width
+    var width: CGFloat = 0
     var scrollOffsetY: CGFloat = 0
     var rawScrollMinY: CGFloat = 0
     var scrollCallbackCount: Int = 0

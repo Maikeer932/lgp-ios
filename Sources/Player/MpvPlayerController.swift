@@ -119,6 +119,8 @@ final class MpvPlayerController: ObservableObject {
     @Published var diagVp9HwSupported: Bool = false
     @Published var diagVp9VtHwaccel: String = "-"
     @Published var diagMemoryMB: Double = 0
+    @Published var networkRetryCount: Int = 0
+    @Published var diagLastError: String = ""
 
     var isDiagOverlayVisible: Bool = false
     let activeRenderPreset: PlayerRenderPreset
@@ -551,7 +553,7 @@ final class MpvPlayerController: ObservableObject {
             mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
             mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
 
-            mpv_set_option_string(handle, "network-timeout", "20")
+            mpv_set_option_string(handle, "network-timeout", "8")
             mpv_set_option_string(handle, "tls-verify", "yes")
             if let caPath {
                 mpv_set_option_string(handle, "tls-ca-file", caPath)
@@ -798,6 +800,9 @@ final class MpvPlayerController: ObservableObject {
                         }
                     }
 
+                case MPV_EVENT_FILE_LOADED:
+                    E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .firstByte)
+
                 case MPV_EVENT_END_FILE:
                     if let endPtr = event.data?.assumingMemoryBound(to: mpv_event_end_file.self) {
                         let reason = endPtr.pointee.reason
@@ -991,14 +996,41 @@ final class MpvPlayerController: ObservableObject {
             }
             return
         }
+        let detailJoined = recentMpvErrors.joined(separator: " | ")
+        let rawError = detailJoined.isEmpty
+            ? "mpv_error(\(lastMpvErrorCode)): \(lastMpvErrorString)"
+            : "mpv_error(\(lastMpvErrorCode)): \(lastMpvErrorString) [\(detailJoined)]"
+        let lowerErr = rawError.lowercased()
+        let isNetworkError =
+            lowerErr.contains("tls")
+            || lowerErr.contains("timed out")
+            || lowerErr.contains("timeout")
+            || lowerErr.contains("connection reset")
+            || lowerErr.contains("broken pipe")
+            || lowerErr.contains("failed to open")
+            || lowerErr.contains("http/1.1 5")
+            || lowerErr.contains("500 ")
+            || lowerErr.contains("502 ")
+            || lowerErr.contains("503 ")
+            || lowerErr.contains("504 ")
+            || lastMpvErrorCode == -13
+            || (lastUpstreamStatusCode ?? 0) >= 500
+        if !firstFrameReported && isNetworkError && networkRetryCount < 1 {
+            networkRetryCount += 1
+            lastUpstreamStatusCode = nil
+            recentMpvErrors.removeAll()
+            NSLog("[Player] Loadfile network error for itemId=%@ (retry=%d): %@, retrying in 1s with fresh PlaybackInfo", itemId, networkRetryCount, rawError)
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !self.isShuttingDown else { return }
+                await self.startPlayback(forceFresh: true, reason: .other)
+            }
+            return
+        }
         isLoading = false
         isBuffering = false
-        let detailJoined = recentMpvErrors.joined(separator: " | ")
-        if detailJoined.isEmpty {
-            errorMessage = "mpv_error(\(lastMpvErrorCode)): \(lastMpvErrorString)"
-        } else {
-            errorMessage = "mpv_error(\(lastMpvErrorCode)): \(lastMpvErrorString) [\(detailJoined)]"
-        }
+        diagLastError = rawError
+        errorMessage = "播放失败"
     }
 
     // MARK: - 轨道与默认字幕选择（全部在 mpvCommandQueue 后台读取，零主线程阻塞）
@@ -1134,6 +1166,9 @@ final class MpvPlayerController: ObservableObject {
             _ = mpv_get_property(handle, "cache-speed", MPV_FORMAT_INT64, &speed)
             var fwBytes: Int64 = 0
             _ = mpv_get_property(handle, "demuxer-cache-state/fw-bytes", MPV_FORMAT_INT64, &fwBytes)
+            if speed > 0 || fwBytes > 0 {
+                E2ETraceBuffer.markPlayerStage(seq: traceSeq, stage: .firstByte)
+            }
             if shouldPTrace {
                 var posVal: Double = -1
                 let posOk = mpv_get_property(handle, "time-pos", MPV_FORMAT_DOUBLE, &posVal) >= 0 && posVal.isFinite
