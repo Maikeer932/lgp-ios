@@ -940,10 +940,12 @@ final class LocalStreamProxy: @unchecked Sendable {
            let inflight = activeHeadPrewarm(for: session.itemId) {
             let snap = inflight.snapshotState()
             if !snap.failed && (!snap.finished || snap.bytesReceived > 0) {
-                let resolvedTotal = session.knownTotalLength
+                var resolvedTotal = session.knownTotalLength
                     ?? rangeCache.totalLength(for: session.cacheKey)
                     ?? PlaybackPrewarmer.shared.redirectCache.get(key: session.upstreamURL.absoluteString)?.totalLength
-                    ?? (await inflight.waitForMetadata(timeoutMs: 6500))
+                if resolvedTotal == nil {
+                    resolvedTotal = await inflight.waitForMetadata(timeoutMs: 6500)
+                }
                 if let total = resolvedTotal, total > 0 {
                     let targetEnd = min(reqEnd ?? (total - 1), total - 1)
                     if targetEnd >= 0 {
