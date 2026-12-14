@@ -23,6 +23,7 @@ final class MpvPlayerController: ObservableObject {
     @Published var frameDropCount: Int = 0
     @Published var decoderFrameDropCount: Int = 0
     @Published var bufferAheadSeconds: Double = 0
+    @Published var bufferEndSeconds: Double = 0
     @Published var cacheSpeedBytesPerSec: Int64 = 0
     @Published var downloadedMB: Double = 0
 
@@ -302,12 +303,17 @@ final class MpvPlayerController: ObservableObject {
                 usingProxy: isUsingProxyForCurrentLoad
             )
             let targetStr = String(format: "%.3f", clamped)
-            // 大幅拖动进度条前立刻掐断同片旧上游拉流，避免连续拖拽堆积多条并发上游连接抢占带宽（小幅缓存内微调交由 TCP 断连感知处理）
-            if isUsingProxyForCurrentLoad && abs(clamped - prevPos) >= 15.0 {
-                LocalStreamProxy.shared.cancelSessionUpstreamsForSeek(itemId: itemId)
+            // 若拖动跳出当前已缓存区间，立刻把缓冲条起点归到新位置，避免旧缓冲条残留误导
+            if clamped < prevPos - 15.0 || clamped > max(bufferEndSeconds, prevPos + bufferAheadSeconds) {
+                bufferAheadSeconds = 0
+                bufferEndSeconds = clamped
             }
             E2ETraceBuffer.beginSeekTrace(itemId: itemId, cmd: "seek,\(targetStr),absolute+keyframes")
             executeMpvCommandAsync(handle: handle, args: ["seek", targetStr, "absolute+keyframes"])
+            // 先发 seek 指令再掐断同片旧上游拉流，防止 ffmpeg 在收到 seek 前误把旧连接断开当成网络错误重连旧偏移
+            if isUsingProxyForCurrentLoad && abs(clamped - prevPos) >= 15.0 {
+                LocalStreamProxy.shared.cancelSessionUpstreamsForSeek(itemId: itemId)
+            }
             reportProgressIfAllowed(isEvent: true)
         }
     }
@@ -934,23 +940,25 @@ final class MpvPlayerController: ObservableObject {
             mpv_set_option_string(handle, "framedrop", "vo")
             mpv_set_option_string(handle, "vd-lavc-dr", "yes")
 
-            // R1：严格对齐安卓 PlayerController.kt 297–326 行（不设 cache-secs；probesize=2097152；analyzeduration=1.5；network-timeout=20）
+            // 缓存与拖拽优化：普通模式 128MiB / 48MiB / 180s 预读（进度条清晰可见缓存段、区间内拖动秒播）；最大缓存模式 3600s 跑满上限；
+            // stream-buffer-size=512KiB 提速高码率 4K 拉流；cache-pause-wait=0.15 减少拖动后硬等出画时间
             mpv_set_option_string(handle, "cache", "yes")
             if maxCacheEnabled && activeMaxCacheMb > 0, let cacheDir = Self.prepareFreshMpvDiskCacheDir() {
-                let backMb = min(max(activeMaxCacheMb / 4, 32), 512)
+                let backMb = min(max(activeMaxCacheMb / 4, 48), 512)
                 mpv_set_option_string(handle, "cache-on-disk", "yes")
                 mpv_set_option_string(handle, "demuxer-cache-dir", cacheDir)
                 mpv_set_option_string(handle, "demuxer-max-bytes", "\(activeMaxCacheMb)MiB")
                 mpv_set_option_string(handle, "demuxer-max-back-bytes", "\(backMb)MiB")
-                mpv_set_option_string(handle, "demuxer-readahead-secs", "30")
+                mpv_set_option_string(handle, "demuxer-readahead-secs", PlaybackReadaheadPolicy.maxCacheReadaheadSecs)
             } else {
                 mpv_set_option_string(handle, "cache-on-disk", "no")
-                mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
-                mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
-                mpv_set_option_string(handle, "demuxer-readahead-secs", "20")
+                mpv_set_option_string(handle, "demuxer-max-bytes", "128MiB")
+                mpv_set_option_string(handle, "demuxer-max-back-bytes", "48MiB")
+                mpv_set_option_string(handle, "demuxer-readahead-secs", PlaybackReadaheadPolicy.normalReadaheadSecs)
             }
+            mpv_set_option_string(handle, "stream-buffer-size", "512KiB")
             mpv_set_option_string(handle, "cache-pause-initial", "no")
-            mpv_set_option_string(handle, "cache-pause-wait", "0.5")
+            mpv_set_option_string(handle, "cache-pause-wait", "0.15")
             mpv_set_option_string(handle, "hr-seek", "no")
             mpv_set_option_string(handle, "demuxer-lavf-probesize", "2097152")
             mpv_set_option_string(handle, "demuxer-lavf-analyzeduration", "1.5")
@@ -1079,6 +1087,7 @@ final class MpvPlayerController: ObservableObject {
             mpv_observe_property(handle, 12, "demuxer-cache-duration", MPV_FORMAT_DOUBLE)
             mpv_observe_property(handle, 13, "cache-speed", MPV_FORMAT_INT64)
             mpv_observe_property(handle, 14, "sid", MPV_FORMAT_STRING)
+            mpv_observe_property(handle, 15, "demuxer-cache-time", MPV_FORMAT_DOUBLE)
 
             Task { @MainActor [weak self] in
                 guard let self else {
@@ -1096,6 +1105,7 @@ final class MpvPlayerController: ObservableObject {
             // 事件循环（独占 mpvQueue）
             var lastTimePosDispatch: TimeInterval = 0
             var lastCacheDurationDispatch: TimeInterval = 0
+            var lastCacheTimeDispatch: TimeInterval = 0
             var lastCacheSpeedDispatch: TimeInterval = 0
             while true {
                 guard let eventPtr = mpv_wait_event(handle, 0.25) else { continue }
@@ -1141,6 +1151,9 @@ final class MpvPlayerController: ObservableObject {
                         } else if name == "demuxer-cache-duration" {
                             if (now - lastCacheDurationDispatch) < 0.50 { continue }
                             lastCacheDurationDispatch = now
+                        } else if name == "demuxer-cache-time" {
+                            if (now - lastCacheTimeDispatch) < 0.45 { continue }
+                            lastCacheTimeDispatch = now
                         } else if name == "cache-speed" {
                             if (now - lastCacheSpeedDispatch) < 0.50 { continue }
                             lastCacheSpeedDispatch = now
@@ -1319,7 +1332,16 @@ final class MpvPlayerController: ObservableObject {
             if let v = intVal { decoderFrameDropCount = Int(v) }
         case "demuxer-cache-duration":
             if let v = doubleVal, v.isFinite {
-                bufferAheadSeconds = max(0, v)
+                let ahead = max(0, v)
+                bufferAheadSeconds = ahead
+                let computedEnd = positionSeconds + ahead
+                if bufferEndSeconds <= 0 || computedEnd > bufferEndSeconds {
+                    bufferEndSeconds = computedEnd
+                }
+            }
+        case "demuxer-cache-time":
+            if let v = doubleVal, v.isFinite {
+                bufferEndSeconds = max(0, v)
             }
         case "cache-speed":
             if let v = intVal {

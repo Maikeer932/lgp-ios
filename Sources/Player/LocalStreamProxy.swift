@@ -60,12 +60,21 @@ final class LocalStreamProxy: @unchecked Sendable {
     private var prewarmCompletedAtByItem: [String: TimeInterval] = [:]
     private let rangeCache: ShortTermRangeCache
 
-    private lazy var upstreamSession: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
+    /// 构造禁用本地 HTTP 缓存与 Cookie、但保留系统级 TLS Session Ticket 与 DNS 复用的干净配置（每条流独立 URLSession，避免 HTTP/2 HOL 阻塞同时加速拖拽 TLS 握手）。
+    private static func makeUpstreamSessionConfig() -> URLSessionConfiguration {
+        let cfg = URLSessionConfiguration.default
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.timeoutIntervalForRequest = 60.0
         cfg.timeoutIntervalForResource = 0
-        cfg.httpMaximumConnectionsPerHost = 4
-        return URLSession(configuration: cfg)
+        cfg.httpMaximumConnectionsPerHost = 6
+        return cfg
+    }
+
+    private lazy var upstreamSession: URLSession = {
+        URLSession(configuration: Self.makeUpstreamSessionConfig())
     }()
 
     init(rangeCache: ShortTermRangeCache = .shared, resumeCache: ResumeByteCache = .shared) {

@@ -5,12 +5,14 @@ import UIKit
 struct PlayerCoreScreen: View {
     @StateObject private var controller: MpvPlayerController
     private let sessionStore: SessionStore
+    var onToggleOrientation: ((_ toPortrait: Bool) -> Void)? = nil
     var onBack: (_ lastPositionSeconds: Double) -> Void
 
     @State private var showOverlay: Bool = true
     @State private var showDiagOverlay: Bool = false
     @State private var showTrackSheet: Bool = false
     @State private var draggingProgress: Double? = nil
+    @State private var isPortraitMode: Bool = false
     @State private var storedRenderPreset: PlayerRenderPreset = PlayerRenderPreset.stored
 
     // R2：统一手势层状态（倍速标记、拖动/亮度/音量 HUD、双击提示、锁屏、退出恢复亮度）
@@ -33,9 +35,11 @@ struct PlayerCoreScreen: View {
         title: String,
         resumeTicks: Int64 = 0,
         e2ePlaySeq: Int = 0,
+        onToggleOrientation: ((_ toPortrait: Bool) -> Void)? = nil,
         onBack: @escaping (_ lastPositionSeconds: Double) -> Void
     ) {
         self.sessionStore = sessionStore
+        self.onToggleOrientation = onToggleOrientation
         _controller = StateObject(
             wrappedValue: MpvPlayerController(
                 apiClient: apiClient,
@@ -340,13 +344,14 @@ struct PlayerCoreScreen: View {
                             .lgTextStyle(LgType.caption1, tabularNums: true)
                             .foregroundColor(.white)
 
-                        // P1：全宽可点可拖的高热区进度条（1:1 对齐安卓三段轨道：未缓冲 15% / 已缓冲 48% / 已播放 96%）
+                        // P1：全宽可点可拖的高热区进度条（三段轨道：未缓冲 16% / 已缓冲 55% / 已播放 96%）
+                        let effectiveBuffered = min(
+                            max(controller.durationSeconds, 1),
+                            max(controller.bufferEndSeconds, controller.positionSeconds + max(0, controller.bufferAheadSeconds))
+                        )
                         PlayerSeekBar(
                             value: draggingProgress ?? controller.positionSeconds,
-                            bufferedSeconds: min(
-                                max(controller.durationSeconds, 1),
-                                controller.positionSeconds + max(0, controller.bufferAheadSeconds)
-                            ),
+                            bufferedSeconds: effectiveBuffered,
                             duration: max(controller.durationSeconds, 1),
                             onChanged: { newVal in
                                 draggingProgress = newVal
@@ -361,6 +366,22 @@ struct PlayerCoreScreen: View {
                         Text(TimeTicks.formatSeconds(Int64(controller.durationSeconds)))
                             .lgTextStyle(LgType.caption1, tabularNums: true)
                             .foregroundColor(LgColors.label2)
+
+                        if onToggleOrientation != nil {
+                            LgLiquidGlassIconButton(
+                                systemName: isPortraitMode ? "rectangle.landscape.rotate" : "rectangle.portrait.rotate",
+                                size: 40,
+                                iconSize: 18,
+                                iconTint: .white,
+                                darkScrim: true,
+                                useMaterial: false
+                            ) {
+                                isPortraitMode.toggle()
+                                onToggleOrientation?(isPortraitMode)
+                                showAspectToast(isPortraitMode ? "竖屏播放" : "横屏播放")
+                            }
+                            .accessibilityIdentifier("player_orientation_button")
+                        }
                     }
                     .padding(.horizontal, 20)
                     .padding(.bottom, 20)
@@ -673,15 +694,15 @@ private struct PlayerSeekBar: View {
             let bufW = w * bufferedFraction
             let trackH: CGFloat = isDragging ? 8 : 6
             ZStack(alignment: .leading) {
-                // 未缓冲底轨 白 15%
+                // 未缓冲底轨 白 16%
                 Capsule(style: .continuous)
-                    .fill(Color.white.opacity(0.15))
+                    .fill(Color.white.opacity(0.16))
                     .frame(height: trackH)
 
-                // 已缓冲段 白 48%
+                // 已缓冲段 白 55%
                 if bufW > 0 {
                     Capsule(style: .continuous)
-                        .fill(Color.white.opacity(0.48))
+                        .fill(Color.white.opacity(0.55))
                         .frame(width: bufW, height: trackH)
                 }
 

@@ -77,9 +77,9 @@ final class PlaybackCoreTests: XCTestCase {
         XCTAssertEqual(ResumeOffsetPolicy.effectiveStartSeconds(resumePositionTicks: 100_000_000, isJoiningWatchRoom: true), 10.0, accuracy: 0.01)
 
         // 预读策略 0 -> 5
-        XCTAssertEqual(PlaybackReadaheadPolicy.initialReadaheadSecs(startPositionSec: 0), "5")
+        XCTAssertEqual(PlaybackReadaheadPolicy.initialReadaheadSecs(startPositionSec: 0), "180")
         XCTAssertEqual(PlaybackReadaheadPolicy.initialReadaheadSecs(startPositionSec: 12), "0")
-        XCTAssertEqual(PlaybackReadaheadPolicy.steadyStateReadaheadSecs(maxCacheEnabled: false), "5")
+        XCTAssertEqual(PlaybackReadaheadPolicy.steadyStateReadaheadSecs(maxCacheEnabled: false), "180")
         XCTAssertEqual(PlaybackReadaheadPolicy.steadyStateReadaheadSecs(maxCacheEnabled: true), "3600")
 
         // 403 只重试一次

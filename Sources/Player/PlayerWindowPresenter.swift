@@ -57,10 +57,12 @@ final class LgAppDelegate: NSObject, UIApplicationDelegate {
     }
 }
 
-/// 独立横屏全屏播放器托管控制器（1:1 对齐安卓独立 PlayerActivity sensorLandscape）。
+/// 独立全屏播放器托管控制器（支持默认横屏进入，以及播放中一键切换横屏/竖屏）。
 final class LandscapePlayerHostingController<Content: View>: UIHostingController<Content> {
     /// S6：退出播放器期间切换为 true，配合先切竖屏再 dismiss，避免系统拒绝竖屏几何更新。
     var isExitingToPortrait: Bool = false
+    /// 用户在播放界面手动切换到竖屏播放模式。
+    var isPortraitMode: Bool = false
 
     override init(rootView: Content) {
         super.init(rootView: rootView)
@@ -74,7 +76,7 @@ final class LandscapePlayerHostingController<Content: View>: UIHostingController
     }
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
-        isExitingToPortrait ? .portrait : .landscape
+        (isExitingToPortrait || isPortraitMode) ? .portrait : .landscape
     }
 
     override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation {
@@ -296,6 +298,14 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
                 title: request.title,
                 resumeTicks: request.resumeTicks,
                 e2ePlaySeq: request.e2ePlaySeq,
+                onToggleOrientation: { [weak self] toPortrait in
+                    guard let self,
+                          let playerVC = self.presentedVC as? LandscapePlayerHostingController<PlayerCoreScreen>,
+                          !self.isDismissing else { return }
+                    playerVC.isPortraitMode = toPortrait
+                    LgOrientationManager.allowedOrientations = toPortrait ? .portrait : .landscape
+                    self.requestWindowOrientation(toPortrait ? .portrait : .landscapeRight, on: playerVC)
+                },
                 onBack: { [weak env] lastPositionSeconds in
                     env?.dismissPlayer(itemId: request.itemId, lastPositionSeconds: lastPositionSeconds)
                 }
