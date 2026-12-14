@@ -138,8 +138,8 @@ struct LiveHomeScreen: View {
                             env.prewarmDetailHero(for: item)
                         }
                     },
-                    onShowcaseLowResDetected: { id in
-                        vm.rejectLowResShowcaseItem(id: id)
+                    onShowcaseImageLoaded: { id, w, h in
+                        vm.evaluateShowcaseImage(id: id, width: w, height: h)
                     },
                     onShowcaseIndexChanged: { idx in
                         currentShowcaseIndex = idx

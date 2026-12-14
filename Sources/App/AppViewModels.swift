@@ -455,6 +455,8 @@ final class HomeViewModel: ObservableObject {
     private var showcaseReserveItems: [EmbyItem] = []
     private var showcaseReserveBadges: [String: String] = [:]
     private var rejectedShowcaseIds: Set<String> = []
+    private var loggedShowcaseIds: Set<String> = []
+    static let showcaseMinPixelWidth = 900
 
     init(apiClient: EmbyApiClient, sessionStore: SessionStore, homeLoader: HomeLoader, cacheStore: HomeCacheStore) {
         self.apiClient = apiClient
@@ -677,16 +679,15 @@ final class HomeViewModel: ObservableObject {
             }
         }
 
-        // 提前预加载前 2 张高清轮播封面，解码后像素宽 < 700 则剔除并用候选补位（不新增请求）
+        // 提前预加载前 2 张高清轮播封面，解码后像素宽 < 900 则剔除并用候选补位（不新增请求）
         for item in picked.prefix(2) {
             if let url = apiClient.primaryHdImageURL(for: item) {
                 let itemId = item.id
                 Task.detached(priority: .utility) { [weak self] in
                     if let img = await LgImageCache.shared.loadImage(from: url) {
                         let pxW = img.cgImage?.width ?? Int(img.size.width * img.scale)
-                        if pxW > 0 && pxW < 700 {
-                            await self?.rejectLowResShowcaseItem(id: itemId)
-                        }
+                        let pxH = img.cgImage?.height ?? Int(img.size.height * img.scale)
+                        await self?.evaluateShowcaseImage(id: itemId, width: pxW, height: pxH)
                     }
                 }
             }
@@ -695,7 +696,20 @@ final class HomeViewModel: ObservableObject {
         return (picked, finalBadges, reserve, reserveBadges)
     }
 
-    /// 问题 D：轮播图解码后像素宽 < 700 时从轮播剔除，并用本地候选池下一条补上（零新增网络请求）。
+    /// P3：记录每张轮播候选图的实际像素尺寸 [E2E] SHOWCASE id= w= h= kept=<0/1>，宽 < 900 剔除并由候选池补位。
+    func evaluateShowcaseImage(id: String, width: Int, height: Int) {
+        let kept = (width >= Self.showcaseMinPixelWidth)
+        if loggedShowcaseIds.insert(id).inserted {
+            let line = "[E2E] SHOWCASE id=\(id) w=\(width) h=\(height) kept=\(kept ? 1 : 0)"
+            E2ETraceBuffer.recordPlayerDiag(line)
+            NSLog("%@", line)
+        }
+        if !kept && width > 0 {
+            rejectLowResShowcaseItem(id: id)
+        }
+    }
+
+    /// 问题 D/P3：轮播图解码后像素宽 < 900 时从轮播剔除，并用本地候选池下一条补上（零新增网络请求）。
     func rejectLowResShowcaseItem(id: String) {
         guard !rejectedShowcaseIds.contains(id) else { return }
         rejectedShowcaseIds.insert(id)
@@ -718,9 +732,8 @@ final class HomeViewModel: ObservableObject {
                 Task.detached(priority: .utility) { [weak self] in
                     if let img = await LgImageCache.shared.loadImage(from: url) {
                         let pxW = img.cgImage?.width ?? Int(img.size.width * img.scale)
-                        if pxW > 0 && pxW < 700 {
-                            await self?.rejectLowResShowcaseItem(id: nextId)
-                        }
+                        let pxH = img.cgImage?.height ?? Int(img.size.height * img.scale)
+                        await self?.evaluateShowcaseImage(id: nextId, width: pxW, height: pxH)
                     }
                 }
             }

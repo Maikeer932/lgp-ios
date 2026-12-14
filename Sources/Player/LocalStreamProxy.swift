@@ -705,8 +705,9 @@ final class LocalStreamProxy: @unchecked Sendable {
             let tailStart = cursor
             let needsUpstreamTail = (tailStart <= targetEnd)
             let tailStartTime = ProcessInfo.processInfo.systemUptime
+            let tailLaunchDeltaMs = max(0, Int(((tailStartTime - reqStartTime) * 1000.0).rounded()))
             let prefetchTask: Task<(HTTPURLResponse, UpstreamChunkRelay, URLSessionDataTask, URL)?, Never>? = needsUpstreamTail
-                ? Task.detached(priority: .userInitiated) { [weak self] in
+                ? Task.detached(priority: .high) { [weak self] in
                     guard let self else { return nil }
                     return await self.openUpstreamOnce(
                         session: session,
@@ -716,6 +717,15 @@ final class LocalStreamProxy: @unchecked Sendable {
                     )
                 }
                 : nil
+            if let pt = prefetchTask {
+                let canceller = Task<Void, Never> {
+                    _ = await pt.value
+                }
+                lock.lock()
+                sessionPrefetchTasks[session.sessionId]?.cancel()
+                sessionPrefetchTasks[session.sessionId] = canceller
+                lock.unlock()
+            }
 
             // 响应头声明完整的剩余区间（206 + 完整 Content-Range + 完整 Content-Length）
             let header = "HTTP/1.1 206 Partial Content\r\n"
@@ -797,7 +807,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                         on: conn
                     )
                     E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=cache upStatus=206 sentBytes=\(sentFromCache + tailSent) firstByteMs=\(firstByteMs)")
-                    E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(tailRangeLabel) src=upstream upStatus=206 sentBytes=\(tailSent) firstByteMs=\(tailFirstMs)")
+                    E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(tailRangeLabel) src=upstream upStatus=206 sentBytes=\(tailSent) firstByteMs=\(tailFirstMs) launchDeltaMs=\(tailLaunchDeltaMs)")
                     closeConnection(conn)
                     return
                 } else {

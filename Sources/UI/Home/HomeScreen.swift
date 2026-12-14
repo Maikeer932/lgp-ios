@@ -94,7 +94,7 @@ struct HomeScreenContent: View {
     var onPullRefresh: (() async -> Void)? = nil
     var onShowcaseClick: (HomeShowcaseItemUi) -> Void = { _ in }
     var onShowcasePressDown: ((HomeShowcaseItemUi) -> Void)? = nil
-    var onShowcaseLowResDetected: ((String) -> Void)? = nil
+    var onShowcaseImageLoaded: ((String, Int, Int) -> Void)? = nil
     var onShowcaseIndexChanged: ((Int) -> Void)? = nil
     var onAllLibrariesClick: () -> Void = {}
     var onLibraryClick: (HomeLibraryCardUi) -> Void = { _ in }
@@ -312,9 +312,8 @@ struct HomeScreenContent: View {
                         if let url = current.imageURL {
                             LgCachedImage(url: url, contentMode: .fill) { img in
                                 let pxW = img.cgImage?.width ?? Int(img.size.width * img.scale)
-                                if pxW > 0 && pxW < 700 {
-                                    onShowcaseLowResDetected?(current.id)
-                                }
+                                let pxH = img.cgImage?.height ?? Int(img.size.height * img.scale)
+                                onShowcaseImageLoaded?(current.id, pxW, pxH)
                             }
                         }
                     }
