@@ -48,6 +48,7 @@ final class LocalStreamProxy: @unchecked Sendable {
     private var sessionActiveConns: [String: [ObjectIdentifier: NWConnection]] = [:]
     private var sessionActiveTasks: [String: [ObjectIdentifier: URLSessionTask]] = [:]
     private var sessionActiveRelays: [String: [ObjectIdentifier: UpstreamChunkRelay]] = [:]
+    private var sessionActiveRelayOffsets: [String: [ObjectIdentifier: Int64]] = [:]
     private var connActiveRelays: [ObjectIdentifier: UpstreamChunkRelay] = [:]
     private var sessionPrefetchTasks: [String: Task<Void, Never>] = [:]
     private var consecutiveTimeoutsByItem: [String: Int] = [:]
@@ -389,6 +390,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         let relays = Array(connActiveRelays.values) + sessionActiveRelays.values.flatMap { Array($0.values) }
         connActiveRelays.removeAll()
         sessionActiveRelays.removeAll()
+        sessionActiveRelayOffsets.removeAll()
         let conns = Array(activeConnections.values)
         activeConnections.removeAll()
         sessionActiveConns.removeAll()
@@ -456,16 +458,27 @@ final class LocalStreamProxy: @unchecked Sendable {
         for pf in prefetchesToCancel { pf.cancel() }
     }
 
-    /// S4：新 Range 请求到达时，立刻清理同会话下处于回压挂起状态的旧连接，防止占住连接数上限。
-    private func cancelSuspendedRelays(forSession sessionId: String) {
+    /// S4：新 Range 请求到达时，立刻清理同会话下处于回压挂起状态或起点距离超过阈值（4MB）的旧上游连接，
+    /// 既防止拖动后旧连接占住连接池，又不误杀正常顺读流触发 mpv 重连。
+    private func cancelDistantOrSuspendedRelays(forSession sessionId: String, newStart: Int64, thresholdBytes: Int64 = 4 * 1024 * 1024) {
         lock.lock()
         var toCancel: [UpstreamChunkRelay] = []
         if var rMap = sessionActiveRelays[sessionId] {
-            for (key, relay) in rMap where relay.isCurrentlySuspended {
-                toCancel.append(relay)
-                rMap.removeValue(forKey: key)
+            var oMap = sessionActiveRelayOffsets[sessionId] ?? [:]
+            for (key, relay) in rMap {
+                let oldStart = oMap[key]
+                let isDistant: Bool = {
+                    guard let oldStart else { return false }
+                    return abs(newStart - oldStart) > thresholdBytes
+                }()
+                if relay.isCurrentlySuspended || isDistant {
+                    toCancel.append(relay)
+                    rMap.removeValue(forKey: key)
+                    oMap.removeValue(forKey: key)
+                }
             }
             sessionActiveRelays[sessionId] = rMap
+            sessionActiveRelayOffsets[sessionId] = oMap
         }
         lock.unlock()
 
@@ -533,7 +546,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         return relays.reduce(0) { $0 + ($1.isCurrentlySuspended ? 1 : 0) }
     }
 
-    private func bindRelay(_ relay: UpstreamChunkRelay, task: URLSessionTask, sessionId: String, conn: NWConnection) {
+    private func bindRelay(_ relay: UpstreamChunkRelay, task: URLSessionTask, sessionId: String, conn: NWConnection, startOffset: Int64) {
         let taskKey = ObjectIdentifier(task)
         let relayKey = ObjectIdentifier(relay)
         let connKey = ObjectIdentifier(conn)
@@ -545,6 +558,9 @@ final class LocalStreamProxy: @unchecked Sendable {
         var rMap = sessionActiveRelays[sessionId] ?? [:]
         rMap[relayKey] = relay
         sessionActiveRelays[sessionId] = rMap
+        var oMap = sessionActiveRelayOffsets[sessionId] ?? [:]
+        oMap[relayKey] = startOffset
+        sessionActiveRelayOffsets[sessionId] = oMap
         connActiveRelays[connKey] = relay
         lock.unlock()
     }
@@ -557,6 +573,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         activeUpstreamTasks.removeValue(forKey: taskKey)
         sessionActiveTasks[sessionId]?.removeValue(forKey: taskKey)
         sessionActiveRelays[sessionId]?.removeValue(forKey: relayKey)
+        sessionActiveRelayOffsets[sessionId]?.removeValue(forKey: relayKey)
         if connActiveRelays[connKey] === relay {
             connActiveRelays.removeValue(forKey: connKey)
         }
@@ -975,8 +992,6 @@ final class LocalStreamProxy: @unchecked Sendable {
     }
 
     private func handleGet(session: SessionConfig, rangeHeader: String?, on conn: NWConnection) async {
-        // S4：新 Range 到达时立刻清理同会话下处于回压挂起的旧上游连接，绝不让旧连接占住连接池
-        cancelSuspendedRelays(forSession: session.sessionId)
         let reqStartTime = ProcessInfo.processInfo.systemUptime
         let sessShort = String(session.sessionId.prefix(6))
         let parsedRange = Self.parseByteRange(rangeHeader)
@@ -984,6 +999,8 @@ final class LocalStreamProxy: @unchecked Sendable {
         let reqStart: Int64 = parsedRange?.start ?? 0
         let reqEnd: Int64? = parsedRange?.end
         let rangeLabel = reqEnd.map { "bytes=\(reqStart)-\($0)" } ?? "bytes=\(reqStart)-"
+        // S4：新 Range 到达时清理回压挂起或与新位置距离 > 4MB 的旧上游连接
+        cancelDistantOrSuspendedRelays(forSession: session.sessionId, newStart: reqStart)
 
         // S3 第 3 条：如果 mpv 请求头部（reqStart == 0）且缓存尚未就绪，但头部预热正在下载中，直接接管这份进行中的下载流，不再另开上游请求
         if reqStart == 0,
@@ -1194,7 +1211,7 @@ final class LocalStreamProxy: @unchecked Sendable {
             // 缓存发完立刻接上已并行建立的上游流；若预连失败则回退标准重试流程
             let tailRangeLabel = reqEnd.map { "bytes=\(tailStart)-\($0)" } ?? "bytes=\(tailStart)-"
             if let (http, relay, dataTask, currentUpstream, tailQueuedMs) = await prefetchTask?.value {
-                bindRelay(relay, task: dataTask, sessionId: session.sessionId, conn: conn)
+                bindRelay(relay, task: dataTask, sessionId: session.sessionId, conn: conn, startOffset: tailStart)
                 defer {
                     unbindRelay(relay, task: dataTask, sessionId: session.sessionId, conn: conn)
                     relay.cancelActiveTask()
@@ -1414,7 +1431,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                     return
                 }
 
-                bindRelay(relay, task: dataTask, sessionId: session.sessionId, conn: conn)
+                bindRelay(relay, task: dataTask, sessionId: session.sessionId, conn: conn, startOffset: reqStart)
                 defer {
                     unbindRelay(relay, task: dataTask, sessionId: session.sessionId, conn: conn)
                     relay.cancelActiveTask()
