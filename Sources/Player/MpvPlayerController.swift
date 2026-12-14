@@ -311,12 +311,16 @@ final class MpvPlayerController: ObservableObject {
         if id == nil {
             isChineseSubtitleSelected = false
             subtitleTracks = subtitleTracks.map { t in
-                TrackOption(id: t.id, title: t.title, language: t.language, codec: t.codec, isDefault: t.isDefault, isExternal: t.isExternal, isSelected: false)
+                var copy = t
+                copy.isSelected = false
+                return copy
             }
             E2ETraceBuffer.recordPlayerDiag("[E2E] SUBOFF id=\(itemId) sid=no")
         } else if let targetId = id {
             subtitleTracks = subtitleTracks.map { t in
-                TrackOption(id: t.id, title: t.title, language: t.language, codec: t.codec, isDefault: t.isDefault, isExternal: t.isExternal, isSelected: t.id == targetId)
+                var copy = t
+                copy.isSelected = (t.id == targetId)
+                return copy
             }
         }
         setMpvStringAsync(handle: handle, name: "sid", value: val)
