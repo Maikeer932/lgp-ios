@@ -107,12 +107,14 @@ final class MpvPlayerController: ObservableObject {
     private var firstByteReceivedForCurrentLoad: Bool = false
     private var didReportFailureForCurrentSession: Bool = false
     private var didReportFallbackForCurrentSession: Bool = false
+    private var stagePresentDoneMs: Int = -1
     private var stageMpvCreatedMs: Int = -1
     private var stageLoadfileSentMs: Int = -1
     private var stageFirstByteMs: Int = -1
     private var stageFileLoadedMs: Int = -1
     private var stageFirstFrameMs: Int = -1
 
+    private var tapBeginTime: TimeInterval = 0
     private var startupBeginTime: TimeInterval = 0
     private var firstFrameReported: Bool = false
     private var didReportPlaying: Bool = false
@@ -155,6 +157,7 @@ final class MpvPlayerController: ObservableObject {
         self.isJoiningWatchRoom = isJoiningWatchRoom
         self.e2ePlaySeq = e2ePlaySeq
         self.activeRenderPreset = PlayerRenderPreset.effectiveForNewSession
+        self.tapBeginTime = ProcessInfo.processInfo.systemUptime
 
         backgroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willResignActiveNotification,
@@ -189,6 +192,8 @@ final class MpvPlayerController: ObservableObject {
         guard attachedLayer == nil, !isShuttingDown else { return }
         attachedLayer = layer
         startupBeginTime = ProcessInfo.processInfo.systemUptime
+        if tapBeginTime <= 0 { tapBeginTime = startupBeginTime }
+        stagePresentDoneMs = elapsedMsSinceStartup()
         PlaybackErrorReporter.shared.resetForNewPlayback()
         configureAudioSession()
 
@@ -282,8 +287,9 @@ final class MpvPlayerController: ObservableObject {
     }
 
     private func elapsedMsSinceStartup() -> Int {
-        guard startupBeginTime > 0 else { return -1 }
-        return max(0, Int(((ProcessInfo.processInfo.systemUptime - startupBeginTime) * 1000.0).rounded()))
+        let base = tapBeginTime > 0 ? tapBeginTime : startupBeginTime
+        guard base > 0 else { return -1 }
+        return max(0, Int(((ProcessInfo.processInfo.systemUptime - base) * 1000.0).rounded()))
     }
 
     private func markFirstByteReceived() {
@@ -321,7 +327,32 @@ final class MpvPlayerController: ObservableObject {
     }
 
     private func buildPStageLine() -> String {
-        "PSTAGE item=\(itemId) tap=0 mpvCreated=\(stageMpvCreatedMs) loadfileSent=\(stageLoadfileSentMs) firstByte=\(stageFirstByteMs) fileLoaded=\(stageFileLoadedMs) firstFrame=\(stageFirstFrameMs)"
+        "PSTAGE item=\(itemId) tap=0 presentDone=\(stagePresentDoneMs) mpvCreated=\(stageMpvCreatedMs) loadfileSent=\(stageLoadfileSentMs) firstByte=\(stageFirstByteMs) fileLoaded=\(stageFileLoadedMs) firstFrame=\(stageFirstFrameMs)"
+    }
+
+    /// R1：测试期真机起播首帧耗时上报（仅 0.5.x 测试期间通过 LgDiagnosticsSwitches.enableTestTimingReports 开启）。
+    private func reportStartupTimingIfEnabled() {
+        guard LgDiagnosticsSwitches.enableTestTimingReports else { return }
+        let deviceStr = "\(SessionStore.resolveHardwareModelIdentifier()) (iOS \(UIDevice.current.systemVersion))"
+        let proxyFlag = isUsingProxyForCurrentLoad ? 1 : 0
+        let fallbackFlag = didFallbackDirectOnce ? 1 : 0
+        let resumeFlag = initialResumeTicks > 0 ? 1 : 0
+        let msg = "item=\(itemId) tap=0 presentDone=\(stagePresentDoneMs) loadfile=\(stageLoadfileSentMs) firstByte=\(stageFirstByteMs) firstFrame=\(stageFirstFrameMs) proxy=\(proxyFlag) fallback=\(fallbackFlag) resume=\(resumeFlag)"
+        let snap = PlaybackErrorReporter.shared.snapshotLines()
+        var stackLines: [String] = [buildPStageLine(), buildProxySummaryLine()]
+        stackLines.append(contentsOf: snap.proxyReqs.suffix(6))
+        stackLines.append(contentsOf: snap.openTraces.suffix(6))
+        PlaybackErrorReporter.shared.uploadTestTimingAsync(
+            exceptionClass: "IOSStartupTiming",
+            activity: "player",
+            appVersion: sessionStore.appVersion,
+            versionCode: Int(sessionStore.appBuildCode) ?? 0,
+            deviceModel: deviceStr,
+            message: msg,
+            stackLines: stackLines,
+            galleryToken: sessionStore.getGallerySession()?.accessToken,
+            appBuildCode: sessionStore.appBuildCode
+        )
     }
 
     private func buildProxySummaryLine() -> String {
@@ -384,7 +415,7 @@ final class MpvPlayerController: ObservableObject {
         mpvCommandQueue.async {
             Self.assertNotMainThread("fallbackToDirectPlayback")
             MpvHeaderPropertyHelper.setSingleHttpHeader(handle, headerLine: "X-Emby-Authorization: \(authHeader)")
-            let startStr = resumeSec > 0 ? String(format: "%.3f", resumeSec) : "none"
+            let startStr = resumeSec > 1.0 ? "+\(Int64(resumeSec))" : "none"
             Self.setStringAsyncOnQueue(handle: handle, name: "start", value: startStr)
             Self.executeCommandAsyncOnQueue(handle: handle, args: ["loadfile", directURL, "replace"])
         }
@@ -635,7 +666,7 @@ final class MpvPlayerController: ObservableObject {
                         // 不走中转时用 MPV_FORMAT_NODE_ARRAY 原样设置单条 HTTP 头，避免 Device="iPhone17,1" 逗号被拆分
                         MpvHeaderPropertyHelper.setSingleHttpHeader(handle, headerLine: "X-Emby-Authorization: \(authHeader)")
                     }
-                    let startStr = mpvStartSec > 0 ? String(format: "%.3f", mpvStartSec) : "none"
+                    let startStr = mpvStartSec > 1.0 ? "+\(Int64(mpvStartSec))" : "none"
                     Self.setStringAsyncOnQueue(handle: handle, name: "start", value: startStr)
                     Self.executeCommandAsyncOnQueue(handle: handle, args: ["loadfile", finalPlayURL, "replace"])
                     E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .loadfileSent)
@@ -727,19 +758,17 @@ final class MpvPlayerController: ObservableObject {
             mpv_set_option_string(handle, "framedrop", "vo")
             mpv_set_option_string(handle, "vd-lavc-dr", "yes")
 
-            // 问题 C：显式设置 cache-secs=10，防止 cache=yes 时默认 3600s 疯狂预读爆拉流量（不改 stream-buffer-size 保持默认避免拖慢起播）
+            // R1：严格对齐安卓 PlayerController.kt 297–326 行（不设 cache-secs；probesize=2097152；analyzeduration=1.5；network-timeout=20）
             mpv_set_option_string(handle, "cache", "yes")
-            mpv_set_option_string(handle, "cache-secs", "10")
             mpv_set_option_string(handle, "cache-on-disk", "no")
             mpv_set_option_string(handle, "cache-pause-initial", "no")
             mpv_set_option_string(handle, "demuxer-readahead-secs", "5")
-            // T9 第 1 步（Claude 12-14 证据）：缩短 lavf 探测字节与时长，减少起播前停顿
-            mpv_set_option_string(handle, "demuxer-lavf-probesize", "524288")
-            mpv_set_option_string(handle, "demuxer-lavf-analyzeduration", "0.5")
+            mpv_set_option_string(handle, "demuxer-lavf-probesize", "2097152")
+            mpv_set_option_string(handle, "demuxer-lavf-analyzeduration", "1.5")
             mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
             mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
 
-            mpv_set_option_string(handle, "network-timeout", "8")
+            mpv_set_option_string(handle, "network-timeout", "20")
             mpv_set_option_string(handle, "tls-verify", "yes")
             if let caPath {
                 mpv_set_option_string(handle, "tls-ca-file", caPath)
@@ -1144,6 +1173,7 @@ final class MpvPlayerController: ObservableObject {
                 stageFirstFrameMs = elapsedMsSinceStartup()
             }
             E2ETraceBuffer.markPlayerStage(seq: e2ePlaySeq, stage: .firstFrame)
+            reportStartupTimingIfEnabled()
             let elapsed = max(0, ProcessInfo.processInfo.systemUptime - startupBeginTime)
             startupElapsedSeconds = elapsed
             // 主动在 mpvCommandQueue 上读回真实 hwdec-current 与 video-codec，不依赖初始默认值

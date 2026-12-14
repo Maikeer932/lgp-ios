@@ -1,7 +1,12 @@
 import Foundation
 import UIKit
 
-/// Q1：真机播放失败 / 15 秒无首帧 / 中转触发直连兜底时的轻量诊断采集与 `/lgroom/crash` 上报器。
+/// 测试期诊断上报开关（仅 0.5.x 测试期间开启，正式发布前改为 false）。
+enum LgDiagnosticsSwitches {
+    static let enableTestTimingReports: Bool = true
+}
+
+/// Q1/R1/R3：真机播放失败、起播耗时与详情页跳转耗时诊断采集与 `/lgroom/crash` 上报器。
 /// - 始终开启（不依赖 `-e2e-reset`），仅在内存中保留最近少量脱敏行；
 /// - 绝不记录或上报 token、api_key、query 参数、Authorization 头或完整上游域名；
 /// - 仅在存在流光画廊账号时向 `{galleryBaseUrl}/lgroom/crash` 上报（鉴权头与安卓 CrashGuard.kt 一致）。
@@ -215,11 +220,44 @@ final class PlaybackErrorReporter: @unchecked Sendable {
             do {
                 let (_, resp) = try await session.data(for: req)
                 if let http = resp as? HTTPURLResponse {
-                    NSLog("[CrashReport] uploaded IOSPlaybackError status=%d", http.statusCode)
+                    NSLog("[CrashReport] uploaded %@ status=%d", payload.exceptionClass, http.statusCode)
                 }
             } catch {
                 NSLog("[CrashReport] upload failed: %@", error.localizedDescription)
             }
         }
+    }
+
+    /// R1/R3：测试期耗时指标上报（IOSStartupTiming / IOSDetailPushTiming），仅在开关开启且存在画廊账号时发送。
+    func uploadTestTimingAsync(
+        exceptionClass: String,
+        activity: String,
+        appVersion: String,
+        versionCode: Int,
+        deviceModel: String,
+        message: String,
+        stackLines: [String],
+        galleryToken: String?,
+        appBuildCode: String
+    ) {
+        guard LgDiagnosticsSwitches.enableTestTimingReports else { return }
+        let cleanMsg = Self.sanitizeText(message)
+        let boundedMsg = cleanMsg.count > maxMessageChars ? String(cleanMsg.prefix(maxMessageChars)) : cleanMsg
+        let cleanStack = Array(stackLines.prefix(maxStackLines))
+            .map { Self.sanitizeText($0) }
+            .filter { !$0.isEmpty }
+            .map { $0.count > 280 ? String($0.prefix(280)) : $0 }
+            .joined(separator: "\n")
+        let payload = CrashPayload(
+            appVersion: appVersion,
+            versionCode: max(0, versionCode),
+            androidSdk: 0,
+            deviceModel: deviceModel,
+            activity: activity,
+            exceptionClass: exceptionClass,
+            message: boundedMsg.isEmpty ? exceptionClass : boundedMsg,
+            stack: cleanStack
+        )
+        uploadAsync(payload: payload, galleryToken: galleryToken, appBuildCode: appBuildCode)
     }
 }

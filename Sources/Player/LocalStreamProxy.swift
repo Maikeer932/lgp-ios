@@ -334,7 +334,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         }
     }
 
-    /// 预读开头 1MB 进短期区间缓存；仅当容器为 mp4/mov 且头部 1MB 不含 moov 时才追加预读尾部 2MB（mkv 不读尾部，节省片库流量）。
+    /// R1：严格对齐安卓 LocalStreamProxy.kt HEAD_PREFETCH_BYTES = 2MB；mp4 头部不含 moov 时追加预读尾部 2MB。
     func prewarmHeadAndTail(
         itemId: String,
         finalURL: URL,
@@ -345,7 +345,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         container: String? = nil
     ) {
         guard totalLength > 0 else { return }
-        let headSize: Int64 = min(1 * 1024 * 1024, totalLength)
+        let headSize: Int64 = min(2 * 1024 * 1024, totalLength)
         let tailSize: Int64 = min(2 * 1024 * 1024, totalLength)
         let tailStart: Int64 = max(0, totalLength - tailSize)
         let isMp4 = Self.isMp4Container(container: container, url: finalURL)
@@ -845,7 +845,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         let effectiveURL = PlaybackPrewarmer.shared.redirectCache.get(key: currentUpstream.absoluteString)?.finalURL ?? currentUpstream
         var req = URLRequest(url: effectiveURL)
         req.httpMethod = "GET"
-        req.timeoutInterval = 3.0
+        req.timeoutInterval = 6.5
         if hasRangeHeader {
             let rangeVal = reqEnd.map { "bytes=\(reqStart)-\($0)" } ?? "bytes=\(reqStart)-"
             req.setValue(rangeVal, forHTTPHeaderField: "Range")
@@ -935,8 +935,8 @@ final class LocalStreamProxy: @unchecked Sendable {
         var didRefreshAuth = false
         var attempt = 0
         let maxAttempts = 2
-        // P1 兜底：3 秒内拿不到上游响应头/首字节就断开让 mpv 重连
-        let firstByteTimeoutSec: TimeInterval = 3.0
+        // R1：严格对齐安卓 LocalStreamProxy.kt DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS = 6500ms
+        let firstByteTimeoutSec: TimeInterval = 6.5
 
         while attempt < maxAttempts {
             attempt += 1
@@ -1172,10 +1172,10 @@ final class LocalStreamProxy: @unchecked Sendable {
     }
 }
 
-/// P0：带硬背压的 URLSessionDataDelegate 流式转发器（缓冲 >= 4MB 立即 suspend()，降到 <= 1MB 再 resume()，绝不无上限拉取）。
+/// R1：带硬背压的 URLSessionDataDelegate 流式转发器（对齐安卓 DEFAULT_MAX_WRITE_QUEUE_BYTES = 16MB：缓冲 >= 16MB 立即 suspend()，降到 <= 4MB 再 resume()）。
 private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private static let highWaterBytes = 4 * 1024 * 1024
-    private static let lowWaterBytes = 1 * 1024 * 1024
+    private static let highWaterBytes = 16 * 1024 * 1024
+    private static let lowWaterBytes = 4 * 1024 * 1024
 
     private let lock = NSLock()
     private let onBytesRead: (@Sendable (Int64) -> Void)?

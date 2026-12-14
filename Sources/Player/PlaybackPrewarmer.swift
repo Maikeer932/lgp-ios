@@ -220,7 +220,7 @@ final class PlaybackPrewarmer: @unchecked Sendable {
         let cacheKey = "\(serverId)::\(itemId)"
         lock.lock()
         if let hit = cachedInfos.removeValue(forKey: cacheKey),
-           Date().timeIntervalSince(hit.cachedAt) < 300.0 {
+           Date().timeIntervalSince(hit.cachedAt) < 90.0 {
             lock.unlock()
             return hit.info
         }
