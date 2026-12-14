@@ -1661,8 +1661,8 @@ final class MpvPlayerController: ObservableObject {
                 let now = ProcessInfo.processInfo.systemUptime
                 let dt = self.lastSpeedSampleTime > 0 ? min(max(now - self.lastSpeedSampleTime, 0), 3.0) : 1.0
                 self.lastSpeedSampleTime = now
+                self.cacheSpeedBytesPerSec = max(0, speed)
                 if speed > 0 {
-                    self.cacheSpeedBytesPerSec = speed
                     self.accumulatedDownloadedBytes += Double(speed) * dt
                     self.markFirstByteReceived()
                 } else if fwBytes > 0 {

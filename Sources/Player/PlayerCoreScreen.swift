@@ -210,10 +210,35 @@ struct PlayerCoreScreen: View {
             }
 
             if controller.isLoading || controller.isBuffering {
-                ProgressView()
-                    .tint(.white)
-                    .scaleEffect(1.2)
+                VStack(spacing: 8) {
+                    ProgressView()
+                        .tint(.white)
+                        .scaleEffect(1.2)
+                    Text(Self.formatLiveSpeed(controller.cacheSpeedBytesPerSec))
+                        .lgTextStyle(LgType.caption1.withWeight(.semibold), tabularNums: true)
+                        .foregroundColor(Color.white.opacity(0.92))
+                }
+                .allowsHitTesting(false)
             }
+
+            // 1:1 对齐安卓 PlayerActivity.kt:1904-1928：播放页右上角实时显示当前缓存下载速度（MB/s 或 KB/s）
+            VStack {
+                HStack {
+                    Spacer()
+                    Text(Self.formatLiveSpeed(controller.cacheSpeedBytesPerSec))
+                        .lgTextStyle(LgType.caption1.withWeight(.semibold), tabularNums: true)
+                        .foregroundColor(Color.white.opacity(0.92))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.44))
+                        .clipShape(Capsule())
+                        .accessibilityIdentifier("player_live_speed_badge")
+                }
+                .padding(.top, (showOverlay && !isScreenLocked) ? 66 : 18)
+                .padding(.trailing, 16)
+                Spacer()
+            }
+            .allowsHitTesting(false)
 
             if controller.errorMessage != nil {
                 VStack(spacing: 14) {
@@ -553,6 +578,16 @@ struct PlayerCoreScreen: View {
         aspectToastTask?.cancel()
         controller.shutdown()
         onBack(lastPos)
+    }
+
+    private static func formatLiveSpeed(_ bytesPerSec: Int64) -> String {
+        if bytesPerSec <= 0 { return "0 KB/s" }
+        let mb = Double(bytesPerSec) / (1024.0 * 1024.0)
+        if mb >= 1.0 {
+            return String(format: "%.1f MB/s", mb)
+        }
+        let kb = Double(bytesPerSec) / 1024.0
+        return String(format: "%.0f KB/s", kb)
     }
 
     private static func formatSpeed(_ bytesPerSec: Int64) -> String {
