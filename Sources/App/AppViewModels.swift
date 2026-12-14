@@ -325,6 +325,14 @@ final class AppEnvironment: ObservableObject {
         switch route {
         case let .detail(itemId):
             targetRoute = .detail(itemId: itemId, preview: preview)
+            // 0ms 抢跑预热：点击卡片瞬间立即启动 PlaybackInfo + 头尾预读，不等 push 动画和详情页接口
+            PlaybackPrewarmer.shared.prewarmDetail(
+                itemId: itemId,
+                apiClient: apiClient,
+                sessionStore: sessionStore,
+                resumeTicks: item.userData?.playbackPositionTicks ?? 0,
+                runTimeTicks: item.runTimeTicks ?? 0
+            )
         case let .series(seriesId, _):
             targetRoute = .series(seriesId: seriesId, preview: preview)
         case let .listView(parentId, title, listMode):

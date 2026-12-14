@@ -255,6 +255,16 @@ struct LiveDetailScreen: View {
         }
         .onAppear {
             LgOrientationManager.ensurePortraitIfNeeded(source: "detail_appear")
+            // 0ms 兜底抢跑预热（若 navigateToItem 已启动则内部直接幂等跳过，不等 320ms 动画与详情接口）
+            let rTicks = vm.localResumeTicksOverride ?? vm.item?.userData?.playbackPositionTicks ?? vm.preview?.playbackPositionTicks ?? 0
+            let totalTicks = vm.item?.runTimeTicks ?? vm.preview?.runTimeTicks ?? 0
+            PlaybackPrewarmer.shared.prewarmDetail(
+                itemId: vm.itemId,
+                apiClient: env.apiClient,
+                sessionStore: env.sessionStore,
+                resumeTicks: rTicks,
+                runTimeTicks: totalTicks
+            )
             if !didLogBodyBuild {
                 didLogBodyBuild = true
                 let bodyBuildMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - bodyBuildStart) * 1000.0).rounded()))
@@ -276,7 +286,10 @@ struct LiveDetailScreen: View {
         }
         .onDisappear {
             E2ETraceBuffer.record("detail.disappear(\(vm.itemId))")
-            PlaybackPrewarmer.shared.cancelDetailPrewarm(itemId: vm.itemId)
+            // 仅真正离开详情页时取消预热；如果是弹出全屏播放器（presentedPlayback != nil），严禁误杀正在途中的预热
+            if env.presentedPlayback == nil {
+                PlaybackPrewarmer.shared.cancelDetailPrewarm(itemId: vm.itemId)
+            }
         }
         .task(id: vm.itemId) {
             pushTransitionSettled = false
@@ -287,17 +300,6 @@ struct LiveDetailScreen: View {
                 pushTransitionSettled = true
             }
             await loadTask
-            if !Task.isCancelled {
-                let rTicks = vm.localResumeTicksOverride ?? vm.item?.userData?.playbackPositionTicks ?? vm.preview?.playbackPositionTicks ?? 0
-                let totalTicks = vm.item?.runTimeTicks ?? vm.preview?.runTimeTicks ?? 0
-                PlaybackPrewarmer.shared.prewarmDetail(
-                    itemId: vm.itemId,
-                    apiClient: env.apiClient,
-                    sessionStore: env.sessionStore,
-                    resumeTicks: rTicks,
-                    runTimeTicks: totalTicks
-                )
-            }
         }
         .id(vm.itemId)
         .defersSystemGestures(on: .bottom)
@@ -544,6 +546,19 @@ struct LiveSeriesScreen: View {
                 pushTransitionSettled = true
             }
             await loadTask
+            if !Task.isCancelled {
+                let sorted = EpisodeNavigation.sortEpisodes(vm.allEpisodes)
+                let action = SeriesEpisodePickerPolicy.resolvePrimaryAction(sorted)
+                if let ep = action?.episode {
+                    PlaybackPrewarmer.shared.prewarmDetail(
+                        itemId: ep.id,
+                        apiClient: env.apiClient,
+                        sessionStore: env.sessionStore,
+                        resumeTicks: ep.userData?.playbackPositionTicks ?? 0,
+                        runTimeTicks: ep.runTimeTicks ?? 0
+                    )
+                }
+            }
         }
         .defersSystemGestures(on: .bottom)
         .lgHideNavBarWithSwipeBack()
