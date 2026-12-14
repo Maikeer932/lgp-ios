@@ -928,15 +928,17 @@ final class MpvPlayerController: ObservableObject {
                 mpv_set_option_string(handle, "demuxer-cache-dir", cacheDir)
                 mpv_set_option_string(handle, "demuxer-max-bytes", "\(activeMaxCacheMb)MiB")
                 mpv_set_option_string(handle, "demuxer-max-back-bytes", "\(backMb)MiB")
+                // 放开预读时长上限（由 demuxer-max-bytes 封顶），让进度条缓存条真正往前长、缓存区内拖动秒跳且不易断流
+                mpv_set_option_string(handle, "demuxer-readahead-secs", "3600")
             } else {
                 mpv_set_option_string(handle, "cache-on-disk", "no")
                 mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
                 mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
+                mpv_set_option_string(handle, "demuxer-readahead-secs", "120")
             }
             mpv_set_option_string(handle, "cache-pause-initial", "no")
             mpv_set_option_string(handle, "cache-pause-wait", "0.5")
             mpv_set_option_string(handle, "hr-seek", "no")
-            mpv_set_option_string(handle, "demuxer-readahead-secs", "5")
             mpv_set_option_string(handle, "demuxer-lavf-probesize", "2097152")
             mpv_set_option_string(handle, "demuxer-lavf-analyzeduration", "1.5")
 
@@ -1080,7 +1082,8 @@ final class MpvPlayerController: ObservableObject {
 
             // 事件循环（独占 mpvQueue）
             var lastTimePosDispatch: TimeInterval = 0
-            var lastCacheMetricsDispatch: TimeInterval = 0
+            var lastCacheDurationDispatch: TimeInterval = 0
+            var lastCacheSpeedDispatch: TimeInterval = 0
             while true {
                 guard let eventPtr = mpv_wait_event(handle, 0.25) else { continue }
                 let event = eventPtr.pointee
@@ -1122,9 +1125,12 @@ final class MpvPlayerController: ObservableObject {
                         if name == "time-pos" {
                             if (now - lastTimePosDispatch) < 0.45 { continue }
                             lastTimePosDispatch = now
-                        } else if name == "demuxer-cache-duration" || name == "cache-speed" {
-                            if (now - lastCacheMetricsDispatch) < 0.50 { continue }
-                            lastCacheMetricsDispatch = now
+                        } else if name == "demuxer-cache-duration" {
+                            if (now - lastCacheDurationDispatch) < 0.50 { continue }
+                            lastCacheDurationDispatch = now
+                        } else if name == "cache-speed" {
+                            if (now - lastCacheSpeedDispatch) < 0.50 { continue }
+                            lastCacheSpeedDispatch = now
                         }
                         Task { @MainActor [weak self] in
                             self?.handlePropertyChange(

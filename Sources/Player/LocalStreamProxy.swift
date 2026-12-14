@@ -624,9 +624,9 @@ final class LocalStreamProxy: @unchecked Sendable {
     ) {
         let headTarget: Int64
         if let totalLength, totalLength > 0 {
-            headTarget = min(2 * 1024 * 1024, totalLength)
+            headTarget = min(4 * 1024 * 1024, totalLength)
         } else {
-            headTarget = 2 * 1024 * 1024
+            headTarget = 4 * 1024 * 1024
         }
         let isMp4 = Self.isMp4Container(container: container, url: streamURL)
         let cacheKeyForRedirect = redirectCacheKey ?? streamURL.absoluteString

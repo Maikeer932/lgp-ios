@@ -58,12 +58,18 @@ jobs:
         run: |
           set -euo pipefail
           QUICK_MODE="false"
+          FAST_IPA="false"
           NEED_SHOTS="false"
           REASON="no UI/Theme/Snapshot/Resources changes"
           BEFORE="${{ github.event.before }}"
           MSG=$(git log -1 --pretty=%B "$GITHUB_SHA")
 
-          if [ "${{ github.event_name }}" != "workflow_dispatch" ] && echo "$MSG" | grep -q '\[quick\]'; then
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] && echo "$MSG" | grep -q '\[fast-ipa\]'; then
+            FAST_IPA="true"
+            QUICK_MODE="false"
+            NEED_SHOTS="false"
+            REASON="commit message contains [fast-ipa]"
+          elif [ "${{ github.event_name }}" != "workflow_dispatch" ] && echo "$MSG" | grep -q '\[quick\]'; then
             QUICK_MODE="true"
             NEED_SHOTS="false"
             REASON="commit message contains [quick]"
@@ -87,10 +93,13 @@ jobs:
           fi
 
           echo "QUICK_MODE=$QUICK_MODE"
+          echo "FAST_IPA=$FAST_IPA"
           echo "NEED_SHOTS=$NEED_SHOTS ($REASON)"
           echo "QUICK_MODE=$QUICK_MODE" >> "$GITHUB_ENV"
+          echo "FAST_IPA=$FAST_IPA" >> "$GITHUB_ENV"
           echo "NEED_SHOTS=$NEED_SHOTS" >> "$GITHUB_ENV"
           echo "quick_mode=$QUICK_MODE" >> "$GITHUB_OUTPUT"
+          echo "fast_ipa=$FAST_IPA" >> "$GITHUB_OUTPUT"
           echo "need_shots=$NEED_SHOTS" >> "$GITHUB_OUTPUT"
 
       - name: Install XcodeGen
@@ -119,6 +128,7 @@ jobs:
             ${{ runner.os }}-ios-spm-dd-
 
       - name: Fast compile check (build-for-testing without booting Simulator)
+        if: steps.shot_check.outputs.fast_ipa != 'true'
         run: |
           set -euo pipefail
           T0=$(date +%s)
@@ -134,6 +144,7 @@ jobs:
           echo "[TIMING] build-for-testing=$((T1 - T0))s"
 
       - name: Boot iOS Simulator, run unit tests, and optionally capture UI screenshots
+        if: steps.shot_check.outputs.fast_ipa != 'true'
         run: |
           set -euo pipefail
           SIM_UDID=$(python3 - <<'PY'
@@ -216,6 +227,7 @@ jobs:
 
       - name: Run E2E smoke tests
         id: e2e
+        if: steps.shot_check.outputs.fast_ipa != 'true'
         continue-on-error: true
         env:
           LG_TEST_USER: ${{ secrets.LG_TEST_USER }}
@@ -272,7 +284,8 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            ARCHS=arm64
+            ARCHS=arm64 2>&1 | tee "$RUNNER_TEMP/xcodebuild_release.log"
+          test "${PIPESTATUS[0]}" -eq 0
 
       - name: Package unsigned IPA
         if: steps.shot_check.outputs.quick_mode != 'true'
@@ -352,6 +365,10 @@ jobs:
           git ls-files -z | xargs -0 -r git rm --cached -q --
           {
             echo "run_id=${GITHUB_RUN_ID} sha=${GITHUB_SHA} e2e_outcome=${{ steps.e2e.outcome }}"
+            if [ -f "$RUNNER_TEMP/xcodebuild_release.log" ]; then
+              echo "=== RELEASE BUILD ERRORS ==="
+              grep -nE "error:|failed|FAILED|fatal error" "$RUNNER_TEMP/xcodebuild_release.log" | tail -n 80 || true
+            fi
             if [ -f "$RUNNER_TEMP/xcodebuild_test.log" ]; then
               echo "=== UNIT TEST ERRORS ==="
               grep -nE "error:|failed|FAILED|Assertion Failure|fatal error" "$RUNNER_TEMP/xcodebuild_test.log" | tail -n 80 || true

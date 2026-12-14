@@ -956,7 +956,7 @@ final class CategoryViewModel: ObservableObject {
     @Published var errorMessage: String? = nil
     @Published var hasLoadedOnce: Bool = false
 
-    private let pageSize = 50
+    private let pageSize = 30
 
     init(apiClient: EmbyApiClient, sessionStore: SessionStore, viewId: String, listMode: String) {
         self.apiClient = apiClient
