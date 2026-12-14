@@ -35,14 +35,14 @@ struct LoginScreen: View {
         ZStack {
             LgColors.detailDarkMatteBg.ignoresSafeArea()
 
-            AnimatedPosterWall(posterUrls: posterUrls, wallOpacity: 0.52)
+            AnimatedPosterWall(posterUrls: posterUrls, wallOpacity: 0.65)
                 .ignoresSafeArea()
 
             LinearGradient(
                 stops: [
-                    .init(color: LgColors.detailDarkMatteBg.opacity(0.62), location: 0.0),
-                    .init(color: LgColors.detailDarkMatteBg.opacity(0.84), location: 0.45),
-                    .init(color: LgColors.detailDarkMatteBg.opacity(0.96), location: 1.0),
+                    .init(color: LgColors.detailDarkMatteBg.opacity(0.45), location: 0.0),
+                    .init(color: LgColors.detailDarkMatteBg.opacity(0.78), location: 0.45),
+                    .init(color: LgColors.detailDarkMatteBg.opacity(0.94), location: 1.0),
                 ],
                 startPoint: .top,
                 endPoint: .bottom
