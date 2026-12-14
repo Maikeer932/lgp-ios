@@ -142,6 +142,8 @@ private struct LgPassthroughTouchObserver: UIViewRepresentable {
         var onMoved: (CGPoint) -> Void
         var onEnded: (Bool) -> Void
         weak var recognizer: PassthroughTouchGestureRecognizer?
+        private var beganWindowPoint: CGPoint? = nil
+        private var cancelledByScrollOrDrag: Bool = false
 
         init(
             onBegan: @escaping (CGPoint) -> Void,
@@ -153,18 +155,59 @@ private struct LgPassthroughTouchObserver: UIViewRepresentable {
             self.onEnded = onEnded
         }
 
+        private func isAncestorScrollViewActive(_ view: UIView) -> Bool {
+            var cur = view.superview
+            while let sv = cur {
+                if let scroll = sv as? UIScrollView, scroll.isDragging || scroll.isDecelerating {
+                    return true
+                }
+                cur = sv.superview
+            }
+            return false
+        }
+
         @objc func handleTouch(_ gesture: PassthroughTouchGestureRecognizer) {
             guard let view = gesture.view else { return }
             let loc = gesture.location(in: view)
+            let windowLoc = gesture.location(in: nil)
             switch gesture.state {
             case .began:
-                onBegan(loc)
+                beganWindowPoint = windowLoc
+                cancelledByScrollOrDrag = isAncestorScrollViewActive(view)
+                if !cancelledByScrollOrDrag {
+                    onBegan(loc)
+                }
             case .changed:
-                onMoved(loc)
+                if !cancelledByScrollOrDrag {
+                    let movedDist: CGFloat = {
+                        guard let start = beganWindowPoint else { return 0 }
+                        return hypot(windowLoc.x - start.x, windowLoc.y - start.y)
+                    }()
+                    if movedDist > 10.0 || isAncestorScrollViewActive(view) {
+                        cancelledByScrollOrDrag = true
+                        onEnded(false)
+                    } else {
+                        onMoved(loc)
+                    }
+                }
             case .ended:
-                let inside = view.bounds.insetBy(dx: -16, dy: -16).contains(loc)
-                onEnded(inside)
+                let shouldTrigger: Bool
+                if cancelledByScrollOrDrag || isAncestorScrollViewActive(view) {
+                    shouldTrigger = false
+                } else {
+                    let movedDist: CGFloat = {
+                        guard let start = beganWindowPoint else { return 0 }
+                        return hypot(windowLoc.x - start.x, windowLoc.y - start.y)
+                    }()
+                    let inside = view.bounds.insetBy(dx: -8, dy: -8).contains(loc)
+                    shouldTrigger = inside && movedDist <= 10.0
+                }
+                beganWindowPoint = nil
+                cancelledByScrollOrDrag = false
+                onEnded(shouldTrigger)
             case .cancelled, .failed:
+                beganWindowPoint = nil
+                cancelledByScrollOrDrag = false
                 onEnded(false)
             default:
                 break
