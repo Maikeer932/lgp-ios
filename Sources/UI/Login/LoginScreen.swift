@@ -33,21 +33,7 @@ struct LoginScreen: View {
 
     var body: some View {
         ZStack {
-            LgColors.detailDarkMatteBg.ignoresSafeArea()
-
-            AnimatedPosterWall(posterUrls: posterUrls, wallOpacity: 0.65)
-                .ignoresSafeArea()
-
-            LinearGradient(
-                stops: [
-                    .init(color: LgColors.detailDarkMatteBg.opacity(0.45), location: 0.0),
-                    .init(color: LgColors.detailDarkMatteBg.opacity(0.78), location: 0.45),
-                    .init(color: LgColors.detailDarkMatteBg.opacity(0.94), location: 1.0),
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea()
+            AuthPosterWallBackground(posterUrls: posterUrls)
 
             if let onBack {
                 VStack {

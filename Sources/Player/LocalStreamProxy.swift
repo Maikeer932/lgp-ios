@@ -50,7 +50,8 @@ final class LocalStreamProxy: @unchecked Sendable {
     private var sessionActiveRelays: [String: [ObjectIdentifier: UpstreamChunkRelay]] = [:]
     private var sessionActiveRelayOffsets: [String: [ObjectIdentifier: Int64]] = [:]
     private var connActiveRelays: [ObjectIdentifier: UpstreamChunkRelay] = [:]
-    private var sessionPrefetchTasks: [String: Task<Void, Never>] = [:]
+    private var connSessionIds: [ObjectIdentifier: String] = [:]
+    private var sessionPrefetchCancels: [String: () -> Void] = [:]
     private var consecutiveTimeoutsByItem: [String: Int] = [:]
     private var upstreamBytesByItem: [String: Int64] = [:]
     private var prewarmTasks: [String: Task<Void, Never>] = [:]
@@ -382,8 +383,12 @@ final class LocalStreamProxy: @unchecked Sendable {
     }
 
     /// 切集/重开/退出前中止全部旧的上游连接与本地连接（绝不停 listener）。
-    func abortActiveUpstreams() {
+    /// - Parameter clearSessions: 退出播放器或切回直连时传 true，立即作废全部旧会话，防止 mpv 异步 quit 完成前继续发新 Range 请求复活上游流。
+    func abortActiveUpstreams(clearSessions: Bool = false) {
         lock.lock()
+        if clearSessions {
+            sessions.removeAll()
+        }
         let tasks = Array(activeUpstreamTasks.values)
         activeUpstreamTasks.removeAll()
         sessionActiveTasks.removeAll()
@@ -394,18 +399,19 @@ final class LocalStreamProxy: @unchecked Sendable {
         let conns = Array(activeConnections.values)
         activeConnections.removeAll()
         sessionActiveConns.removeAll()
-        let sPrefetches = Array(sessionPrefetchTasks.values)
-        sessionPrefetchTasks.removeAll()
+        connSessionIds.removeAll()
+        let sPrefetches = Array(sessionPrefetchCancels.values)
+        sessionPrefetchCancels.removeAll()
         let pTasks = Array(prewarmTasks.values)
         prewarmTasks.removeAll()
         let heads = Array(inflightHeadPrewarms.values)
         inflightHeadPrewarms.removeAll()
         lock.unlock()
 
+        for sp in sPrefetches { sp() }
         for r in relays { r.cancelActiveTask() }
         for t in tasks { t.cancel() }
         for c in conns { c.cancel() }
-        for sp in sPrefetches { sp.cancel() }
         for pt in pTasks { pt.cancel() }
         for h in heads { h.cancel() }
     }
@@ -430,46 +436,65 @@ final class LocalStreamProxy: @unchecked Sendable {
         for h in headsToCancel { h.cancel() }
     }
 
-    /// S4：用户拖动进度条时，立刻取消该影片的旧上游连接与挂起任务（不删 session、不停 listener），确保新位置请求零排队直发上游。
+    /// S4：用户拖动进度条时，立刻取消该影片的旧上游连接、预连任务与本地旧连接（不删 session、不停 listener），确保新位置请求零排队直发上游。
     func cancelSessionUpstreamsForSeek(itemId: String) {
         lock.lock()
         let matchingSessionIds = sessions.values.filter { $0.itemId == itemId }.map(\.sessionId)
         var relaysToCancel: [UpstreamChunkRelay] = []
         var tasksToCancel: [URLSessionTask] = []
-        var prefetchesToCancel: [Task<Void, Never>] = []
+        var prefetchesToCancel: [() -> Void] = []
+        var connsToCancel: [NWConnection] = []
         for sid in matchingSessionIds {
             if let rMap = sessionActiveRelays.removeValue(forKey: sid) {
                 relaysToCancel.append(contentsOf: rMap.values)
             }
+            sessionActiveRelayOffsets.removeValue(forKey: sid)
             if let tMap = sessionActiveTasks.removeValue(forKey: sid) {
                 for (k, t) in tMap {
                     activeUpstreamTasks.removeValue(forKey: k)
                     tasksToCancel.append(t)
                 }
             }
-            if let pf = sessionPrefetchTasks.removeValue(forKey: sid) {
+            if let pf = sessionPrefetchCancels.removeValue(forKey: sid) {
                 prefetchesToCancel.append(pf)
             }
+            if let cMap = sessionActiveConns.removeValue(forKey: sid) {
+                for (ck, c) in cMap {
+                    activeConnections.removeValue(forKey: ck)
+                    connSessionIds.removeValue(forKey: ck)
+                    if let r = connActiveRelays.removeValue(forKey: ck) {
+                        relaysToCancel.append(r)
+                    }
+                    connsToCancel.append(c)
+                }
+            }
         }
+        let staleHead = inflightHeadPrewarms.removeValue(forKey: itemId)
+        let stalePrewarm = prewarmTasks.removeValue(forKey: itemId)
         lock.unlock()
 
+        for pf in prefetchesToCancel { pf() }
         for r in relaysToCancel { r.cancelActiveTask() }
         for t in tasksToCancel { t.cancel() }
-        for pf in prefetchesToCancel { pf.cancel() }
+        for c in connsToCancel { c.cancel() }
+        staleHead?.cancel()
+        stalePrewarm?.cancel()
     }
 
-    /// S4：新 Range 请求到达时，立刻清理同会话下处于回压挂起状态的旧上游连接（不误杀正在活跃顺读的流，mpv 拖动时会自动断开旧连接触发即时取消）。
+    /// S4：新 Range 请求到达时，立刻清理同会话下处于回压挂起状态或距离新起点过远的旧上游连接（避免连续拖拽留下多条上游流抢带宽，同时不误杀起播时的头/尾元信息探测）。
     private func cancelDistantOrSuspendedRelays(forSession sessionId: String, newStart: Int64, thresholdBytes: Int64 = 4 * 1024 * 1024) {
-        _ = newStart
-        _ = thresholdBytes
         lock.lock()
         var toCancel: [UpstreamChunkRelay] = []
         if var rMap = sessionActiveRelays[sessionId] {
             var oMap = sessionActiveRelayOffsets[sessionId] ?? [:]
-            for (key, relay) in rMap where relay.isCurrentlySuspended {
-                toCancel.append(relay)
-                rMap.removeValue(forKey: key)
-                oMap.removeValue(forKey: key)
+            for (key, relay) in rMap {
+                let oldStart = oMap[key] ?? 0
+                let isDistantMidStream = (oldStart > 4 * 1024 * 1024) && (abs(oldStart - newStart) >= thresholdBytes)
+                if relay.isCurrentlySuspended || isDistantMidStream {
+                    toCancel.append(relay)
+                    rMap.removeValue(forKey: key)
+                    oMap.removeValue(forKey: key)
+                }
             }
             sessionActiveRelays[sessionId] = rMap
             sessionActiveRelayOffsets[sessionId] = oMap
@@ -540,6 +565,33 @@ final class LocalStreamProxy: @unchecked Sendable {
         return relays.reduce(0) { $0 + ($1.isCurrentlySuspended ? 1 : 0) }
     }
 
+    private func isSessionActive(_ sessionId: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessions[sessionId] != nil
+    }
+
+    private func isConnectionActive(_ conn: NWConnection) -> Bool {
+        let key = ObjectIdentifier(conn)
+        lock.lock()
+        defer { lock.unlock() }
+        return activeConnections[key] != nil
+    }
+
+    private func bindPendingRelay(_ relay: UpstreamChunkRelay, sessionId: String, conn: NWConnection, startOffset: Int64) {
+        let relayKey = ObjectIdentifier(relay)
+        let connKey = ObjectIdentifier(conn)
+        lock.lock()
+        var rMap = sessionActiveRelays[sessionId] ?? [:]
+        rMap[relayKey] = relay
+        sessionActiveRelays[sessionId] = rMap
+        var oMap = sessionActiveRelayOffsets[sessionId] ?? [:]
+        oMap[relayKey] = startOffset
+        sessionActiveRelayOffsets[sessionId] = oMap
+        connActiveRelays[connKey] = relay
+        lock.unlock()
+    }
+
     private func bindRelay(_ relay: UpstreamChunkRelay, task: URLSessionTask, sessionId: String, conn: NWConnection, startOffset: Int64) {
         let taskKey = ObjectIdentifier(task)
         let relayKey = ObjectIdentifier(relay)
@@ -559,13 +611,15 @@ final class LocalStreamProxy: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func unbindRelay(_ relay: UpstreamChunkRelay, task: URLSessionTask, sessionId: String, conn: NWConnection) {
-        let taskKey = ObjectIdentifier(task)
+    private func unbindRelay(_ relay: UpstreamChunkRelay, task: URLSessionTask?, sessionId: String, conn: NWConnection) {
         let relayKey = ObjectIdentifier(relay)
         let connKey = ObjectIdentifier(conn)
         lock.lock()
-        activeUpstreamTasks.removeValue(forKey: taskKey)
-        sessionActiveTasks[sessionId]?.removeValue(forKey: taskKey)
+        if let task {
+            let taskKey = ObjectIdentifier(task)
+            activeUpstreamTasks.removeValue(forKey: taskKey)
+            sessionActiveTasks[sessionId]?.removeValue(forKey: taskKey)
+        }
         sessionActiveRelays[sessionId]?.removeValue(forKey: relayKey)
         sessionActiveRelayOffsets[sessionId]?.removeValue(forKey: relayKey)
         if connActiveRelays[connKey] === relay {
@@ -867,6 +921,9 @@ final class LocalStreamProxy: @unchecked Sendable {
                 self?.cancelRelay(for: conn)
                 self?.lock.lock()
                 self?.activeConnections.removeValue(forKey: key)
+                if let sid = self?.connSessionIds.removeValue(forKey: key) {
+                    self?.sessionActiveConns[sid]?.removeValue(forKey: key)
+                }
                 self?.lock.unlock()
             default:
                 break
@@ -882,8 +939,24 @@ final class LocalStreamProxy: @unchecked Sendable {
         cancelRelay(for: conn)
         lock.lock()
         activeConnections.removeValue(forKey: key)
+        if let sid = connSessionIds.removeValue(forKey: key) {
+            sessionActiveConns[sid]?.removeValue(forKey: key)
+        }
         lock.unlock()
         conn.cancel()
+    }
+
+    /// 监听本地客户端（mpv）半关闭 FIN / RST：NWConnection 在对端 close() 时不会把 state 变为 .cancelled，
+    /// 只有挂起 receive 才能在毫秒级收到 isComplete == true 或 error，立刻掐断上游 URLSession。
+    private func watchClientDisconnect(on conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] _, _, isComplete, error in
+            guard let self else { return }
+            if isComplete || error != nil {
+                self.closeConnection(conn)
+            } else if self.isConnectionActive(conn) {
+                self.watchClientDisconnect(on: conn)
+            }
+        }
     }
 
     private func receiveRequestHeaders(on conn: NWConnection, buffer: Data) {
@@ -940,13 +1013,23 @@ final class LocalStreamProxy: @unchecked Sendable {
             return
         }
         let sessionId = segs[2]
+        let connKey = ObjectIdentifier(conn)
         lock.lock()
         let session = sessions[sessionId]
+        if session != nil {
+            connSessionIds[connKey] = sessionId
+            var cMap = sessionActiveConns[sessionId] ?? [:]
+            cMap[connKey] = conn
+            sessionActiveConns[sessionId] = cMap
+        }
         lock.unlock()
         guard let session else {
             sendSimpleResponse(status: "404 Not Found", on: conn)
             return
         }
+
+        // 请求头已读完，挂上客户端断连监听：mpv 拖动或退出关闭 socket 时立刻中断上游
+        watchClientDisconnect(on: conn)
 
         var rangeHeader: String? = nil
         for line in lines.dropFirst() {
@@ -1048,18 +1131,19 @@ final class LocalStreamProxy: @unchecked Sendable {
                                     reqStart: plannedTailStart,
                                     reqEnd: reqEnd,
                                     hasRangeHeader: true,
-                                    enqueuedAt: tailStartTime
+                                    enqueuedAt: tailStartTime,
+                                    on: conn
                                 )
                             }
                             : nil
                         if let pt = prefetchTask {
-                            let canceller = Task<Void, Never> {
-                                _ = await pt.value
+                            let cancelPrefetch: () -> Void = {
+                                pt.cancel()
                             }
                             lock.lock()
-                            sessionPrefetchTasks[session.sessionId]?.cancel()
-                            sessionPrefetchTasks[session.sessionId] = canceller
+                            let oldCancel = sessionPrefetchCancels.updateValue(cancelPrefetch, forKey: session.sessionId)
                             lock.unlock()
+                            oldCancel?()
                         }
 
                         let header = "HTTP/1.1 206 Partial Content\r\n"
@@ -1253,18 +1337,19 @@ final class LocalStreamProxy: @unchecked Sendable {
                         reqStart: tailStart,
                         reqEnd: reqEnd,
                         hasRangeHeader: true,
-                        enqueuedAt: tailStartTime
+                        enqueuedAt: tailStartTime,
+                        on: conn
                     )
                 }
                 : nil
             if let pt = prefetchTask {
-                let canceller = Task<Void, Never> {
-                    _ = await pt.value
+                let cancelPrefetch: () -> Void = {
+                    pt.cancel()
                 }
                 lock.lock()
-                sessionPrefetchTasks[session.sessionId]?.cancel()
-                sessionPrefetchTasks[session.sessionId] = canceller
+                let oldCancel = sessionPrefetchCancels.updateValue(cancelPrefetch, forKey: session.sessionId)
                 lock.unlock()
+                oldCancel?()
             }
 
             // 响应头声明完整的剩余区间（206 + 完整 Content-Range + 完整 Content-Length）
@@ -1390,9 +1475,10 @@ final class LocalStreamProxy: @unchecked Sendable {
         reqStart: Int64,
         reqEnd: Int64?,
         hasRangeHeader: Bool,
-        enqueuedAt: TimeInterval
+        enqueuedAt: TimeInterval,
+        on conn: NWConnection
     ) async -> (HTTPURLResponse, UpstreamChunkRelay, URLSessionDataTask, URL, Int)? {
-        guard !Task.isCancelled else { return nil }
+        guard !Task.isCancelled, isSessionActive(session.sessionId), isConnectionActive(conn) else { return nil }
         let currentUpstream = session.upstreamURL
         let effectiveURL = PlaybackPrewarmer.shared.redirectCache.get(key: currentUpstream.absoluteString)?.finalURL ?? currentUpstream
         var req = URLRequest(url: effectiveURL)
@@ -1409,15 +1495,19 @@ final class LocalStreamProxy: @unchecked Sendable {
         let relay = UpstreamChunkRelay(onBytesRead: { [weak self] n in
             self?.addUpstreamBytes(n, itemId: itemId)
         })
+        // 握手前即绑定到 session 与 conn，确保退出/拖拽/断连能立刻掐断正在握手的预连流
+        bindPendingRelay(relay, sessionId: session.sessionId, conn: conn, startOffset: reqStart)
         let queuedMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - enqueuedAt) * 1000.0).rounded()))
         do {
             let (http, dataTask) = try await relay.start(request: req, session: upstreamSession)
-            if Task.isCancelled {
+            if Task.isCancelled || relay.isCancelled || !isSessionActive(session.sessionId) || !isConnectionActive(conn) {
+                unbindRelay(relay, task: dataTask, sessionId: session.sessionId, conn: conn)
                 relay.cancelActiveTask()
                 return nil
             }
             return (http, relay, dataTask, currentUpstream, queuedMs)
         } catch {
+            unbindRelay(relay, task: nil, sessionId: session.sessionId, conn: conn)
             relay.cancelActiveTask()
             return nil
         }
@@ -1468,6 +1558,11 @@ final class LocalStreamProxy: @unchecked Sendable {
         let firstByteTimeoutSec: TimeInterval = 6.5
 
         while attempt < maxAttempts {
+            // 若会话已注销或客户端已断开，立即终止，绝不再发起新的上游连接
+            guard !Task.isCancelled, isSessionActive(session.sessionId), isConnectionActive(conn) else {
+                closeConnection(conn)
+                return
+            }
             attempt += 1
             let effectiveURL = PlaybackPrewarmer.shared.redirectCache.get(key: currentUpstream.absoluteString)?.finalURL ?? currentUpstream
             var req = URLRequest(url: effectiveURL)
@@ -1485,10 +1580,12 @@ final class LocalStreamProxy: @unchecked Sendable {
             let relay = UpstreamChunkRelay(onBytesRead: { [weak self] n in
                 self?.addUpstreamBytes(n, itemId: itemId)
             })
+            // 握手前即绑定到 session 与 conn：退出/拖拽/客户端断开时即使还在等待首字节也能立刻取消
+            bindPendingRelay(relay, sessionId: session.sessionId, conn: conn, startOffset: reqStart)
             let queuedMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - reqStartTime) * 1000.0).rounded()))
             let suspendedSnap = suspendedRelayCount()
             do {
-                // 3 秒首字节超时竞速（防止上游挂起卡死 mpv 拖动）
+                // 首字节超时竞速（防止上游挂起卡死 mpv 拖动）
                 let started: (HTTPURLResponse, URLSessionDataTask)? = await withTaskGroup(of: (HTTPURLResponse, URLSessionDataTask)?.self) { group in
                     group.addTask {
                         try? await relay.start(request: req, session: self.upstreamSession)
@@ -1503,10 +1600,21 @@ final class LocalStreamProxy: @unchecked Sendable {
                 }
 
                 guard let (http, dataTask) = started else {
+                    let wasCancelled = relay.isCancelled || Task.isCancelled || !isSessionActive(session.sessionId) || !isConnectionActive(conn)
+                    unbindRelay(relay, task: nil, sessionId: session.sessionId, conn: conn)
                     relay.cancelActiveTask()
-                    let elapsedMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - reqStartTime) * 1000.0).rounded()))
-                    emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=wait timeout upStatus=0 sentBytes=0 firstByteMs=\(elapsedMs) queuedMs=\(queuedMs) suspendedTasks=\(suspendedSnap)")
-                    recordFirstByteTimeout(session: session)
+                    if !wasCancelled {
+                        let elapsedMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - reqStartTime) * 1000.0).rounded()))
+                        emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=wait timeout upStatus=0 sentBytes=0 firstByteMs=\(elapsedMs) queuedMs=\(queuedMs) suspendedTasks=\(suspendedSnap)")
+                        recordFirstByteTimeout(session: session)
+                    }
+                    closeConnection(conn)
+                    return
+                }
+
+                if relay.isCancelled || Task.isCancelled || !isSessionActive(session.sessionId) || !isConnectionActive(conn) {
+                    unbindRelay(relay, task: dataTask, sessionId: session.sessionId, conn: conn)
+                    relay.cancelActiveTask()
                     closeConnection(conn)
                     return
                 }
@@ -1629,6 +1737,17 @@ final class LocalStreamProxy: @unchecked Sendable {
                 closeConnection(conn)
                 return
             } catch {
+                // 主动取消（退出播放、拖动进度条、mpv 断开连接）绝不重试、绝不作废 302 缓存，彻底杜绝旧流复活
+                if relay.isCancelled
+                    || Task.isCancelled
+                    || !isSessionActive(session.sessionId)
+                    || !isConnectionActive(conn)
+                    || (error as? URLError)?.code == .cancelled {
+                    unbindRelay(relay, task: nil, sessionId: session.sessionId, conn: conn)
+                    relay.cancelActiveTask()
+                    closeConnection(conn)
+                    return
+                }
                 PlaybackPrewarmer.shared.redirectCache.invalidate(key: currentUpstream.absoluteString)
                 if attempt < maxAttempts {
                     try? await Task.sleep(nanoseconds: 250_000_000)
@@ -1707,6 +1826,12 @@ private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unche
         lock.lock()
         defer { lock.unlock() }
         return isSuspended && !cancelled && !completed
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
     }
 
     init(onBytesRead: (@Sendable (Int64) -> Void)? = nil) {

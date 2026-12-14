@@ -302,6 +302,10 @@ final class MpvPlayerController: ObservableObject {
                 usingProxy: isUsingProxyForCurrentLoad
             )
             let targetStr = String(format: "%.3f", clamped)
+            // 大幅拖动进度条前立刻掐断同片旧上游拉流，避免连续拖拽堆积多条并发上游连接抢占带宽（小幅缓存内微调交由 TCP 断连感知处理）
+            if isUsingProxyForCurrentLoad && abs(clamped - prevPos) >= 15.0 {
+                LocalStreamProxy.shared.cancelSessionUpstreamsForSeek(itemId: itemId)
+            }
             E2ETraceBuffer.beginSeekTrace(itemId: itemId, cmd: "seek,\(targetStr),absolute+keyframes")
             executeMpvCommandAsync(handle: handle, args: ["seek", targetStr, "absolute+keyframes"])
             reportProgressIfAllowed(isEvent: true)
@@ -521,7 +525,7 @@ final class MpvPlayerController: ObservableObject {
         isUsingProxyForCurrentLoad = false
         fallbackDirectReason = reason
         firstByteReceivedForCurrentLoad = false
-        LocalStreamProxy.shared.abortActiveUpstreams()
+        LocalStreamProxy.shared.abortActiveUpstreams(clearSessions: true)
         let directURL = PlaybackPrewarmer.shared.redirectCache.get(key: rawDirect)?.finalURL.absoluteString ?? rawDirect
         lastLoadUrlSanitized = PlaybackErrorReporter.sanitizeURL(directURL)
         let authHeader = sessionStore.currentAuthHeader()
@@ -553,7 +557,9 @@ final class MpvPlayerController: ObservableObject {
         guard !isShuttingDown else { return }
         isShuttingDown = true
         UIApplication.shared.isIdleTimerDisabled = false
-        LocalStreamProxy.shared.abortActiveUpstreams()
+        LocalStreamProxy.shared.abortActiveUpstreams(clearSessions: true)
+        PlaybackPrewarmer.shared.cancelDetailPrewarm(itemId: itemId)
+        ResumeByteCache.shared.cancelPrewarm()
         ShortTermRangeCache.shared.pruneExpired()
         ResumeByteCache.shared.enforceCaps()
         Self.clearMpvDiskCacheDirAsync()
