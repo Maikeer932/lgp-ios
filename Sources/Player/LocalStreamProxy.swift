@@ -61,7 +61,7 @@ final class LocalStreamProxy: @unchecked Sendable {
 
     private lazy var upstreamSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 15.0
+        cfg.timeoutIntervalForRequest = 60.0
         cfg.timeoutIntervalForResource = 0
         cfg.httpMaximumConnectionsPerHost = 12
         return URLSession(configuration: cfg)
@@ -458,24 +458,18 @@ final class LocalStreamProxy: @unchecked Sendable {
         for pf in prefetchesToCancel { pf.cancel() }
     }
 
-    /// S4：新 Range 请求到达时，立刻清理同会话下处于回压挂起状态或起点距离超过阈值（4MB）的旧上游连接，
-    /// 既防止拖动后旧连接占住连接池，又不误杀正常顺读流触发 mpv 重连。
+    /// S4：新 Range 请求到达时，立刻清理同会话下处于回压挂起状态的旧上游连接（不误杀正在活跃顺读的流，mpv 拖动时会自动断开旧连接触发即时取消）。
     private func cancelDistantOrSuspendedRelays(forSession sessionId: String, newStart: Int64, thresholdBytes: Int64 = 4 * 1024 * 1024) {
+        _ = newStart
+        _ = thresholdBytes
         lock.lock()
         var toCancel: [UpstreamChunkRelay] = []
         if var rMap = sessionActiveRelays[sessionId] {
             var oMap = sessionActiveRelayOffsets[sessionId] ?? [:]
-            for (key, relay) in rMap {
-                let oldStart = oMap[key]
-                let isDistant: Bool = {
-                    guard let oldStart else { return false }
-                    return abs(newStart - oldStart) > thresholdBytes
-                }()
-                if relay.isCurrentlySuspended || isDistant {
-                    toCancel.append(relay)
-                    rMap.removeValue(forKey: key)
-                    oMap.removeValue(forKey: key)
-                }
+            for (key, relay) in rMap where relay.isCurrentlySuspended {
+                toCancel.append(relay)
+                rMap.removeValue(forKey: key)
+                oMap.removeValue(forKey: key)
             }
             sessionActiveRelays[sessionId] = rMap
             sessionActiveRelayOffsets[sessionId] = oMap
@@ -1294,7 +1288,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         let effectiveURL = PlaybackPrewarmer.shared.redirectCache.get(key: currentUpstream.absoluteString)?.finalURL ?? currentUpstream
         var req = URLRequest(url: effectiveURL)
         req.httpMethod = "GET"
-        req.timeoutInterval = 6.5
+        req.timeoutInterval = 60.0
         if hasRangeHeader {
             let rangeVal = reqEnd.map { "bytes=\(reqStart)-\($0)" } ?? "bytes=\(reqStart)-"
             req.setValue(rangeVal, forHTTPHeaderField: "Range")
@@ -1392,7 +1386,7 @@ final class LocalStreamProxy: @unchecked Sendable {
             let effectiveURL = PlaybackPrewarmer.shared.redirectCache.get(key: currentUpstream.absoluteString)?.finalURL ?? currentUpstream
             var req = URLRequest(url: effectiveURL)
             req.httpMethod = "GET"
-            req.timeoutInterval = firstByteTimeoutSec
+            req.timeoutInterval = 60.0
             if hasRangeHeader {
                 let rangeVal = reqEnd.map { "bytes=\(reqStart)-\($0)" } ?? "bytes=\(reqStart)-"
                 req.setValue(rangeVal, forHTTPHeaderField: "Range")
@@ -1818,7 +1812,7 @@ private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unche
         if shouldSuspend {
             dataTask.suspend()
             if let item = newTimeoutItem {
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 10.0, execute: item)
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 60.0, execute: item)
             }
         }
     }

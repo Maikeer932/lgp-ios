@@ -934,7 +934,7 @@ final class MpvPlayerController: ObservableObject {
                 mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
             }
             mpv_set_option_string(handle, "cache-pause-initial", "no")
-            mpv_set_option_string(handle, "cache-pause-wait", "0.2")
+            mpv_set_option_string(handle, "cache-pause-wait", "0.5")
             mpv_set_option_string(handle, "hr-seek", "no")
             mpv_set_option_string(handle, "demuxer-readahead-secs", "5")
             mpv_set_option_string(handle, "demuxer-lavf-probesize", "2097152")
