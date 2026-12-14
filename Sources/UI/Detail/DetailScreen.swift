@@ -459,31 +459,42 @@ struct DetailScreenContent: View {
                 .padding(.bottom, 14)
             }
 
-            // 主播放胶囊
+            // 主播放胶囊（S7：进度线内嵌胶囊底部并由 Capsule 裁剪，主按钮采用同套液态玻璃材质 + 亮膜提亮，绝不发灰）
             if canPlay {
-                ZStack(alignment: .bottomLeading) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 14, weight: .semibold))
-                        Text(playButtonText)
-                            .lgTextStyle(LgType.subhead.withWeight(.semibold), tabularNums: true)
-                    }
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 48)
-
-                    if progressFraction > 0 {
-                        Rectangle()
-                            .fill(Color.white.opacity(0.55))
-                            .frame(width: max(0, pageWidth - 72) * min(max(progressFraction, 0), 1), height: 2.5)
+                HStack(spacing: 8) {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(playButtonText)
+                        .lgTextStyle(LgType.subhead.withWeight(.semibold), tabularNums: true)
+                        .lineLimit(1)
+                }
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .frame(height: 48)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(LgLiquidGlassDefaults.prominentFill)
+                )
+                .overlay(alignment: .bottomLeading) {
+                    if progressFraction > 0.01 {
+                        GeometryReader { geo in
+                            Rectangle()
+                                .fill(Color.white.opacity(0.55))
+                                .frame(
+                                    width: max(0, geo.size.width * min(max(progressFraction, 0), 1)),
+                                    height: 2.5
+                                )
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                        }
+                        .allowsHitTesting(false)
                     }
                 }
-                .frame(height: 48)
+                .clipShape(Capsule(style: .continuous))
                 .lgLiquidGlassButton(
-                    shape: RoundedRectangle(cornerRadius: 24, style: .continuous),
-                    fill: LgLiquidGlassDefaults.prominentFill,
-                    rim: 1.1,
-                    useMaterial: false,
+                    shape: Capsule(style: .continuous),
+                    fill: LgLiquidGlassDefaults.clearFill,
+                    rim: 1.15,
+                    useMaterial: true,
                     action: onPlay
                 )
                 .accessibilityIdentifier("detail_play_button")

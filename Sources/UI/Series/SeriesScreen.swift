@@ -226,11 +226,16 @@ struct SeriesScreenContent: View {
                         .foregroundColor(.white)
                         .frame(maxWidth: .infinity)
                         .frame(height: 48)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(LgLiquidGlassDefaults.prominentFill)
+                        )
+                        .clipShape(Capsule(style: .continuous))
                         .lgLiquidGlassButton(
-                            shape: RoundedRectangle(cornerRadius: 24, style: .continuous),
-                            fill: LgLiquidGlassDefaults.prominentFill,
-                            rim: 1.1,
-                            useMaterial: false,
+                            shape: Capsule(style: .continuous),
+                            fill: LgLiquidGlassDefaults.clearFill,
+                            rim: 1.15,
+                            useMaterial: true,
                             action: onPrimaryPlay
                         )
                         .accessibilityIdentifier("detail_play_button")
