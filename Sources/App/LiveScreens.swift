@@ -334,10 +334,12 @@ struct LiveSearchScreen: View {
 // MARK: - 分类列表 Live 容器
 
 struct LiveCategoryScreen: View {
-    @ObservedObject var env: AppEnvironment
+    let env: AppEnvironment
     @ObservedObject var vm: CategoryViewModel
     let title: String
     @State private var isLandscape: Bool
+    @State private var cachedCards: [CategoryPosterCardUi] = []
+    @State private var pushTransitionSettled: Bool = false
 
     init(env: AppEnvironment, vm: CategoryViewModel, title: String, initialLandscape: Bool) {
         self.env = env
@@ -346,27 +348,35 @@ struct LiveCategoryScreen: View {
         _isLandscape = State(initialValue: initialLandscape)
     }
 
-    var body: some View {
-        let cards = vm.items.map { item in
+    private func rebuildCards() {
+        let landscape = isLandscape
+        let client = env.apiClient
+        cachedCards = vm.items.map { item in
             CategoryPosterCardUi(
                 id: item.id,
                 title: item.name,
                 subtitle: item.productionYear.map(String.init) ?? "",
-                imageURL: env.apiClient.primaryImageURL(for: item, maxWidth: isLandscape ? 720 : 360, preferThumb: isLandscape),
+                imageURL: client.primaryImageURL(for: item, maxWidth: landscape ? 720 : 360, preferThumb: landscape),
                 placeholderColor: LgColors.placeholderTone(forKey: item.id)
             )
         }
+    }
+
+    var body: some View {
+        let visibleCards: [CategoryPosterCardUi] = pushTransitionSettled
+            ? cachedCards
+            : Array(cachedCards.prefix(isLandscape ? 6 : 9))
         let countText: String? = vm.totalCount > 0 ? "共 \(vm.totalCount) 项" : nil
 
         CategoryScreen(
             title: title,
             totalCountText: countText,
-            items: cards,
+            items: visibleCards,
             isLandscape: isLandscape,
             showSortAndLayoutControls: true,
             currentSort: vm.sortOption,
             sortDescending: vm.sortDescending,
-            isLoading: vm.isInitialLoading,
+            isLoading: vm.isInitialLoading || (!pushTransitionSettled && cachedCards.isEmpty),
             onBack: { env.pop() },
             onToggleLandscape: { isLandscape.toggle() },
             onSelectSort: { opt, desc in
@@ -383,12 +393,35 @@ struct LiveCategoryScreen: View {
                 }
             },
             onItemAppear: { card in
+                guard pushTransitionSettled else { return }
                 Task { await vm.loadMoreIfNeeded(currentItemId: card.id) }
             },
             onPullRefresh: { await vm.refresh() }
         )
+        .onAppear {
+            if cachedCards.isEmpty && !vm.items.isEmpty {
+                rebuildCards()
+            }
+        }
+        .onChange(of: vm.items) { _ in
+            rebuildCards()
+        }
+        .onChange(of: isLandscape) { _ in
+            rebuildCards()
+        }
         .task {
+            pushTransitionSettled = false
+            if !vm.items.isEmpty && cachedCards.isEmpty {
+                rebuildCards()
+            }
+            // 等 push 动画平稳落定后再触发首屏请求与全量网格挂载，避免点击「全部」时掉帧卡顿
+            try? await Task.sleep(nanoseconds: 260_000_000)
+            guard !Task.isCancelled else { return }
+            pushTransitionSettled = true
             await vm.ensureLoaded()
+            if cachedCards.count != vm.items.count {
+                rebuildCards()
+            }
         }
         .lgHideNavBarWithSwipeBack()
     }
