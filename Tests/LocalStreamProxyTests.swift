@@ -382,4 +382,37 @@ final class LocalStreamProxyTests: XCTestCase {
         tailMoov.append(Data(repeating: 0, count: 32))
         XCTAssertFalse(LocalStreamProxy.mp4HeadContainsMoov(tailMoov))
     }
+
+    func testPlaybackErrorReporterSanitizationAndPayloadLimits() {
+        let upstream = "https://jf.example.com/Videos/101579/stream?Static=true&api_key=SECRET123&PlaySessionId=abc"
+        XCTAssertEqual(PlaybackErrorReporter.sanitizeURL(upstream), "/Videos/101579/stream")
+        XCTAssertFalse(PlaybackErrorReporter.sanitizeURL(upstream).contains("SECRET123"))
+
+        let loopback = "http://127.0.0.1:54321/stream/SUPERSECRETTOKEN/1234567890abcdef"
+        let cleanLoopback = PlaybackErrorReporter.sanitizeURL(loopback)
+        XCTAssertEqual(cleanLoopback, "http://127.0.0.1:54321/stream/<redacted>/123456")
+        XCTAssertFalse(cleanLoopback.contains("SUPERSECRETTOKEN"))
+
+        let reporter = PlaybackErrorReporter.shared
+        reporter.resetForNewPlayback()
+        for i in 0..<15 {
+            reporter.recordMpvLog(level: "err", prefix: "ffmpeg", text: "open \(upstream) fail \(i) token=XYZ")
+        }
+        let payload = reporter.buildPayload(
+            appVersion: "0.5.0",
+            versionCode: 1,
+            deviceModel: "iPhone17,1 (iOS 18.0)",
+            message: String(repeating: "A", count: 400),
+            pstageLine: "PSTAGE item=101579 tap=0 mpvCreated=10 loadfileSent=20 firstByte=-1 fileLoaded=-1 firstFrame=-1",
+            proxySummaryLine: "PROXY init=ready:54321 live=ready:54321 mode=proxy loadUrl=\(cleanLoopback) fallbackDirect=yes(proxy_5s_no_first_byte)"
+        )
+        XCTAssertEqual(payload.exceptionClass, "IOSPlaybackError")
+        XCTAssertEqual(payload.activity, "player")
+        XCTAssertLessThanOrEqual(payload.message.count, 300)
+        let stackLines = payload.stack.split(separator: "\n", omittingEmptySubsequences: false)
+        XCTAssertLessThanOrEqual(stackLines.count, 30)
+        XCTAssertFalse(payload.stack.contains("SECRET123"))
+        XCTAssertFalse(payload.stack.contains("XYZ"))
+        reporter.resetForNewPlayback()
+    }
 }

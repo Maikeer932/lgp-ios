@@ -22,6 +22,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         let isGallery: Bool
         let refreshCallback: (@Sendable () async -> URL?)?
         let onFallbackDirect: (@Sendable () -> Void)?
+        let onFirstByte: (@Sendable () -> Void)?
     }
 
     private let lock = NSLock()
@@ -191,7 +192,8 @@ final class LocalStreamProxy: @unchecked Sendable {
         headers: [String: String],
         isGallery: Bool,
         refreshCallback: (@Sendable () async -> URL?)? = nil,
-        onFallbackDirect: (@Sendable () -> Void)? = nil
+        onFallbackDirect: (@Sendable () -> Void)? = nil,
+        onFirstByte: (@Sendable () -> Void)? = nil
     ) async -> URL? {
         let port = await ensureListening()
         guard port > 0 else { return nil }
@@ -204,7 +206,8 @@ final class LocalStreamProxy: @unchecked Sendable {
             headers: headers,
             isGallery: isGallery,
             refreshCallback: refreshCallback,
-            onFallbackDirect: onFallbackDirect
+            onFallbackDirect: onFallbackDirect,
+            onFirstByte: onFirstByte
         )
         lock.lock()
         consecutiveTimeoutsByItem[itemId] = 0
@@ -303,10 +306,21 @@ final class LocalStreamProxy: @unchecked Sendable {
         relay?.cancelActiveTask()
     }
 
-    private func recordFirstByteSuccess(itemId: String) {
+    private func emitProxyReq(_ line: String) {
+        E2ETraceBuffer.recordPlayerDiag(line)
+        PlaybackErrorReporter.shared.recordProxyReq(line)
+    }
+
+    private func emitOpenTrace(_ line: String) {
+        E2ETraceBuffer.recordPlayerDiag(line)
+        PlaybackErrorReporter.shared.recordOpenTrace(line)
+    }
+
+    private func recordFirstByteSuccess(session: SessionConfig) {
         lock.lock()
-        consecutiveTimeoutsByItem[itemId] = 0
+        consecutiveTimeoutsByItem[session.itemId] = 0
         lock.unlock()
+        session.onFirstByte?()
     }
 
     /// P1 兜底：记录一次 3 秒首字节超时；同一部片连续 2 次超时触发直连回退。
@@ -370,7 +384,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                 )
                 tailBytes = tailData?.count ?? 0
             }
-            E2ETraceBuffer.recordPlayerDiag("[E2E] OPENTRACE proxy prewarm head=\(headData?.count ?? 0) tail=\(tailBytes) mp4=\(isMp4 ? 1 : 0)")
+            emitOpenTrace("[E2E] OPENTRACE proxy prewarm head=\(headData?.count ?? 0) tail=\(tailBytes) mp4=\(isMp4 ? 1 : 0)")
         }
         prewarmTasks[itemId] = task
         lock.unlock()
@@ -628,7 +642,7 @@ final class LocalStreamProxy: @unchecked Sendable {
 
         // total 未知时不走缓存，直接走上游（避免返回未知总长 /* 或截断响应导致 ffmpeg 无法拖动）
         guard let total = knownTotal, total > 0, reqStart < total else {
-            E2ETraceBuffer.recordPlayerDiag("[E2E] OPENTRACE proxy hit=0 start=\(reqStart) len=0")
+            emitOpenTrace("[E2E] OPENTRACE proxy hit=0 start=\(reqStart) len=0")
             await streamFromUpstream(
                 session: session,
                 reqStart: reqStart,
@@ -671,7 +685,7 @@ final class LocalStreamProxy: @unchecked Sendable {
             }
             let totalCachedBytes = Int(cursor - reqStart)
             let zone: String = reqStart == 0 ? "head" : ((total - reqStart) <= 4 * 1024 * 1024 ? "tail" : "mid")
-            E2ETraceBuffer.recordPlayerDiag("[E2E] OPENTRACE proxy hit=1 start=\(reqStart) len=\(totalCachedBytes) zone=\(zone)")
+            emitOpenTrace("[E2E] OPENTRACE proxy hit=1 start=\(reqStart) len=\(totalCachedBytes) zone=\(zone)")
 
             // 问题 B/P2：需要上游续传时，在发缓存的同时并发向上游发起续传连接（并行预连，不阻塞首字节下发）
             let tailStart = cursor
@@ -727,20 +741,20 @@ final class LocalStreamProxy: @unchecked Sendable {
                     if let prefetched = await prefetchTask?.value {
                         prefetched.1.cancelActiveTask()
                     }
-                    E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=cache upStatus=206 sentBytes=\(sentFromCache) firstByteMs=\(firstByteMs)")
+                    emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=cache upStatus=206 sentBytes=\(sentFromCache) firstByteMs=\(firstByteMs)")
                     closeConnection(conn)
                     return
                 }
                 if firstByteMs < 0 {
                     firstByteMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - reqStartTime) * 1000.0).rounded()))
-                    recordFirstByteSuccess(itemId: session.itemId)
+                    recordFirstByteSuccess(session: session)
                 }
                 sentFromCache += Int64(slice.count)
             }
 
             // 若请求已被缓存完整覆盖（如明确范围 bytes=X-Y 或已发到文件尾），直接结束
             if !needsUpstreamTail {
-                E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=cache upStatus=206 sentBytes=\(sentFromCache) firstByteMs=\(firstByteMs)")
+                emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=cache upStatus=206 sentBytes=\(sentFromCache) firstByteMs=\(firstByteMs)")
                 closeConnection(conn)
                 return
             }
@@ -780,8 +794,8 @@ final class LocalStreamProxy: @unchecked Sendable {
                         lastModified: lastMod,
                         on: conn
                     )
-                    E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=cache upStatus=206 sentBytes=\(sentFromCache + tailSent) firstByteMs=\(firstByteMs) queuedMs=0 suspendedTasks=\(tailSuspendedSnap)")
-                    E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(tailRangeLabel) src=upstream upStatus=206 sentBytes=\(tailSent) firstByteMs=\(tailFirstMs) launchDeltaMs=\(tailLaunchDeltaMs) queuedMs=\(tailQueuedMs) suspendedTasks=\(tailSuspendedSnap)")
+                    emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=cache upStatus=206 sentBytes=\(sentFromCache + tailSent) firstByteMs=\(firstByteMs) queuedMs=0 suspendedTasks=\(tailSuspendedSnap)")
+                    emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(tailRangeLabel) src=upstream upStatus=206 sentBytes=\(tailSent) firstByteMs=\(tailFirstMs) launchDeltaMs=\(tailLaunchDeltaMs) queuedMs=\(tailQueuedMs) suspendedTasks=\(tailSuspendedSnap)")
                     closeConnection(conn)
                     return
                 } else {
@@ -789,7 +803,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                 }
             }
 
-            E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=cache upStatus=206 sentBytes=\(sentFromCache) firstByteMs=\(firstByteMs)")
+            emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=cache upStatus=206 sentBytes=\(sentFromCache) firstByteMs=\(firstByteMs)")
             await streamFromUpstream(
                 session: session,
                 reqStart: tailStart,
@@ -805,7 +819,7 @@ final class LocalStreamProxy: @unchecked Sendable {
 
         // 缓存未命中：直接走上游
         let missZone: String = reqStart == 0 ? "head" : ((total - reqStart) <= 4 * 1024 * 1024 ? "tail" : "mid")
-        E2ETraceBuffer.recordPlayerDiag("[E2E] OPENTRACE proxy hit=0 start=\(reqStart) len=0 zone=\(missZone)")
+        emitOpenTrace("[E2E] OPENTRACE proxy hit=0 start=\(reqStart) len=0 zone=\(missZone)")
         await streamFromUpstream(
             session: session,
             reqStart: reqStart,
@@ -962,7 +976,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                 guard let (http, dataTask) = started else {
                     relay.cancelActiveTask()
                     let elapsedMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - reqStartTime) * 1000.0).rounded()))
-                    E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=wait timeout upStatus=0 sentBytes=0 firstByteMs=\(elapsedMs) queuedMs=\(queuedMs) suspendedTasks=\(suspendedSnap)")
+                    emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=wait timeout upStatus=0 sentBytes=0 firstByteMs=\(elapsedMs) queuedMs=\(queuedMs) suspendedTasks=\(suspendedSnap)")
                     recordFirstByteTimeout(session: session)
                     closeConnection(conn)
                     return
@@ -1075,13 +1089,13 @@ final class LocalStreamProxy: @unchecked Sendable {
                     let ok = await sendChunk(chunk, on: conn)
                     if !ok {
                         relay.cancelActiveTask()
-                        E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=upstream upStatus=\(http.statusCode) sentBytes=\(sentBytes) firstByteMs=\(firstByteMs) queuedMs=\(queuedMs) suspendedTasks=\(suspendedSnap)")
+                        emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=upstream upStatus=\(http.statusCode) sentBytes=\(sentBytes) firstByteMs=\(firstByteMs) queuedMs=\(queuedMs) suspendedTasks=\(suspendedSnap)")
                         closeConnection(conn)
                         return
                     }
                     if firstByteMs < 0 {
                         firstByteMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - reqStartTime) * 1000.0).rounded()))
-                        recordFirstByteSuccess(itemId: session.itemId)
+                        recordFirstByteSuccess(session: session)
                     }
                     sentBytes += Int64(chunk.count)
                     cacheBuf.append(chunk)
@@ -1101,7 +1115,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                     rangeCache.write(cacheKey: session.cacheKey, offset: cacheStart, data: cacheBuf, totalLength: totalLen, etag: etag, lastModified: lastMod)
                     extraCacheWrite?(session.cacheKey, cacheStart, cacheBuf, totalLen, etag, lastMod)
                 }
-                E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=upstream upStatus=\(http.statusCode) sentBytes=\(sentBytes) firstByteMs=\(firstByteMs) queuedMs=\(queuedMs) suspendedTasks=\(suspendedSnap)")
+                emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=upstream upStatus=\(http.statusCode) sentBytes=\(sentBytes) firstByteMs=\(firstByteMs) queuedMs=\(queuedMs) suspendedTasks=\(suspendedSnap)")
                 closeConnection(conn)
                 return
             } catch {
@@ -1110,6 +1124,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                     try? await Task.sleep(nanoseconds: 250_000_000)
                     continue
                 }
+                emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=upstream err=\(error.localizedDescription)")
                 closeConnection(conn)
                 return
             }
@@ -1132,6 +1147,7 @@ final class LocalStreamProxy: @unchecked Sendable {
     }
 
     private func sendSimpleResponse(status: String, on conn: NWConnection) {
+        PlaybackErrorReporter.shared.recordProxyReq("PROXYREQ simpleStatus=\(status)")
         let resp = "HTTP/1.1 \(status)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         sendAndClose(Data(resp.utf8), on: conn)
     }

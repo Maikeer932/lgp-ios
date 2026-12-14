@@ -99,6 +99,19 @@ final class MpvPlayerController: ObservableObject {
     private var forceDirectForCurrentItem: Bool = false
     private var lastDirectResolvedURL: String? = nil
     private var didFallbackDirectOnce: Bool = false
+    private var isUsingProxyForCurrentLoad: Bool = false
+    private var lastProxyStateSnapshot: String = "none"
+    private var lastProxyPortSnapshot: UInt16 = 0
+    private var lastLoadUrlSanitized: String = "-"
+    private var fallbackDirectReason: String = "none"
+    private var firstByteReceivedForCurrentLoad: Bool = false
+    private var didReportFailureForCurrentSession: Bool = false
+    private var didReportFallbackForCurrentSession: Bool = false
+    private var stageMpvCreatedMs: Int = -1
+    private var stageLoadfileSentMs: Int = -1
+    private var stageFirstByteMs: Int = -1
+    private var stageFileLoadedMs: Int = -1
+    private var stageFirstFrameMs: Int = -1
 
     private var startupBeginTime: TimeInterval = 0
     private var firstFrameReported: Bool = false
@@ -121,6 +134,8 @@ final class MpvPlayerController: ObservableObject {
     private var progressTimerTask: Task<Void, Never>?
     private var transcodeSeekTask: Task<Void, Never>?
     private var subtitleDownloadTask: Task<Void, Never>?
+    private var proxyFirstByteWatchdogTask: Task<Void, Never>?
+    private var noFirstFrameWatchdogTask: Task<Void, Never>?
     private var backgroundObserver: NSObjectProtocol?
 
     init(
@@ -174,6 +189,7 @@ final class MpvPlayerController: ObservableObject {
         guard attachedLayer == nil, !isShuttingDown else { return }
         attachedLayer = layer
         startupBeginTime = ProcessInfo.processInfo.systemUptime
+        PlaybackErrorReporter.shared.resetForNewPlayback()
         configureAudioSession()
 
         // 主线程仅取 CAMetalLayer 指针与轻量配置，mpv_create + 40+ 参数 + mpv_initialize 全在后台队列执行
@@ -187,7 +203,17 @@ final class MpvPlayerController: ObservableObject {
         errorMessage = nil
         alreadyRetried403 = false
         lastUpstreamStatusCode = nil
+        didFallbackDirectOnce = false
+        forceDirectForCurrentItem = false
+        fallbackDirectReason = "none"
+        didReportFailureForCurrentSession = false
+        didReportFallbackForCurrentSession = false
+        stageLoadfileSentMs = -1
+        stageFirstByteMs = -1
+        stageFileLoadedMs = -1
+        stageFirstFrameMs = -1
         startupBeginTime = ProcessInfo.processInfo.systemUptime
+        PlaybackErrorReporter.shared.resetForNewPlayback()
         Task {
             await startPlayback(forceFresh: true, reason: .startPlayback)
         }
@@ -255,18 +281,106 @@ final class MpvPlayerController: ObservableObject {
         reportProgressIfAllowed(isEvent: true)
     }
 
-    /// P1 兜底：本地中转在同一部片连续出现 2 次 3 秒超时时，立刻切回直连 URL 续播。
-    private func fallbackToDirectPlayback() {
+    private func elapsedMsSinceStartup() -> Int {
+        guard startupBeginTime > 0 else { return -1 }
+        return max(0, Int(((ProcessInfo.processInfo.systemUptime - startupBeginTime) * 1000.0).rounded()))
+    }
+
+    private func markFirstByteReceived() {
+        guard !isShuttingDown else { return }
+        if !firstByteReceivedForCurrentLoad {
+            firstByteReceivedForCurrentLoad = true
+            if stageFirstByteMs < 0 {
+                stageFirstByteMs = elapsedMsSinceStartup()
+            }
+            proxyFirstByteWatchdogTask?.cancel()
+            proxyFirstByteWatchdogTask = nil
+        }
+    }
+
+    /// Q1 兜底：通过本地中转起播时，5 秒内拿不到 firstByte 自动切回直连 URL 重试。
+    private func startProxyFirstByteWatchdog() {
+        proxyFirstByteWatchdogTask?.cancel()
+        proxyFirstByteWatchdogTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled, let self, !self.isShuttingDown else { return }
+            guard self.isUsingProxyForCurrentLoad, !self.firstByteReceivedForCurrentLoad, !self.firstFrameReported else { return }
+            self.fallbackToDirectPlayback(reason: "proxy_5s_no_first_byte")
+        }
+    }
+
+    /// Q1 上报：15 秒内没有 firstFrame 自动向 `/lgroom/crash` 上报现场。
+    private func startNoFirstFrameWatchdog() {
+        noFirstFrameWatchdogTask?.cancel()
+        noFirstFrameWatchdogTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard !Task.isCancelled, let self, !self.isShuttingDown, !self.firstFrameReported else { return }
+            let detail = "no_first_frame_15s mode=\(self.isUsingProxyForCurrentLoad ? "proxy" : "direct") err=\(self.lastMpvErrorCode):\(self.lastMpvErrorString)"
+            self.reportPlaybackFailureIfNeeded(trigger: "timeout_15s", detail: detail, forceReport: false)
+        }
+    }
+
+    private func buildPStageLine() -> String {
+        "PSTAGE item=\(itemId) tap=0 mpvCreated=\(stageMpvCreatedMs) loadfileSent=\(stageLoadfileSentMs) firstByte=\(stageFirstByteMs) fileLoaded=\(stageFileLoadedMs) firstFrame=\(stageFirstFrameMs)"
+    }
+
+    private func buildProxySummaryLine() -> String {
+        let liveStatus = LocalStreamProxy.shared.listenerStatus()
+        let mode = isUsingProxyForCurrentLoad ? "proxy" : "direct"
+        let fb = didFallbackDirectOnce ? "yes(\(fallbackDirectReason))" : "no"
+        return "PROXY init=\(lastProxyStateSnapshot):\(lastProxyPortSnapshot) live=\(liveStatus.state):\(liveStatus.port) mode=\(mode) loadUrl=\(lastLoadUrlSanitized) fallbackDirect=\(fb)"
+    }
+
+    private func reportPlaybackFailureIfNeeded(trigger: String, detail: String, forceReport: Bool) {
+        if !forceReport && didReportFailureForCurrentSession { return }
+        if !forceReport {
+            didReportFailureForCurrentSession = true
+        }
+        let deviceStr = "\(sessionStore.deviceModel) (iOS \(UIDevice.current.systemVersion))"
+        let message = "[\(trigger)] item=\(itemId) \(detail)"
+        let payload = PlaybackErrorReporter.shared.buildPayload(
+            appVersion: sessionStore.appVersion,
+            versionCode: Int(sessionStore.appBuildCode) ?? 0,
+            deviceModel: deviceStr,
+            message: message,
+            pstageLine: buildPStageLine(),
+            proxySummaryLine: buildProxySummaryLine()
+        )
+        let galleryToken = sessionStore.getGallerySession()?.accessToken
+        PlaybackErrorReporter.shared.uploadAsync(
+            payload: payload,
+            galleryToken: galleryToken,
+            appBuildCode: sessionStore.appBuildCode
+        )
+    }
+
+    /// P1/Q1 兜底：本地中转在 5 秒内无首字节、连续 2 次 3 秒超时、或首帧前报错时，立刻切回直连 URL 重试，并记录上报现场。
+    private func fallbackToDirectPlayback(reason: String = "proxy_timeout") {
         guard !isShuttingDown, !didFallbackDirectOnce, let handle = mpv, let rawDirect = lastDirectResolvedURL else {
             return
         }
+        proxyFirstByteWatchdogTask?.cancel()
+        proxyFirstByteWatchdogTask = nil
         didFallbackDirectOnce = true
         forceDirectForCurrentItem = true
+        isUsingProxyForCurrentLoad = false
+        fallbackDirectReason = reason
+        firstByteReceivedForCurrentLoad = false
         LocalStreamProxy.shared.abortActiveUpstreams()
         let directURL = PlaybackPrewarmer.shared.redirectCache.get(key: rawDirect)?.finalURL.absoluteString ?? rawDirect
+        lastLoadUrlSanitized = PlaybackErrorReporter.sanitizeURL(directURL)
         let authHeader = sessionStore.currentAuthHeader()
         let resumeSec = max(0, positionSeconds)
-        E2ETraceBuffer.recordPlayerDiag("[E2E] PROXY fallback=direct item=\(itemId)")
+        E2ETraceBuffer.recordPlayerDiag("[E2E] PROXY fallback=direct reason=\(reason) item=\(itemId)")
+        PlaybackErrorReporter.shared.recordProxyReq("PROXY fallback=direct triggered reason=\(reason) item=\(itemId)")
+        if !didReportFallbackForCurrentSession {
+            didReportFallbackForCurrentSession = true
+            let errHint = recentMpvErrors.joined(separator: " | ")
+            let detail = errHint.isEmpty
+                ? "fallback_direct_triggered reason=\(reason) mpvErr=\(lastMpvErrorCode):\(lastMpvErrorString)"
+                : "fallback_direct_triggered reason=\(reason) mpvErr=\(lastMpvErrorCode):\(lastMpvErrorString) [\(errHint)]"
+            reportPlaybackFailureIfNeeded(trigger: "proxy_fallback", detail: detail, forceReport: true)
+        }
         mpvCommandQueue.async {
             Self.assertNotMainThread("fallbackToDirectPlayback")
             MpvHeaderPropertyHelper.setSingleHttpHeader(handle, headerLine: "X-Emby-Authorization: \(authHeader)")
@@ -299,6 +413,10 @@ final class MpvPlayerController: ObservableObject {
         progressTimerTask?.cancel()
         transcodeSeekTask?.cancel()
         subtitleDownloadTask?.cancel()
+        proxyFirstByteWatchdogTask?.cancel()
+        proxyFirstByteWatchdogTask = nil
+        noFirstFrameWatchdogTask?.cancel()
+        noFirstFrameWatchdogTask = nil
 
         let shouldReportStop = (didReportPlaying || !activePlaySessionId.isEmpty) && !activeMediaSourceId.isEmpty
         let report = currentReportRequest(paused: true)
@@ -425,12 +543,15 @@ final class MpvPlayerController: ObservableObject {
 
             let authHeader = sessionStore.currentAuthHeader()
             lastDirectResolvedURL = resolved.url
+            firstByteReceivedForCurrentLoad = false
             let useLocalProxy = !resolved.isTranscoding && sessionStore.isLocalProxyEnabled && !forceDirectForCurrentItem
             var usingProxy = false
             var effectivePlayURL: String? = nil
             if useLocalProxy, let upstreamURL = URL(string: resolved.url) {
                 _ = await LocalStreamProxy.shared.ensureListening()
                 let status = LocalStreamProxy.shared.listenerStatus()
+                lastProxyStateSnapshot = status.state
+                lastProxyPortSnapshot = status.port
                 E2ETraceBuffer.recordPlayerDiag("[E2E] PROXY state=\(status.state) port=\(status.port)")
                 if status.state == "ready", status.port > 0 {
                     let capturedApiClient = apiClient
@@ -463,7 +584,12 @@ final class MpvPlayerController: ObservableObject {
                         },
                         onFallbackDirect: { [weak self] in
                             Task { @MainActor in
-                                self?.fallbackToDirectPlayback()
+                                self?.fallbackToDirectPlayback(reason: "proxy_2x_3s_timeout")
+                            }
+                        },
+                        onFirstByte: { [weak self] in
+                            Task { @MainActor in
+                                self?.markFirstByteReceived()
                             }
                         }
                     ) {
@@ -472,6 +598,8 @@ final class MpvPlayerController: ObservableObject {
                     }
                 }
             } else {
+                lastProxyStateSnapshot = "bypass"
+                lastProxyPortSnapshot = 0
                 E2ETraceBuffer.recordPlayerDiag("[E2E] PROXY state=bypass port=0")
             }
             let finalPlayURL: String
@@ -483,11 +611,23 @@ final class MpvPlayerController: ObservableObject {
             } else {
                 finalPlayURL = resolved.url
             }
+            isUsingProxyForCurrentLoad = usingProxy
+            lastLoadUrlSanitized = PlaybackErrorReporter.sanitizeURL(finalPlayURL)
+            if usingProxy {
+                startProxyFirstByteWatchdog()
+            } else {
+                proxyFirstByteWatchdogTask?.cancel()
+                proxyFirstByteWatchdogTask = nil
+            }
+            startNoFirstFrameWatchdog()
 
             if let handle = mpv {
                 let mpvStartSec = resolved.isTranscoding ? 0 : startSec
                 let playSeq = e2ePlaySeq
                 let shouldSetMpvAuthHeader = !usingProxy
+                if stageLoadfileSentMs < 0 {
+                    stageLoadfileSentMs = elapsedMsSinceStartup()
+                }
                 mpvCommandQueue.async {
                     Self.assertNotMainThread("startPlayback_configure")
                     Self.setStringAsyncOnQueue(handle: handle, name: "demuxer-readahead-secs", value: initialReadahead)
@@ -678,6 +818,10 @@ final class MpvPlayerController: ObservableObject {
                 return
             }
             E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .mpvCreated)
+            Task { @MainActor [weak self] in
+                guard let self, self.stageMpvCreatedMs < 0 else { return }
+                self.stageMpvCreatedMs = self.elapsedMsSinceStartup()
+            }
 
             // 问题 C：读回真正生效的缓存参数并打进日志
             let effMaxBytes = Self.getStringOnQueue(handle: handle, name: "demuxer-max-bytes") ?? "?"
@@ -812,6 +956,15 @@ final class MpvPlayerController: ObservableObject {
                         if E2ETraceBuffer.isEnabled {
                             E2ETraceBuffer.recordOpenTrace(seq: playSeq, prefix: prefix, text: text)
                         }
+                        if lvl.rawValue <= MPV_LOG_LEVEL_WARN.rawValue {
+                            let lvlName = lvl.rawValue <= MPV_LOG_LEVEL_ERROR.rawValue ? "err" : "warn"
+                            PlaybackErrorReporter.shared.recordMpvLog(level: lvlName, prefix: prefix, text: text)
+                        } else {
+                            let lowerLog = text.lowercased()
+                            if lowerLog.contains("http") || lowerLog.contains("opening") || lowerLog.contains("stream ends") || lowerLog.contains("failed") {
+                                PlaybackErrorReporter.shared.recordOpenTrace("OPENTRACE \(prefix): \(text)")
+                            }
+                        }
                         if prefix.hasPrefix("vo") {
                             let lower = text.lowercased()
                             if lower.contains("swapchain") || lower.contains("resize") || lower.contains("reconfig") {
@@ -855,6 +1008,13 @@ final class MpvPlayerController: ObservableObject {
                 case MPV_EVENT_FILE_LOADED:
                     E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .firstByte)
                     E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .fileLoaded)
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.markFirstByteReceived()
+                        if self.stageFileLoadedMs < 0 {
+                            self.stageFileLoadedMs = self.elapsedMsSinceStartup()
+                        }
+                    }
 
                 case MPV_EVENT_END_FILE:
                     if let endPtr = event.data?.assumingMemoryBound(to: mpv_event_end_file.self) {
@@ -977,6 +1137,12 @@ final class MpvPlayerController: ObservableObject {
         if !firstFrameReported {
             firstFrameReported = true
             playbackRestarted = true
+            markFirstByteReceived()
+            noFirstFrameWatchdogTask?.cancel()
+            noFirstFrameWatchdogTask = nil
+            if stageFirstFrameMs < 0 {
+                stageFirstFrameMs = elapsedMsSinceStartup()
+            }
             E2ETraceBuffer.markPlayerStage(seq: e2ePlaySeq, stage: .firstFrame)
             let elapsed = max(0, ProcessInfo.processInfo.systemUptime - startupBeginTime)
             startupElapsedSeconds = elapsed
@@ -1049,6 +1215,11 @@ final class MpvPlayerController: ObservableObject {
             }
             return
         }
+        // Q1 兜底：若当前走本地中转且首帧前直接报错，立即切回直连 URL 重试（并上报中转失败现场）
+        if isUsingProxyForCurrentLoad && !firstFrameReported && !didFallbackDirectOnce {
+            fallbackToDirectPlayback(reason: "proxy_end_file_\(lastMpvErrorCode)")
+            return
+        }
         let detailJoined = recentMpvErrors.joined(separator: " | ")
         let rawError = detailJoined.isEmpty
             ? "mpv_error(\(lastMpvErrorCode)): \(lastMpvErrorString)"
@@ -1080,10 +1251,19 @@ final class MpvPlayerController: ObservableObject {
             }
             return
         }
+        proxyFirstByteWatchdogTask?.cancel()
+        proxyFirstByteWatchdogTask = nil
+        noFirstFrameWatchdogTask?.cancel()
+        noFirstFrameWatchdogTask = nil
         isLoading = false
         isBuffering = false
         diagLastError = rawError
         errorMessage = "播放失败"
+        reportPlaybackFailureIfNeeded(
+            trigger: "end_file_error",
+            detail: "reason=error code=\(lastMpvErrorCode) \(rawError)",
+            forceReport: false
+        )
     }
 
     // MARK: - 轨道与默认字幕选择（全部在 mpvCommandQueue 后台读取，零主线程阻塞）
@@ -1310,6 +1490,9 @@ final class MpvPlayerController: ObservableObject {
                 if speed > 0 {
                     self.cacheSpeedBytesPerSec = speed
                     self.accumulatedDownloadedBytes += Double(speed) * dt
+                    self.markFirstByteReceived()
+                } else if fwBytes > 0 {
+                    self.markFirstByteReceived()
                 }
                 let effectiveBytes = max(self.accumulatedDownloadedBytes, Double(max(0, fwBytes)))
                 self.downloadedMB = effectiveBytes / (1024.0 * 1024.0)
