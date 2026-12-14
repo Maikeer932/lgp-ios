@@ -95,7 +95,8 @@ final class PlaybackPrewarmer: @unchecked Sendable {
                 totalLength: totalLength,
                 etag: etag,
                 lastModified: lastModified,
-                container: container
+                container: container,
+                isResume: resumeTicks > 0
             )
             if let totalLength, totalLength > 0 {
                 ResumeByteCache.shared.prewarmResumeRange(

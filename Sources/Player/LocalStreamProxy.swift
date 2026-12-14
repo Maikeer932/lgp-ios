@@ -611,7 +611,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         }
     }
 
-    /// R1/S3：并行预读头 2MB 与 mp4 尾部 2MB（不发 bytes=0-0 探测，头部使用流式 InFlightHeadPrewarm 供点播无缝接管）。
+    /// R1/S3：并行预读头部（从头播 4MB / 续播 1MB）与尾部索引（mp4 尾部 2MB / mkv 尾部 1MB Cues），头部使用流式 InFlightHeadPrewarm 供点播无缝接管。
     func prewarmHeadAndTail(
         itemId: String,
         streamURL: URL,
@@ -620,27 +620,31 @@ final class LocalStreamProxy: @unchecked Sendable {
         totalLength: Int64?,
         etag: String?,
         lastModified: String?,
-        container: String? = nil
+        container: String? = nil,
+        isResume: Bool = false
     ) {
+        let baseHeadBytes: Int64 = isResume ? (1 * 1024 * 1024) : (4 * 1024 * 1024)
         let headTarget: Int64
         if let totalLength, totalLength > 0 {
-            headTarget = min(4 * 1024 * 1024, totalLength)
+            headTarget = min(baseHeadBytes, totalLength)
         } else {
-            headTarget = 4 * 1024 * 1024
+            headTarget = baseHeadBytes
         }
         let isMp4 = Self.isMp4Container(container: container, url: streamURL)
+        let shouldTail = Self.shouldPrewarmTail(container: container, url: streamURL)
+        let tailMaxBytes: Int64 = isMp4 ? (2 * 1024 * 1024) : (1 * 1024 * 1024)
         let cacheKeyForRedirect = redirectCacheKey ?? streamURL.absoluteString
         let effectiveURL = PlaybackPrewarmer.shared.redirectCache.get(key: cacheKeyForRedirect)?.finalURL ?? streamURL
 
-        // 如果头部 2MB 已在缓存中且总长已知，直接标记 done 并检查 mp4 尾部
+        // 如果头部已在缓存中且总长已知，直接标记 done 并检查尾部（mp4 moov / mkv Cues）
         if let totalLength, totalLength > 0,
            let cachedHead = rangeCache.read(cacheKey: itemId, offset: 0, maxLength: Int(headTarget)),
            Int64(cachedHead.count) >= headTarget {
             lock.lock()
             prewarmCompletedAtByItem[itemId] = ProcessInfo.processInfo.systemUptime
             lock.unlock()
-            if isMp4 && totalLength > headTarget {
-                let tailSize = min(2 * 1024 * 1024, totalLength)
+            if shouldTail && totalLength > headTarget {
+                let tailSize = min(tailMaxBytes, totalLength)
                 let tailStart = max(0, totalLength - tailSize)
                 if tailStart > headTarget {
                     Task.detached(priority: .utility) { [weak self] in
@@ -687,13 +691,13 @@ final class LocalStreamProxy: @unchecked Sendable {
                     self.prewarmCompletedAtByItem[itemId] = ProcessInfo.processInfo.systemUptime
                     self.lock.unlock()
                 }
-                self.emitOpenTrace("[E2E] OPENTRACE proxy prewarm head=\(data.count) mp4=\(isMp4 ? 1 : 0) ok=\(succeeded ? 1 : 0)")
+                self.emitOpenTrace("[E2E] OPENTRACE proxy prewarm head=\(data.count) mp4=\(isMp4 ? 1 : 0) tail=\(shouldTail ? 1 : 0) resume=\(isResume ? 1 : 0) ok=\(succeeded ? 1 : 0)")
             },
             onTotalLengthDiscovered: { [weak self] discoveredTotal, discoveredURL, discoveredEtag, discoveredLastMod in
-                guard let self, isMp4 else { return }
-                // 若最初不知道文件大小，拿到头部 206 Content-Range 后立刻并行补发 mp4 尾部 2MB
+                guard let self, shouldTail else { return }
+                // 若最初不知道文件大小，拿到头部 206 Content-Range 后立刻并行补发尾部（mp4 2MB / mkv 1MB）
                 guard (totalLength ?? 0) <= 0, discoveredTotal > headTarget else { return }
-                let tailSize = min(2 * 1024 * 1024, discoveredTotal)
+                let tailSize = min(tailMaxBytes, discoveredTotal)
                 let tailStart = max(0, discoveredTotal - tailSize)
                 guard tailStart > headTarget else { return }
                 Task.detached(priority: .utility) { [weak self] in
@@ -708,7 +712,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                         etag: discoveredEtag,
                         lastModified: discoveredLastMod
                     )
-                    self.emitOpenTrace("[E2E] OPENTRACE proxy prewarm tail=\(tailData?.count ?? 0) mp4=1")
+                    self.emitOpenTrace("[E2E] OPENTRACE proxy prewarm tail=\(tailData?.count ?? 0) mp4=\(isMp4 ? 1 : 0)")
                 }
             }
         )
@@ -719,9 +723,9 @@ final class LocalStreamProxy: @unchecked Sendable {
         prewarmStartedAtByItem[itemId] = ProcessInfo.processInfo.systemUptime
         prewarmCompletedAtByItem.removeValue(forKey: itemId)
         prewarmTasks[itemId]?.cancel()
-        // S3 第 2 条：已知文件大小且为 mp4 时，头 2MB 和尾部 2MB 同时并行发起，不排队
-        if isMp4, let totalLength, totalLength > headTarget {
-            let tailSize = min(2 * 1024 * 1024, totalLength)
+        // S3 第 2 条：已知文件大小且为 mp4/mkv 时，头部与尾部索引同时并行发起，不排队
+        if shouldTail, let totalLength, totalLength > headTarget {
+            let tailSize = min(tailMaxBytes, totalLength)
             let tailStart = max(0, totalLength - tailSize)
             if tailStart > headTarget {
                 let tailTask = Task.detached(priority: .utility) { [weak self] in
@@ -736,7 +740,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                         etag: etag,
                         lastModified: lastModified
                     )
-                    self.emitOpenTrace("[E2E] OPENTRACE proxy prewarm tail=\(tailData?.count ?? 0) mp4=1")
+                    self.emitOpenTrace("[E2E] OPENTRACE proxy prewarm tail=\(tailData?.count ?? 0) mp4=\(isMp4 ? 1 : 0)")
                 }
                 prewarmTasks[itemId] = tailTask
             }
@@ -744,6 +748,17 @@ final class LocalStreamProxy: @unchecked Sendable {
         lock.unlock()
 
         headPrewarm.start()
+    }
+
+    static func shouldPrewarmTail(container: String?, url: URL) -> Bool {
+        if isMp4Container(container: container, url: url) { return true }
+        let raw = (container ?? "").lowercased()
+        let parts = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let ext = url.pathExtension.lowercased()
+        let mkvTypes: Set<String> = ["mkv", "matroska", "webm"]
+        if parts.contains(where: { mkvTypes.contains($0) }) { return true }
+        if !raw.isEmpty { return false }
+        return mkvTypes.contains(ext)
     }
 
     static func isMp4Container(container: String?, url: URL) -> Bool {
@@ -993,8 +1008,15 @@ final class LocalStreamProxy: @unchecked Sendable {
         let reqStart: Int64 = parsedRange?.start ?? 0
         let reqEnd: Int64? = parsedRange?.end
         let rangeLabel = reqEnd.map { "bytes=\(reqStart)-\($0)" } ?? "bytes=\(reqStart)-"
-        // S4：新 Range 到达时清理回压挂起或与新位置距离 > 4MB 的旧上游连接
+        // S4：新 Range 到达时清理回压挂起的旧上游连接
         cancelDistantOrSuspendedRelays(forSession: session.sessionId, newStart: reqStart)
+        // 若 mpv 已跳离文件头（如续播/拖动），立即取消未完成的头部预热，避免与续播/拖动抢连接和带宽
+        if reqStart > 4 * 1024 * 1024 {
+            lock.lock()
+            let staleHead = inflightHeadPrewarms.removeValue(forKey: session.itemId)
+            lock.unlock()
+            staleHead?.cancel()
+        }
 
         // S3 第 3 条：如果 mpv 请求头部（reqStart == 0）且缓存尚未就绪，但头部预热正在下载中，直接接管这份进行中的下载流，不再另开上游请求
         if reqStart == 0,
@@ -1012,6 +1034,34 @@ final class LocalStreamProxy: @unchecked Sendable {
                     let targetEnd = min(reqEnd ?? (total - 1), total - 1)
                     if targetEnd >= 0 {
                         let totalToSend = targetEnd + 1
+                        let plannedTailStart = min(inflight.headEndInclusive, targetEnd) + 1
+                        let needsPlannedTail = (plannedTailStart <= targetEnd)
+                        let tailStartTime = ProcessInfo.processInfo.systemUptime
+                        let tailLaunchDeltaMs = max(0, Int(((tailStartTime - reqStartTime) * 1000.0).rounded()))
+                        let tailSuspendedSnap = suspendedRelayCount()
+                        // 并发预连 headEndInclusive+1 后续流，让 inflight 头部播完后 0ms 无缝接上上游
+                        let prefetchTask: Task<(HTTPURLResponse, UpstreamChunkRelay, URLSessionDataTask, URL, Int)?, Never>? = needsPlannedTail
+                            ? Task.detached(priority: .high) { [weak self] in
+                                guard let self else { return nil }
+                                return await self.openUpstreamOnce(
+                                    session: session,
+                                    reqStart: plannedTailStart,
+                                    reqEnd: reqEnd,
+                                    hasRangeHeader: true,
+                                    enqueuedAt: tailStartTime
+                                )
+                            }
+                            : nil
+                        if let pt = prefetchTask {
+                            let canceller = Task<Void, Never> {
+                                _ = await pt.value
+                            }
+                            lock.lock()
+                            sessionPrefetchTasks[session.sessionId]?.cancel()
+                            sessionPrefetchTasks[session.sessionId] = canceller
+                            lock.unlock()
+                        }
+
                         let header = "HTTP/1.1 206 Partial Content\r\n"
                             + "Accept-Ranges: bytes\r\n"
                             + "Content-Type: application/octet-stream\r\n"
@@ -1019,6 +1069,10 @@ final class LocalStreamProxy: @unchecked Sendable {
                             + "Content-Length: \(totalToSend)\r\n"
                             + "Connection: close\r\n\r\n"
                         guard await sendChunk(Data(header.utf8), on: conn) else {
+                            prefetchTask?.cancel()
+                            if let prefetched = await prefetchTask?.value {
+                                prefetched.1.cancelActiveTask()
+                            }
                             closeConnection(conn)
                             return
                         }
@@ -1030,6 +1084,10 @@ final class LocalStreamProxy: @unchecked Sendable {
                                 break
                             }
                             guard await sendChunk(chunk, on: conn) else {
+                                prefetchTask?.cancel()
+                                if let prefetched = await prefetchTask?.value {
+                                    prefetched.1.cancelActiveTask()
+                                }
                                 emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=inflight_prewarm upStatus=206 sentBytes=\(cursor) firstByteMs=\(firstByteMs)")
                                 closeConnection(conn)
                                 return
@@ -1043,8 +1101,59 @@ final class LocalStreamProxy: @unchecked Sendable {
                         emitOpenTrace("[E2E] OPENTRACE proxy hit=inflight start=0 len=\(cursor) firstByteMs=\(firstByteMs)")
                         emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=inflight_prewarm upStatus=206 sentBytes=\(cursor) firstByteMs=\(firstByteMs)")
                         if cursor > targetEnd {
+                            prefetchTask?.cancel()
+                            if let prefetched = await prefetchTask?.value {
+                                prefetched.1.cancelActiveTask()
+                            }
                             closeConnection(conn)
                             return
+                        }
+                        // 若 inflight 完整送达预期头部并已并发预连成功，直接无缝接管该上游流
+                        if cursor == plannedTailStart,
+                           let (http, relay, dataTask, currentUpstream, tailQueuedMs) = await prefetchTask?.value {
+                            if http.statusCode == 206 {
+                                bindRelay(relay, task: dataTask, sessionId: session.sessionId, conn: conn, startOffset: plannedTailStart)
+                                defer {
+                                    unbindRelay(relay, task: dataTask, sessionId: session.sessionId, conn: conn)
+                                    relay.cancelActiveTask()
+                                }
+                                let tailFirstMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - tailStartTime) * 1000.0).rounded()))
+                                let totalLen = PlaybackPrewarmer.parseTotalLength(from: http)
+                                let etag = http.value(forHTTPHeaderField: "ETag")
+                                let lastMod = http.value(forHTTPHeaderField: "Last-Modified")
+                                if let finalURL = http.url {
+                                    PlaybackPrewarmer.shared.redirectCache.put(
+                                        key: currentUpstream.absoluteString,
+                                        entry: PrewarmedRedirectEntry(
+                                            finalURL: finalURL,
+                                            totalLength: totalLen,
+                                            etag: etag,
+                                            lastModified: lastMod,
+                                            cachedAt: Date()
+                                        )
+                                    )
+                                }
+                                let tailLabel = reqEnd.map { "bytes=\(plannedTailStart)-\($0)" } ?? "bytes=\(plannedTailStart)-"
+                                let tailSent = await forwardRelayChunks(
+                                    relay,
+                                    session: session,
+                                    startOffset: plannedTailStart,
+                                    totalLength: totalLen,
+                                    etag: etag,
+                                    lastModified: lastMod,
+                                    on: conn
+                                )
+                                emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(tailLabel) src=upstream upStatus=206 sentBytes=\(tailSent) firstByteMs=\(tailFirstMs) launchDeltaMs=\(tailLaunchDeltaMs) queuedMs=\(tailQueuedMs) suspendedTasks=\(tailSuspendedSnap)")
+                                closeConnection(conn)
+                                return
+                            } else {
+                                relay.cancelActiveTask()
+                            }
+                        } else {
+                            prefetchTask?.cancel()
+                            if let prefetched = await prefetchTask?.value {
+                                prefetched.1.cancelActiveTask()
+                            }
                         }
                         if cursor > 0 {
                             let tailLabel = reqEnd.map { "bytes=\(cursor)-\($0)" } ?? "bytes=\(cursor)-"
@@ -1851,7 +1960,7 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
     private let streamURL: URL
     private let redirectCacheKey: String
     private let headers: [String: String]
-    private let headEndInclusive: Int64
+    let headEndInclusive: Int64
     private let onCompleted: (_ data: Data, _ totalLength: Int64?, _ etag: String?, _ lastModified: String?, _ succeeded: Bool) -> Void
     private let onTotalLengthDiscovered: (_ totalLength: Int64, _ finalURL: URL, _ etag: String?, _ lastModified: String?) -> Void
 

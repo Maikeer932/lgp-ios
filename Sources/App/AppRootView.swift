@@ -70,6 +70,7 @@ struct AppRootView: View {
                 }
                 return env.enteredMainShell ? "tab_\(env.selectedTab.rawValue)" : "welcome"
             }
+            crashMonitor.uploadPendingReportIfNeeded(sessionStore: env.sessionStore)
         }
         .alert(
             "上次闪退信息",

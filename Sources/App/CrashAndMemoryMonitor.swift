@@ -132,6 +132,7 @@ final class LgCrashAndSessionMonitor: ObservableObject {
     @Published var pendingReportText: String? = nil
 
     private var started = false
+    private var uploadedPendingReport = false
     private var heartbeatTimer: Timer? = nil
     private var currentPageProvider: (() -> String)? = nil
     private var observers: [NSObjectProtocol] = []
@@ -166,7 +167,8 @@ final class LgCrashAndSessionMonitor: ObservableObject {
             loadPendingReportIfAny()
         }
 
-        // 3. 注册未捕获异常与常见致命信号处理器
+        // 3. 屏蔽 SIGPIPE（防止本地代理/ffmpeg socket 断连直接杀进程），并注册未捕获异常与常见致命信号处理器
+        signal(SIGPIPE, SIG_IGN)
         NSSetUncaughtExceptionHandler(lgUncaughtExceptionHandler)
         for sig in [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP] {
             signal(sig, lgSignalHandler)
@@ -207,6 +209,30 @@ final class LgCrashAndSessionMonitor: ObservableObject {
 
     func setPageProvider(_ provider: @escaping () -> String) {
         currentPageProvider = provider
+    }
+
+    func uploadPendingReportIfNeeded(sessionStore: SessionStore) {
+        guard !uploadedPendingReport, let report = pendingReportText, !report.isEmpty else { return }
+        guard let token = sessionStore.getGallerySession()?.accessToken, !token.isEmpty else { return }
+        uploadedPendingReport = true
+        let isForcedExit = report.hasPrefix("上次可能是被系统强制关闭的")
+        let deviceStr = "\(SessionStore.resolveHardwareModelIdentifier()) (iOS \(UIDevice.current.systemVersion))"
+        let firstLine = report.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? report
+        let payload = PlaybackErrorReporter.CrashPayload(
+            appVersion: sessionStore.appVersion,
+            versionCode: Int(sessionStore.appBuildCode) ?? 0,
+            androidSdk: 0,
+            deviceModel: deviceStr,
+            activity: "crash_monitor",
+            exceptionClass: isForcedExit ? "IOSForcedExit" : "IOSAppCrash",
+            message: String(firstLine.prefix(280)),
+            stack: String(report.prefix(4000))
+        )
+        PlaybackErrorReporter.shared.uploadAsync(
+            payload: payload,
+            galleryToken: token,
+            appBuildCode: sessionStore.appBuildCode
+        )
     }
 
     private func loadPendingReportIfAny() {
