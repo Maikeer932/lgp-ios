@@ -369,6 +369,28 @@ final class MpvPlayerController: ObservableObject {
         return next
     }
 
+    /// 横竖屏旋转动画落定后，强制 mpv 重新读取 CAMetalLayer 最终尺寸并重建 VO swapchain（音频与播放进度零中断），
+    /// 解决横屏片切回变形及竖屏片旋转错位问题。
+    func reconfigureVideoOutputAfterOrientationChange() {
+        guard let handle = mpv, !isShuttingDown else { return }
+        let props = aspectMode.mpvProperties
+        mpvCommandQueue.async {
+            Self.assertNotMainThread("reconfigure_vo_orientation")
+            Self.setStringAsyncOnQueue(handle: handle, name: "vid", value: "no")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+            guard let self, let currentHandle = self.mpv, !self.isShuttingDown else { return }
+            self.mpvCommandQueue.async {
+                Self.assertNotMainThread("reconfigure_vo_orientation_restore")
+                Self.setStringAsyncOnQueue(handle: currentHandle, name: "vid", value: "auto")
+                Self.setStringAsyncOnQueue(handle: currentHandle, name: "keepaspect", value: props.keepaspect)
+                Self.setStringAsyncOnQueue(handle: currentHandle, name: "panscan", value: props.panscan)
+                Self.setStringAsyncOnQueue(handle: currentHandle, name: "video-aspect-override", value: props.aspectOverride)
+                Self.setStringAsyncOnQueue(handle: currentHandle, name: "video-unscaled", value: props.unscaled)
+            }
+        }
+    }
+
     func selectAudioTrack(id: Int) {
         guard let handle = mpv, !isShuttingDown else { return }
         setMpvStringAsync(handle: handle, name: "aid", value: String(id))
