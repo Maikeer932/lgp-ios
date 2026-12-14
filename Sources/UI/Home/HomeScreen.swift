@@ -441,7 +441,7 @@ struct HomeScreenContent: View {
                 .padding(.horizontal, 16)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 12) {
+                LazyHStack(alignment: .top, spacing: 12) {
                     ForEach(resumeItems) { item in
                         VStack(alignment: .leading, spacing: 0) {
                             ZStack(alignment: .bottomLeading) {
@@ -519,7 +519,7 @@ struct HomeScreenContent: View {
             .padding(.horizontal, 16)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
+                LazyHStack(spacing: 10) {
                     ForEach(libraries) { lib in
                         libraryCard(lib, width: 200, height: 112)
                             .lgPressScale { onLibraryClick(lib) }
@@ -591,7 +591,7 @@ struct HomeScreenContent: View {
                     .frame(maxWidth: .infinity, minHeight: row.isLandscape ? 120 : 160, alignment: .topLeading)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: 10) {
+                    LazyHStack(alignment: .top, spacing: 10) {
                         ForEach(row.items) { card in
                             let cardW: CGFloat = row.isLandscape ? 200 : 100
                             let cardH: CGFloat = row.isLandscape ? 112 : 150

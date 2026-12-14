@@ -25,6 +25,10 @@ final class LgImageCache: @unchecked Sendable {
     private let lock = NSLock()
     private var inFlight: [String: Task<(UIImage?, LgImageSource), Never>] = [:]
     private var session: URLSession
+    /// 限制图片网络下载并发上限为 6，彻底杜绝进首页/快滑列表时瞬间打出上百路并发 HTTPS 请求冲击 Wi-Fi 与路由器。
+    private let maxConcurrentNet = 6
+    private var activeNetCount = 0
+    private var netWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(diskDirectory: URL? = nil, urlSession: URLSession? = nil) {
         self.memoryCache.countLimit = 180
@@ -43,8 +47,35 @@ final class LgImageCache: @unchecked Sendable {
             config.timeoutIntervalForRequest = 20
             config.timeoutIntervalForResource = 45
             config.httpMaximumConnectionsPerHost = 6
+            config.multipathServiceType = .none
             config.requestCachePolicy = .returnCacheDataElseLoad
             self.session = URLSession(configuration: config)
+        }
+    }
+
+    private func acquireNetSlot() async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            if activeNetCount < maxConcurrentNet {
+                activeNetCount += 1
+                lock.unlock()
+                cont.resume()
+            } else {
+                netWaiters.append(cont)
+                lock.unlock()
+            }
+        }
+    }
+
+    private func releaseNetSlot() {
+        lock.lock()
+        if !netWaiters.isEmpty {
+            let next = netWaiters.removeFirst()
+            lock.unlock()
+            next.resume()
+        } else {
+            activeNetCount = max(0, activeNetCount - 1)
+            lock.unlock()
         }
     }
 
@@ -109,20 +140,27 @@ final class LgImageCache: @unchecked Sendable {
 
             var req = URLRequest(url: url)
             req.timeoutInterval = 20
+            req.assumesHTTP3Capable = false
+            await self.acquireNetSlot()
+            let fetchedData: Data?
             do {
                 let (data, response) = try await activeSession.data(for: req)
+                self.releaseNetSlot()
                 if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                     return (nil, .net)
                 }
-                guard let image = await Self.decodeInBackground(data: data, maxPixelSize: maxPixel) else {
-                    return (nil, .net)
-                }
-                self.storeInMemory(image, key: key)
-                self.writeToDisk(data: data, key: key)
-                return (image, .net)
+                fetchedData = data
             } catch {
+                self.releaseNetSlot()
                 return (nil, .net)
             }
+            guard let data = fetchedData,
+                  let image = await Self.decodeInBackground(data: data, maxPixelSize: maxPixel) else {
+                return (nil, .net)
+            }
+            self.storeInMemory(image, key: key)
+            self.writeToDisk(data: data, key: key)
+            return (image, .net)
         }
 
         lock.lock()
