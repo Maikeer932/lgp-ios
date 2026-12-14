@@ -133,6 +133,7 @@ struct LiveDetailScreen: View {
                 techSummary: techSummary,
                 communityRating: item?.communityRating ?? preview?.communityRating,
                 criticRating: item?.criticRating,
+                officialRating: item?.officialRating,
                 genres: item?.genres ?? [],
                 playButtonText: playButtonText,
                 progressFraction: progressFraction,
@@ -290,6 +291,7 @@ struct LiveSeriesScreen: View {
     @ObservedObject var vm: SeriesViewModel
     var containerWidth: CGFloat = 393
     @Environment(\.dismiss) private var dismiss
+    @State private var photoViewerIndex: Int? = nil
 
     var body: some View {
         let series = vm.series
@@ -303,8 +305,26 @@ struct LiveSeriesScreen: View {
         let currentSeasonEpisodes = sortedAll.filter { ($0.parentIndexNumber ?? 1) == vm.selectedSeason }
         let primaryAction = SeriesEpisodePickerPolicy.resolvePrimaryAction(sortedAll)
 
+        let datePart: String? = {
+            if let pd = series?.premiereDate, pd.count >= 10 {
+                return String(pd.prefix(10))
+            }
+            if let y = series?.productionYear ?? preview?.productionYear {
+                return String(y)
+            }
+            return nil
+        }()
+        let epRuntimeMin: String? = {
+            guard let ticks = series?.runTimeTicks, ticks > 0 else { return nil }
+            let mins = max(1, Int((ticks / TimeTicks.ticksPerSecond) / 60))
+            return "\(mins)分钟"
+        }()
+
         let metaParts: [String] = [
-            (series?.productionYear ?? preview?.productionYear).map(String.init),
+            datePart,
+            (series?.genres.prefix(2).joined(separator: " / ")).flatMap { $0.isEmpty ? nil : $0 },
+            epRuntimeMin,
+            seasonNumbers.count > 1 ? "\(seasonNumbers.count) 季" : nil,
             sortedAll.isEmpty ? nil : "共 \(sortedAll.count) 集",
         ].compactMap { $0 }
 
@@ -327,61 +347,145 @@ struct LiveSeriesScreen: View {
             )
         }
 
+        // 问题 G：艺术图（含单张 Backdrop 时仍展示的兼容逻辑）
+        let stillsList: [DetailStillUi] = {
+            guard let series else { return [] }
+            return series.backdropImageTags.enumerated().compactMap { idx, rawTag in
+                let tag = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !tag.isEmpty else { return nil }
+                return DetailStillUi(
+                    index: idx,
+                    thumbURL: env.apiClient.backdropImageURL(itemId: series.id, index: idx, tag: tag, maxWidth: 640),
+                    fullURL: env.apiClient.backdropImageURL(itemId: series.id, index: idx, tag: tag, maxWidth: 1440),
+                    placeholderColor: LgColors.placeholderTone(forKey: "\(series.id)_still_\(idx)")
+                )
+            }
+        }()
+
+        // 问题 G：类似作品
+        let similarList: [DetailSimilarUi] = vm.similarItems.map { sim in
+            DetailSimilarUi(
+                id: sim.id,
+                title: sim.name,
+                year: sim.productionYear.map(String.init) ?? "",
+                rating: (sim.communityRating ?? 0) > 0 ? String(format: "%.1f", sim.communityRating!) : nil,
+                imageURL: env.apiClient.primaryImageURL(for: sim, maxWidth: 360),
+                placeholderColor: LgColors.placeholderTone(forKey: sim.id)
+            )
+        }
+
+        // 问题 G：影片信息（1:1 照抄安卓 SeriesScreen.kt 406-416 行）
+        let infoPairs: [(String, String)] = {
+            var pairs: [(String, String)] = []
+            if let datePart { pairs.append(("首播日期", datePart)) }
+            if !seasonNumbers.isEmpty { pairs.append(("季数", "\(seasonNumbers.count) 季")) }
+            if !sortedAll.isEmpty { pairs.append(("总集数", "共 \(sortedAll.count) 集")) }
+            if let epRuntimeMin { pairs.append(("单集时长", epRuntimeMin)) }
+            if let rating = series?.communityRating ?? preview?.communityRating, rating > 0 {
+                pairs.append(("评分", String(format: "★ %.1f", rating)))
+            }
+            if let official = series?.officialRating?.trimmingCharacters(in: .whitespacesAndNewlines), !official.isEmpty {
+                pairs.append(("分级", official))
+            }
+            let studios = (series?.studios ?? []).map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if !studios.isEmpty {
+                pairs.append(("发行商", Array(Set(studios)).sorted().joined(separator: "、")))
+            }
+            return pairs
+        }()
+
         let posterURL: URL? = series.flatMap { env.apiClient.primaryImageURL(for: $0, maxWidth: 720) }
             ?? preview.flatMap { p in p.primaryImageTag.flatMap { env.apiClient.imageURL(itemId: p.id, maxWidth: 720, imageType: "Primary", tag: $0) } }
+        let cardThumbURL: URL? = series.flatMap { env.apiClient.primaryImageURL(for: $0, maxWidth: 360) }
+            ?? preview.flatMap { p in p.primaryImageTag.flatMap { env.apiClient.imageURL(itemId: p.id, maxWidth: 360, imageType: "Primary", tag: $0) } }
+        let heroFallbackColor = env.heroFallbackColor(itemId: vm.seriesId, thumbURL: cardThumbURL)
         let ambientURL: URL? = series.flatMap { env.apiClient.primaryImageURL(for: $0, maxWidth: 180) }
             ?? preview.flatMap { p in p.primaryImageTag.flatMap { env.apiClient.imageURL(itemId: p.id, maxWidth: 180, imageType: "Primary", tag: $0) } }
 
-        SeriesScreenContent(
-            title: title,
-            metaLine: metaParts.joined(separator: " · "),
-            primaryButtonText: primaryAction?.label ?? "播放第 1 集",
-            overview: DetailPolicies.cleanOverview(series?.overview),
-            seasons: seasons,
-            selectedSeason: vm.selectedSeason,
-            episodes: episodeCells,
-            isPlayed: vm.isPlayed,
-            posterURL: posterURL,
-            ambientSampleURL: ambientURL,
-            posterAspectRatio: series?.primaryImageAspectRatio ?? preview?.primaryImageAspectRatio,
-            containerWidth: containerWidth,
-            onBack: {
-                let beforeCount = env.navPath.count
-                E2ETraceBuffer.record("back.dismiss")
-                dismiss()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    if env.navPath.count >= beforeCount && !env.navPath.isEmpty {
-                        E2ETraceBuffer.record("back.fallbackPop")
-                        env.pop()
+        ZStack {
+            SeriesScreenContent(
+                title: title,
+                metaLine: metaParts.joined(separator: " · "),
+                communityRating: series?.communityRating ?? preview?.communityRating,
+                criticRating: series?.criticRating,
+                officialRating: series?.officialRating,
+                primaryButtonText: primaryAction?.label ?? "播放第 1 集",
+                overview: DetailPolicies.cleanOverview(series?.overview),
+                seasons: seasons,
+                selectedSeason: vm.selectedSeason,
+                episodes: episodeCells,
+                stills: stillsList,
+                similarItems: similarList,
+                infoPairs: infoPairs,
+                isPlayed: vm.isPlayed,
+                posterURL: posterURL,
+                ambientSampleURL: ambientURL,
+                heroFallbackColor: heroFallbackColor,
+                posterAspectRatio: series?.primaryImageAspectRatio ?? preview?.primaryImageAspectRatio,
+                containerWidth: containerWidth,
+                onBack: {
+                    let beforeCount = env.navPath.count
+                    E2ETraceBuffer.record("back.dismiss")
+                    dismiss()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        if env.navPath.count >= beforeCount && !env.navPath.isEmpty {
+                            E2ETraceBuffer.record("back.fallbackPop")
+                            env.pop()
+                        }
                     }
-                }
-            },
-            onPrimaryPlay: {
-                if let ep = primaryAction?.episode ?? sortedAll.first {
+                },
+                onPrimaryPlay: {
+                    if let ep = primaryAction?.episode ?? sortedAll.first {
+                        env.openPlayer(
+                            itemId: ep.id,
+                            title: "\(title) · \(ep.name)",
+                            resumeTicks: ep.userData?.playbackPositionTicks ?? 0,
+                            seriesId: vm.seriesId
+                        )
+                    }
+                },
+                onTogglePlayed: {
+                    Task { await vm.togglePlayed() }
+                },
+                onSelectSeason: { seasonNum in
+                    vm.selectedSeason = seasonNum
+                },
+                onEpisodeClick: { cell in
+                    let ep = currentSeasonEpisodes.first(where: { $0.id == cell.id })
                     env.openPlayer(
-                        itemId: ep.id,
-                        title: "\(title) · \(ep.name)",
-                        resumeTicks: ep.userData?.playbackPositionTicks ?? 0,
+                        itemId: cell.id,
+                        title: "\(title) · \(cell.title.isEmpty ? "第 \(cell.numberText) 集" : cell.title)",
+                        resumeTicks: ep?.userData?.playbackPositionTicks ?? 0,
                         seriesId: vm.seriesId
                     )
+                },
+                onStillClick: { idx in
+                    photoViewerIndex = idx
+                },
+                onSimilarClick: { sim in
+                    if let matched = vm.similarItems.first(where: { $0.id == sim.id }) {
+                        env.navigateToItem(matched)
+                    } else {
+                        env.navPath.append(.detail(itemId: sim.id, preview: nil))
+                    }
+                },
+                onSimilarPressDown: { sim in
+                    if let matched = vm.similarItems.first(where: { $0.id == sim.id }) {
+                        env.prewarmDetailHero(for: matched)
+                    }
                 }
-            },
-            onTogglePlayed: {
-                Task { await vm.togglePlayed() }
-            },
-            onSelectSeason: { seasonNum in
-                vm.selectedSeason = seasonNum
-            },
-            onEpisodeClick: { cell in
-                let ep = currentSeasonEpisodes.first(where: { $0.id == cell.id })
-                env.openPlayer(
-                    itemId: cell.id,
-                    title: "\(title) · \(cell.title.isEmpty ? "第 \(cell.numberText) 集" : cell.title)",
-                    resumeTicks: ep?.userData?.playbackPositionTicks ?? 0,
-                    seriesId: vm.seriesId
+            )
+
+            if let idx = photoViewerIndex, !stillsList.isEmpty {
+                DetailPhotoViewer(
+                    stills: stillsList,
+                    initialIndex: idx,
+                    onDismiss: { photoViewerIndex = nil }
                 )
+                .transition(.opacity)
+                .zIndex(50)
             }
-        )
+        }
         .task {
             await vm.ensureLoaded()
         }

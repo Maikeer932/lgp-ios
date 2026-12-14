@@ -14,6 +14,7 @@ enum SnapshotScene: String, CaseIterable {
     case detailScrolled = "03_detail_scrolled"
     case detailMinimal = "03b_detail_minimal"
     case series = "04_series"
+    case seriesBottom = "04b_series_bottom"
     case serverSheet = "05_server_sheet"
     case settings = "06_settings"
     case allLibraries = "07_all_libraries"
@@ -327,6 +328,7 @@ enum SnapshotRouter {
                 techSummary: "4K  HEVC  23.4 Mbps",
                 communityRating: 8.8,
                 criticRating: 89,
+                officialRating: "R-18",
                 genres: extremeGenres11,
                 playButtonText: "播放  00:24:59",
                 progressFraction: 0.36,
@@ -351,6 +353,7 @@ enum SnapshotRouter {
                 techSummary: "4K  HEVC  23.4 Mbps",
                 communityRating: 8.8,
                 criticRating: 89,
+                officialRating: "R-18",
                 genres: extremeGenres11,
                 playButtonText: "播放  00:24:59",
                 progressFraction: 0.36,
@@ -375,6 +378,7 @@ enum SnapshotRouter {
                 techSummary: "4K  HEVC  23.4 Mbps",
                 communityRating: 8.8,
                 criticRating: 89,
+                officialRating: "R-18",
                 genres: extremeGenres11,
                 playButtonText: "播放  00:24:59",
                 progressFraction: 0.36,
@@ -423,6 +427,7 @@ enum SnapshotRouter {
                 techSummary: "4K  HEVC  23.4 Mbps",
                 communityRating: 8.8,
                 criticRating: 89,
+                officialRating: "R-18",
                 genres: extremeGenres11,
                 playButtonText: "播放  00:24:59",
                 progressFraction: 0.36,
@@ -451,7 +456,10 @@ enum SnapshotRouter {
         case .series:
             SeriesScreenContent(
                 title: "示例番剧",
-                metaLine: "2024 · 共 12 集",
+                metaLine: "2024 · 剧情 / 动画 · 24分钟 · 2 季 · 共 12 集",
+                communityRating: 8.7,
+                criticRating: 94,
+                officialRating: "TV-MA",
                 primaryButtonText: "继续播放 第 5 集 · 剩余 18 分钟",
                 overview: "雨夜电车与跨越时空的夏末物语。",
                 seasons: [(1, "第 1 季"), (2, "第 2 季")],
@@ -466,8 +474,56 @@ enum SnapshotRouter {
                         imageURL: landscapeFixture
                     )
                 },
+                stills: sampleDetailStills,
+                similarItems: sampleDetailSimilar,
+                infoPairs: [
+                    ("首播日期", "2024-04-06"),
+                    ("季数", "2 季"),
+                    ("总集数", "共 12 集"),
+                    ("单集时长", "24分钟"),
+                    ("评分", "★ 8.7"),
+                    ("分级", "TV-MA"),
+                    ("发行商", "流光动画社"),
+                ],
                 posterURL: portraitFixture,
                 ambientSampleURL: portraitFixture
+            )
+            .environment(\.lgDecorativeMotionOverride, false)
+        case .seriesBottom:
+            SeriesScreenContent(
+                title: "示例番剧",
+                metaLine: "2024 · 剧情 / 动画 · 24分钟 · 2 季 · 共 12 集",
+                communityRating: 8.7,
+                criticRating: 94,
+                officialRating: "TV-MA",
+                primaryButtonText: "继续播放 第 5 集 · 剩余 18 分钟",
+                overview: "雨夜电车与跨越时空的夏末物语。",
+                seasons: [(1, "第 1 季"), (2, "第 2 季")],
+                selectedSeason: 1,
+                episodes: (1...8).map { idx in
+                    SeriesEpisodeCellUi(
+                        id: "ep\(idx)",
+                        numberText: "\(idx)",
+                        isCurrent: idx == 5,
+                        isWatched: idx < 5,
+                        progressFraction: idx == 5 ? 0.45 : 0,
+                        imageURL: landscapeFixture
+                    )
+                },
+                stills: sampleDetailStills,
+                similarItems: sampleDetailSimilar,
+                infoPairs: [
+                    ("首播日期", "2024-04-06"),
+                    ("季数", "2 季"),
+                    ("总集数", "共 12 集"),
+                    ("单集时长", "24分钟"),
+                    ("评分", "★ 8.7"),
+                    ("分级", "TV-MA"),
+                    ("发行商", "流光动画社"),
+                ],
+                posterURL: portraitFixture,
+                ambientSampleURL: portraitFixture,
+                initialScrollAnchor: "series_info"
             )
             .environment(\.lgDecorativeMotionOverride, false)
         case .photoViewer:

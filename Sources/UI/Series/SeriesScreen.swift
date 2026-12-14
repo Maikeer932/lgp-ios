@@ -17,22 +17,33 @@ struct SeriesEpisodeCellUi: Identifiable, Equatable {
 struct SeriesScreenContent: View {
     let title: String
     let metaLine: String
+    var communityRating: Double? = nil
+    var criticRating: Double? = nil
+    var officialRating: String? = nil
     let primaryButtonText: String
     var overview: String = ""
     var seasons: [(Int, String)] = []
     @State var selectedSeason: Int
     let episodes: [SeriesEpisodeCellUi]
+    var stills: [DetailStillUi] = []
+    var similarItems: [DetailSimilarUi] = []
+    var infoPairs: [(String, String)] = []
     var isPlayed: Bool = false
     var posterURL: URL? = nil
     var ambientSampleURL: URL? = nil
+    var heroFallbackColor: Color = LgColors.defaultHeroPlaceholder
     var posterAspectRatio: Double? = nil
     var containerWidth: CGFloat = 393
+    var initialScrollAnchor: String? = nil
 
     var onBack: () -> Void = {}
     var onPrimaryPlay: () -> Void = {}
     var onTogglePlayed: () -> Void = {}
     var onSelectSeason: ((Int) -> Void)? = nil
     var onEpisodeClick: (SeriesEpisodeCellUi) -> Void = { _ in }
+    var onStillClick: (Int) -> Void = { _ in }
+    var onSimilarClick: (DetailSimilarUi) -> Void = { _ in }
+    var onSimilarPressDown: ((DetailSimilarUi) -> Void)? = nil
 
     @State private var descendingOrder = false
     @State private var inspectedEpisode: SeriesEpisodeCellUi? = nil
@@ -41,39 +52,61 @@ struct SeriesScreenContent: View {
     init(
         title: String,
         metaLine: String,
+        communityRating: Double? = nil,
+        criticRating: Double? = nil,
+        officialRating: String? = nil,
         primaryButtonText: String,
         overview: String = "",
         seasons: [(Int, String)] = [],
         selectedSeason: Int = 1,
         episodes: [SeriesEpisodeCellUi] = [],
+        stills: [DetailStillUi] = [],
+        similarItems: [DetailSimilarUi] = [],
+        infoPairs: [(String, String)] = [],
         isPlayed: Bool = false,
         posterURL: URL? = nil,
         ambientSampleURL: URL? = nil,
+        heroFallbackColor: Color = LgColors.defaultHeroPlaceholder,
         posterAspectRatio: Double? = nil,
         containerWidth: CGFloat = 393,
+        initialScrollAnchor: String? = nil,
         onBack: @escaping () -> Void = {},
         onPrimaryPlay: @escaping () -> Void = {},
         onTogglePlayed: @escaping () -> Void = {},
         onSelectSeason: ((Int) -> Void)? = nil,
-        onEpisodeClick: @escaping (SeriesEpisodeCellUi) -> Void = { _ in }
+        onEpisodeClick: @escaping (SeriesEpisodeCellUi) -> Void = { _ in },
+        onStillClick: @escaping (Int) -> Void = { _ in },
+        onSimilarClick: @escaping (DetailSimilarUi) -> Void = { _ in },
+        onSimilarPressDown: ((DetailSimilarUi) -> Void)? = nil
     ) {
         self.title = title
         self.metaLine = metaLine
+        self.communityRating = communityRating
+        self.criticRating = criticRating
+        self.officialRating = officialRating
         self.primaryButtonText = primaryButtonText
         self.overview = overview
         self.seasons = seasons
         _selectedSeason = State(initialValue: selectedSeason)
         self.episodes = episodes
+        self.stills = stills
+        self.similarItems = similarItems
+        self.infoPairs = infoPairs
         self.isPlayed = isPlayed
         self.posterURL = posterURL
         self.ambientSampleURL = ambientSampleURL
+        self.heroFallbackColor = heroFallbackColor
         self.posterAspectRatio = posterAspectRatio
         self.containerWidth = containerWidth
+        self.initialScrollAnchor = initialScrollAnchor
         self.onBack = onBack
         self.onPrimaryPlay = onPrimaryPlay
         self.onTogglePlayed = onTogglePlayed
         self.onSelectSeason = onSelectSeason
         self.onEpisodeClick = onEpisodeClick
+        self.onStillClick = onStillClick
+        self.onSimilarClick = onSimilarClick
+        self.onSimilarPressDown = onSimilarPressDown
     }
 
     private var displayedEpisodes: [SeriesEpisodeCellUi] {
@@ -93,17 +126,16 @@ struct SeriesScreenContent: View {
         ZStack(alignment: .topLeading) {
             LgDetailDynamicAmbientBackground(sampleURL: ambientSampleURL ?? posterURL)
 
-            if posterURL != nil {
-                LgDetailExtendedPosterBackdrop(
-                    posterURL: posterURL,
-                    heroHeight: heroHeight,
-                    isLandscapeCover: isLandscapeHero,
-                    width: pageWidth,
-                    scrollOffsetY: scrollOffsetY
-                )
-            }
+            LgDetailExtendedPosterBackdrop(
+                posterURL: posterURL,
+                heroHeight: heroHeight,
+                isLandscapeCover: isLandscapeHero,
+                width: pageWidth,
+                scrollOffsetY: scrollOffsetY,
+                fallbackColor: heroFallbackColor
+            )
 
-            ZStack {
+            ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
                     LgScrollViewOffsetObserver { rawY in
@@ -114,7 +146,7 @@ struct SeriesScreenContent: View {
                     }
                     .frame(width: 0, height: 0)
 
-                    // 头部信息 + 主播放胶囊 + 已看按钮
+                    // 头部信息 + 评分行 + 主播放胶囊 + 已看按钮
                     VStack(spacing: 0) {
                         Spacer().frame(height: heroHeight)
 
@@ -124,6 +156,48 @@ struct SeriesScreenContent: View {
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 24)
                             .padding(.bottom, 8)
+
+                        // 问题 G：评分行（珊瑚红星评分 + 番茄影评率 + 细框分级标，1:1 照抄安卓 SeriesScreen.kt 749-802 行）
+                        let hasStar = (communityRating ?? 0) > 0
+                        let hasCritic = (criticRating ?? 0) > 0
+                        let trimmedOfficial = officialRating?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let hasOfficial = !trimmedOfficial.isEmpty
+                        if hasStar || hasCritic || hasOfficial {
+                            HStack(spacing: 12) {
+                                if let rating = communityRating, rating > 0 {
+                                    HStack(spacing: 4) {
+                                        Text("★")
+                                            .lgTextStyle(LgType.footnote)
+                                            .foregroundColor(LgColors.ratingStarCoral)
+                                        Text(String(format: "%.1f", rating))
+                                            .lgTextStyle(LgType.footnote.withWeight(.semibold), tabularNums: true)
+                                            .foregroundColor(Color.white.opacity(0.92))
+                                    }
+                                }
+                                if let critic = criticRating, critic > 0 {
+                                    HStack(spacing: 4) {
+                                        Text("🍅")
+                                            .lgTextStyle(LgType.caption1)
+                                        Text("\(Int(critic.rounded()))%")
+                                            .lgTextStyle(LgType.footnote.withWeight(.semibold), tabularNums: true)
+                                            .foregroundColor(Color.white.opacity(0.92))
+                                    }
+                                }
+                                if hasOfficial {
+                                    Text(trimmedOfficial)
+                                        .lgTextStyle(LgType.caption1.withWeight(.medium), tabularNums: true)
+                                        .foregroundColor(Color.white.opacity(0.90))
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                .strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8)
+                                        }
+                                }
+                            }
+                            .padding(.bottom, 6)
+                        }
 
                         Text(metaLine)
                             .lgTextStyle(LgType.footnote, tabularNums: true)
@@ -310,10 +384,137 @@ struct SeriesScreenContent: View {
                         }
                     }
                     .padding(.top, 24)
+
+                    // 问题 G：艺术图（剧照大图横向滚动，1:1 照抄安卓 SeriesScreen.kt 1227-1266 行）
+                    if !stills.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("艺术图")
+                                .lgTextStyle(LgType.detailSectionTitle)
+                                .foregroundColor(LgColors.label)
+                                .padding(.horizontal, 16)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 12) {
+                                    ForEach(stills) { still in
+                                        Rectangle()
+                                            .fill(still.placeholderColor)
+                                            .overlay {
+                                                if let url = still.thumbURL {
+                                                    LgCachedImage(url: url, contentMode: .fill)
+                                                }
+                                            }
+                                            .frame(width: 248, height: 139.5)
+                                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                            .lgPressScale { onStillClick(still.index) }
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                            }
+                        }
+                        .padding(.top, 24)
+                        .id("series_stills")
+                    }
+
+                    // 问题 G：类似作品（横向竖版海报，1:1 照抄安卓 SeriesScreen.kt 1268-1329 行）
+                    if !similarItems.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("类似作品")
+                                .lgTextStyle(LgType.detailSectionTitle)
+                                .foregroundColor(LgColors.label)
+                                .padding(.horizontal, 16)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(alignment: .top, spacing: 12) {
+                                    ForEach(similarItems) { sim in
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            Rectangle()
+                                                .fill(sim.placeholderColor)
+                                                .overlay {
+                                                    if let url = sim.imageURL {
+                                                        LgCachedImage(url: url, contentMode: .fill)
+                                                    }
+                                                }
+                                                .frame(width: 114, height: 114 / 0.68)
+                                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                                            Text(sim.title)
+                                                .lgTextStyle(LgType.caption1.withWeight(.medium))
+                                                .foregroundColor(LgColors.label)
+                                                .lineLimit(1)
+
+                                            if !sim.year.isEmpty {
+                                                Text(sim.year)
+                                                    .lgTextStyle(LgType.caption2, tabularNums: true)
+                                                    .foregroundColor(LgColors.label2)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        .frame(width: 114)
+                                        .lgPressScale(onPressDown: { onSimilarPressDown?(sim) }) {
+                                            onSimilarClick(sim)
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                            }
+                        }
+                        .padding(.top, 24)
+                        .id("series_similar")
+                    }
+
+                    // 问题 G：影片信息（两列紧凑无毛玻璃哑光表，1:1 照抄安卓 SeriesScreen.kt 1331-1375 行）
+                    if !infoPairs.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("影片信息")
+                                .lgTextStyle(LgType.detailSectionTitle)
+                                .foregroundColor(LgColors.label)
+
+                            let rows: [[(String, String)]] = stride(from: 0, to: infoPairs.count, by: 2).map { i in
+                                Array(infoPairs[i..<min(i + 2, infoPairs.count)])
+                            }
+                            VStack(alignment: .leading, spacing: 12) {
+                                ForEach(Array(rows.enumerated()), id: \.offset) { _, rowPairs in
+                                    HStack(alignment: .top, spacing: 12) {
+                                        ForEach(Array(rowPairs.enumerated()), id: \.offset) { _, pair in
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(pair.0)
+                                                    .lgTextStyle(LgType.caption2)
+                                                    .foregroundColor(LgColors.label3)
+                                                Text(pair.1)
+                                                    .lgTextStyle(LgType.footnote, tabularNums: true)
+                                                    .foregroundColor(LgColors.label)
+                                                    .lineLimit(2)
+                                            }
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                        if rowPairs.count == 1 {
+                                            Spacer().frame(maxWidth: .infinity)
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .background(Color.white.opacity(0.04))
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 24)
+                        .id("series_info")
+                    }
                 }
                 .frame(width: pageWidth, alignment: .leading)
                 .padding(.bottom, 40)
-            }
+                }
+                .onAppear {
+                    if let anchor = initialScrollAnchor {
+                        DispatchQueue.main.async {
+                            proxy.scrollTo(anchor, anchor: .bottom)
+                        }
+                    }
+                }
             }
 
             LgLiquidGlassIconButton(

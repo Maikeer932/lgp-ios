@@ -1107,6 +1107,7 @@ final class SeriesViewModel: ObservableObject {
 
     @Published var series: EmbyItem? = nil
     @Published var allEpisodes: [EmbyItem] = []
+    @Published var similarItems: [EmbyItem] = []
     @Published var selectedSeason: Int = 1
     @Published var isPlayed: Bool
     @Published var isLoading: Bool = false
@@ -1128,6 +1129,7 @@ final class SeriesViewModel: ObservableObject {
 
         async let detailTask = try? apiClient.getItemDetail(userId: active.userId, itemId: seriesId)
         async let episodesTask = try? apiClient.getSeriesEpisodes(userId: active.userId, seriesId: seriesId)
+        async let similarTask = try? apiClient.getSimilarItems(userId: active.userId, itemId: seriesId, limit: 12)
 
         if let fetched = await detailTask {
             series = fetched
@@ -1140,6 +1142,9 @@ final class SeriesViewModel: ObservableObject {
             } else if let firstSeason = eps.compactMap(\.parentIndexNumber).sorted().first {
                 selectedSeason = firstSeason
             }
+        }
+        if let sim = await similarTask {
+            similarItems = sim
         }
         hasLoadedOnce = true
     }

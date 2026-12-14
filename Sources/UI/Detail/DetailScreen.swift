@@ -125,6 +125,7 @@ struct DetailScreenContent: View {
     var techSummary: String? = nil
     var communityRating: Double? = nil
     var criticRating: Double? = nil
+    var officialRating: String? = nil
     var genres: [String] = []
     var playButtonText: String = "播放"
     var progressFraction: CGFloat = 0
@@ -361,11 +362,13 @@ struct DetailScreenContent: View {
                     .padding(.bottom, 10)
             }
 
-            // 第 1 行：星级评分 + 番茄影评率 + 番号小框（三项均无时不显示）
+            // 第 1 行：星级评分 + 番茄影评率 + 分级细框 + 番号小框（均无时不显示）
             let hasStar = (communityRating ?? 0) > 0
             let hasCritic = (criticRating ?? 0) > 0
+            let trimmedOfficial = officialRating?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let hasOfficial = !trimmedOfficial.isEmpty
             let hasCode = !(code?.isEmpty ?? true)
-            if hasStar || hasCritic || hasCode {
+            if hasStar || hasCritic || hasOfficial || hasCode {
                 HStack(spacing: 12) {
                     if let rating = communityRating, rating > 0 {
                         HStack(spacing: 4) {
@@ -385,6 +388,18 @@ struct DetailScreenContent: View {
                                 .lgTextStyle(LgType.footnote.withWeight(.semibold), tabularNums: true)
                                 .foregroundColor(Color.white.opacity(0.92))
                         }
+                    }
+                    if hasOfficial {
+                        Text(trimmedOfficial)
+                            .lgTextStyle(LgType.caption1.withWeight(.medium), tabularNums: true)
+                            .foregroundColor(Color.white.opacity(0.90))
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8)
+                            }
                     }
                     if let code, !code.isEmpty {
                         Text(code)

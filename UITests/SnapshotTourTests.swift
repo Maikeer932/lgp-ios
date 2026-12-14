@@ -16,6 +16,7 @@ final class SnapshotTourTests: XCTestCase {
         "03_detail_scrolled",
         "03b_detail_minimal",
         "04_series",
+        "04b_series_bottom",
         "05_server_sheet",
         "06_settings",
         "07_all_libraries",
