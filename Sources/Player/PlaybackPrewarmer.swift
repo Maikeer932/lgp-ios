@@ -62,7 +62,7 @@ final class PlaybackPrewarmer: @unchecked Sendable {
     let redirectCache = RedirectUrlCache()
 
     /// 供 T9 第 2/3 步注入：302 解析完成后触发头/尾/续播区间预读。
-    var onDirectStreamPrewarmed: ((_ itemId: String, _ finalURL: URL, _ headers: [String: String], _ totalLength: Int64, _ etag: String?, _ lastModified: String?, _ resumeTicks: Int64, _ runTimeTicks: Int64) -> Void)?
+    var onDirectStreamPrewarmed: ((_ itemId: String, _ finalURL: URL, _ headers: [String: String], _ totalLength: Int64, _ etag: String?, _ lastModified: String?, _ resumeTicks: Int64, _ runTimeTicks: Int64, _ container: String?) -> Void)?
 
     private struct CachedInfo {
         let itemId: String
@@ -85,14 +85,15 @@ final class PlaybackPrewarmer: @unchecked Sendable {
     }()
 
     private init() {
-        onDirectStreamPrewarmed = { itemId, finalURL, headers, totalLength, etag, lastModified, resumeTicks, runTimeTicks in
+        onDirectStreamPrewarmed = { itemId, finalURL, headers, totalLength, etag, lastModified, resumeTicks, runTimeTicks, container in
             LocalStreamProxy.shared.prewarmHeadAndTail(
                 itemId: itemId,
                 finalURL: finalURL,
                 headers: headers,
                 totalLength: totalLength,
                 etag: etag,
-                lastModified: lastModified
+                lastModified: lastModified,
+                container: container
             )
             ResumeByteCache.shared.prewarmResumeRange(
                 itemId: itemId,
@@ -163,6 +164,7 @@ final class PlaybackPrewarmer: @unchecked Sendable {
                         if let entry = await self.probeFinalRedirect(url: streamURL, headers: headers) {
                             self.redirectCache.put(key: resolved.url, entry: entry)
                             if let total = entry.totalLength, total > 0, !Task.isCancelled {
+                                let container = source.container ?? (source.path as NSString?)?.pathExtension
                                 let hook = self.onDirectStreamPrewarmed
                                 hook?(
                                     itemId,
@@ -172,7 +174,8 @@ final class PlaybackPrewarmer: @unchecked Sendable {
                                     entry.etag,
                                     entry.lastModified,
                                     resumeTicks,
-                                    source.runTimeTicks ?? runTimeTicks
+                                    source.runTimeTicks ?? runTimeTicks,
+                                    container
                                 )
                             }
                         }

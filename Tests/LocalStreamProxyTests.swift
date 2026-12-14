@@ -361,4 +361,29 @@ final class LocalStreamProxyTests: XCTestCase {
         XCTAssertEqual(data, fullPayload)
         XCTAssertEqual(upstream.requestCount, 1)
     }
+
+    func testContainerAndMoovTailPrewarmPolicy() {
+        let mkvURL = URL(string: "https://example.invalid/movie.mkv")!
+        let mp4URL = URL(string: "https://example.invalid/movie.mp4")!
+        XCTAssertFalse(LocalStreamProxy.isMp4Container(container: "mkv", url: mkvURL))
+        XCTAssertFalse(LocalStreamProxy.isMp4Container(container: "matroska,webm", url: mkvURL))
+        XCTAssertTrue(LocalStreamProxy.isMp4Container(container: "mp4", url: mp4URL))
+        XCTAssertTrue(LocalStreamProxy.isMp4Container(container: nil, url: mp4URL))
+
+        // ftyp(16B) + moov(16B) -> 头部含 moov，不读尾部
+        var faststart = Data()
+        faststart.append(contentsOf: [0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70]) // ftyp
+        faststart.append(Data(repeating: 0, count: 8))
+        faststart.append(contentsOf: [0, 0, 0, 16, 0x6D, 0x6F, 0x6F, 0x76]) // moov
+        faststart.append(Data(repeating: 0, count: 8))
+        XCTAssertTrue(LocalStreamProxy.mp4HeadContainsMoov(faststart))
+
+        // ftyp(16B) + 超大 mdat(10MB) -> moov 在尾部，需要读尾部
+        var tailMoov = Data()
+        tailMoov.append(contentsOf: [0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70]) // ftyp
+        tailMoov.append(Data(repeating: 0, count: 8))
+        tailMoov.append(contentsOf: [0x00, 0xA0, 0x00, 0x00, 0x6D, 0x64, 0x61, 0x74]) // mdat 10MB
+        tailMoov.append(Data(repeating: 0, count: 32))
+        XCTAssertFalse(LocalStreamProxy.mp4HeadContainsMoov(tailMoov))
+    }
 }

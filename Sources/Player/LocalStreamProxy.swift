@@ -200,27 +200,44 @@ final class LocalStreamProxy: @unchecked Sendable {
         for pt in pTasks { pt.cancel() }
     }
 
-    /// 预读开头 2MB 与尾部 2MB 进短期区间缓存（解决 moov 在尾部文件探测慢的问题）。
+    /// 预读开头 1MB 进短期区间缓存；仅当容器为 mp4/mov 且头部 1MB 不含 moov 时才追加预读尾部 2MB（mkv 不读尾部，节省片库流量）。
     func prewarmHeadAndTail(
         itemId: String,
         finalURL: URL,
         headers: [String: String],
         totalLength: Int64,
         etag: String?,
-        lastModified: String?
+        lastModified: String?,
+        container: String? = nil
     ) {
         guard totalLength > 0 else { return }
-        let headSize: Int64 = min(2 * 1024 * 1024, totalLength)
+        let headSize: Int64 = min(1 * 1024 * 1024, totalLength)
         let tailSize: Int64 = min(2 * 1024 * 1024, totalLength)
         let tailStart: Int64 = max(0, totalLength - tailSize)
+        let isMp4 = Self.isMp4Container(container: container, url: finalURL)
 
         lock.lock()
         prewarmTasks[itemId]?.cancel()
         let task = Task { [weak self] in
             guard let self else { return }
-            // 先预读尾部 2MB（moov 在尾部时起播直接命中本地缓存），再预读头部 2MB
-            if tailStart > 0 && !Task.isCancelled {
-                await self.fetchAndCacheRange(
+            guard !Task.isCancelled else { return }
+            let headData = await self.fetchAndCacheRange(
+                cacheKey: itemId,
+                url: finalURL,
+                headers: headers,
+                start: 0,
+                endInclusive: headSize - 1,
+                totalLength: totalLength,
+                etag: etag,
+                lastModified: lastModified
+            )
+            // mkv 的 Cues 已在头部，绝不预读尾部；仅 mp4 且头部 1MB 未包含 moov atom 时才预读尾部 2MB
+            if isMp4,
+               tailStart > headSize,
+               !Task.isCancelled,
+               let headData,
+               !Self.mp4HeadContainsMoov(headData) {
+                _ = await self.fetchAndCacheRange(
                     cacheKey: itemId,
                     url: finalURL,
                     headers: headers,
@@ -231,23 +248,67 @@ final class LocalStreamProxy: @unchecked Sendable {
                     lastModified: lastModified
                 )
             }
-            if !Task.isCancelled {
-                await self.fetchAndCacheRange(
-                    cacheKey: itemId,
-                    url: finalURL,
-                    headers: headers,
-                    start: 0,
-                    endInclusive: headSize - 1,
-                    totalLength: totalLength,
-                    etag: etag,
-                    lastModified: lastModified
-                )
-            }
         }
         prewarmTasks[itemId] = task
         lock.unlock()
     }
 
+    static func isMp4Container(container: String?, url: URL) -> Bool {
+        let raw = (container ?? "").lowercased()
+        let parts = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let ext = url.pathExtension.lowercased()
+        let mp4Types: Set<String> = ["mp4", "m4v", "mov", "qt"]
+        if parts.contains(where: { mp4Types.contains($0) }) { return true }
+        if !raw.isEmpty { return false }
+        return mp4Types.contains(ext)
+    }
+
+    /// 扫描 ISO BMFF 顶层 box，判断头部数据中是否已出现 `moov`（若已出现则无需预读尾部）。
+    static func mp4HeadContainsMoov(_ data: Data) -> Bool {
+        var offset = 0
+        let count = data.count
+        while offset + 8 <= count {
+            let b0 = UInt64(data[offset])
+            let b1 = UInt64(data[offset + 1])
+            let b2 = UInt64(data[offset + 2])
+            let b3 = UInt64(data[offset + 3])
+            var boxSize = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+            let t0 = data[offset + 4]
+            let t1 = data[offset + 5]
+            let t2 = data[offset + 6]
+            let t3 = data[offset + 7]
+            // 'm'=0x6D, 'o'=0x6F, 'v'=0x76
+            if t0 == 0x6D && t1 == 0x6F && t2 == 0x6F && t3 == 0x76 {
+                return true
+            }
+            // 'm'=0x6D, 'd'=0x64, 'a'=0x61, 't'=0x74：若在 moov 之前遇到巨大的 mdat，说明 moov 在尾部
+            if t0 == 0x6D && t1 == 0x64 && t2 == 0x61 && t3 == 0x74 {
+                if boxSize == 0 || boxSize > UInt64(count - offset) {
+                    return false
+                }
+            }
+            if boxSize == 1 {
+                guard offset + 16 <= count else { return false }
+                var extSize: UInt64 = 0
+                for i in 0..<8 {
+                    extSize = (extSize << 8) | UInt64(data[offset + 8 + i])
+                }
+                boxSize = extSize
+                if boxSize < 16 { return false }
+            } else if boxSize == 0 {
+                return false
+            } else if boxSize < 8 {
+                return false
+            }
+            if boxSize > UInt64(count - offset) {
+                return false
+            }
+            offset += Int(boxSize)
+        }
+        return false
+    }
+
+    @discardableResult
     private func fetchAndCacheRange(
         cacheKey: String,
         url: URL,
@@ -257,10 +318,12 @@ final class LocalStreamProxy: @unchecked Sendable {
         totalLength: Int64,
         etag: String?,
         lastModified: String?
-    ) async {
-        guard endInclusive >= start else { return }
-        if rangeCache.read(cacheKey: cacheKey, offset: start, maxLength: Int(endInclusive - start + 1))?.count == Int(endInclusive - start + 1) {
-            return
+    ) async -> Data? {
+        guard endInclusive >= start else { return nil }
+        let wantLen = Int(endInclusive - start + 1)
+        if let existing = rangeCache.read(cacheKey: cacheKey, offset: start, maxLength: wantLen),
+           existing.count == wantLen {
+            return existing
         }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
@@ -270,12 +333,14 @@ final class LocalStreamProxy: @unchecked Sendable {
         do {
             let (data, resp) = try await upstreamSession.data(for: req)
             guard !Task.isCancelled, let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty else {
-                return
+                return nil
             }
             rangeCache.write(cacheKey: cacheKey, offset: start, data: data, totalLength: totalLength, etag: etag, lastModified: lastModified)
             extraCacheWrite?(cacheKey, start, data, totalLength, etag, lastModified)
+            return data
         } catch {
             // 预读失败不影响正式播放
+            return nil
         }
     }
 
@@ -445,7 +510,39 @@ final class LocalStreamProxy: @unchecked Sendable {
         let probeMax = Int(min(totalToSend, Int64(2 * 1024 * 1024)))
         if let firstChunk = readFromAnyCache(cacheKey: session.cacheKey, offset: reqStart, maxLength: probeMax),
            !firstChunk.isEmpty {
-            E2ETraceBuffer.recordPlayerDiag("[E2E] OPENTRACE proxy hit=1 start=\(reqStart) len=\(firstChunk.count)")
+            // 先扫描并收集所有连续命中的缓存分块（最多 4MB），算出上游续传起点 cursor
+            var cachedChunks: [Data] = []
+            var cursor = reqStart
+            var chunkToCollect: Data? = firstChunk
+            let maxCollectBytes: Int64 = 4 * 1024 * 1024
+            while let data = chunkToCollect, !data.isEmpty, cursor <= targetEnd {
+                let remaining = targetEnd - cursor + 1
+                let slice = Int64(data.count) > remaining ? data.prefix(Int(remaining)) : data
+                cachedChunks.append(slice)
+                cursor += Int64(slice.count)
+                if cursor > targetEnd || (cursor - reqStart) >= maxCollectBytes {
+                    break
+                }
+                let nextMax = Int(min(targetEnd - cursor + 1, Int64(2 * 1024 * 1024)))
+                chunkToCollect = readFromAnyCache(cacheKey: session.cacheKey, offset: cursor, maxLength: nextMax)
+            }
+            let totalCachedBytes = Int(cursor - reqStart)
+            E2ETraceBuffer.recordPlayerDiag("[E2E] OPENTRACE proxy hit=1 start=\(reqStart) len=\(totalCachedBytes)")
+
+            // 问题 B：需要上游续传时，在发缓存的同时并发向上游发起续传连接（并行预连，不阻塞首字节下发）
+            let tailStart = cursor
+            let needsUpstreamTail = (tailStart <= targetEnd)
+            let prefetchTask: Task<(HTTPURLResponse, AsyncThrowingStream<Data, Error>, URLSessionDataTask, URL)?, Never>? = needsUpstreamTail
+                ? Task.detached(priority: .userInitiated) { [weak self] in
+                    guard let self else { return nil }
+                    return await self.openUpstreamOnce(
+                        session: session,
+                        reqStart: tailStart,
+                        reqEnd: reqEnd,
+                        hasRangeHeader: true
+                    )
+                }
+                : nil
 
             // 响应头声明完整的剩余区间（206 + 完整 Content-Range + 完整 Content-Length）
             let header = "HTTP/1.1 206 Partial Content\r\n"
@@ -456,38 +553,80 @@ final class LocalStreamProxy: @unchecked Sendable {
                 + "Connection: close\r\n\r\n"
 
             guard await sendChunk(Data(header.utf8), on: conn) else {
+                prefetchTask?.cancel()
+                if let prefetched = await prefetchTask?.value {
+                    prefetched.2.cancel()
+                }
                 closeConnection(conn)
                 return
             }
 
-            // 连续发送缓存中已有的所有相邻分块
-            var cursor = reqStart
-            var chunkToSend: Data? = firstChunk
-            while let data = chunkToSend, !data.isEmpty, cursor <= targetEnd {
-                let remaining = targetEnd - cursor + 1
-                let slice = Int64(data.count) > remaining ? data.prefix(Int(remaining)) : data
+            // 立刻把已命中的缓存分块发给 mpv（此时上游连接已在后台并行握手）
+            for slice in cachedChunks {
                 guard await sendChunk(slice, on: conn) else {
+                    prefetchTask?.cancel()
+                    if let prefetched = await prefetchTask?.value {
+                        prefetched.2.cancel()
+                    }
                     closeConnection(conn)
                     return
                 }
-                cursor += Int64(slice.count)
-                if cursor > targetEnd {
-                    break
-                }
-                let nextMax = Int(min(targetEnd - cursor + 1, Int64(2 * 1024 * 1024)))
-                chunkToSend = readFromAnyCache(cacheKey: session.cacheKey, offset: cursor, maxLength: nextMax)
             }
 
             // 若请求已被缓存完整覆盖（如明确范围 bytes=X-Y 或已发到文件尾），直接结束
-            if cursor > targetEnd {
+            if !needsUpstreamTail {
                 closeConnection(conn)
                 return
             }
 
-            // 否则在同一个连接上继续从上游拉取 bytes=cursor-（或 bytes=cursor-targetEnd）拼接转发
+            // 缓存发完立刻接上已并行建立的上游流；若预连失败则回退标准重试流程
+            if let (http, chunkStream, dataTask, currentUpstream) = await prefetchTask?.value {
+                let taskKey = ObjectIdentifier(dataTask)
+                lock.lock()
+                activeUpstreamTasks[taskKey] = dataTask
+                lock.unlock()
+                defer {
+                    lock.lock()
+                    activeUpstreamTasks.removeValue(forKey: taskKey)
+                    lock.unlock()
+                    dataTask.cancel()
+                }
+
+                if http.statusCode == 206 {
+                    let totalLen = PlaybackPrewarmer.parseTotalLength(from: http)
+                    let etag = http.value(forHTTPHeaderField: "ETag")
+                    let lastMod = http.value(forHTTPHeaderField: "Last-Modified")
+                    if let finalURL = http.url {
+                        PlaybackPrewarmer.shared.redirectCache.put(
+                            key: currentUpstream.absoluteString,
+                            entry: PrewarmedRedirectEntry(
+                                finalURL: finalURL,
+                                totalLength: totalLen,
+                                etag: etag,
+                                lastModified: lastMod,
+                                cachedAt: Date()
+                            )
+                        )
+                    }
+                    await forwardChunkStream(
+                        chunkStream,
+                        session: session,
+                        startOffset: tailStart,
+                        totalLength: totalLen,
+                        etag: etag,
+                        lastModified: lastMod,
+                        on: conn
+                    )
+                    closeConnection(conn)
+                    return
+                } else {
+                    dataTask.cancel()
+                }
+            }
+
             await streamFromUpstream(
                 session: session,
-                reqStart: cursor,
+                reqStart: tailStart,
                 reqEnd: reqEnd,
                 hasRangeHeader: true,
                 sendResponseHeaders: false,
@@ -506,6 +645,84 @@ final class LocalStreamProxy: @unchecked Sendable {
             sendResponseHeaders: true,
             on: conn
         )
+    }
+
+    /// 单次发起上游 Range 连接（供缓存命中并发预连使用）。
+    private func openUpstreamOnce(
+        session: SessionConfig,
+        reqStart: Int64,
+        reqEnd: Int64?,
+        hasRangeHeader: Bool
+    ) async -> (HTTPURLResponse, AsyncThrowingStream<Data, Error>, URLSessionDataTask, URL)? {
+        guard !Task.isCancelled else { return nil }
+        let currentUpstream = session.upstreamURL
+        let effectiveURL = PlaybackPrewarmer.shared.redirectCache.get(key: currentUpstream.absoluteString)?.finalURL ?? currentUpstream
+        var req = URLRequest(url: effectiveURL)
+        req.httpMethod = "GET"
+        req.timeoutInterval = session.isGallery ? 6.5 : 15.0
+        if hasRangeHeader {
+            let rangeVal = reqEnd.map { "bytes=\(reqStart)-\($0)" } ?? "bytes=\(reqStart)-"
+            req.setValue(rangeVal, forHTTPHeaderField: "Range")
+        }
+        for (k, v) in session.headers {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        do {
+            let relay = UpstreamChunkRelay()
+            let (http, chunkStream, dataTask) = try await relay.start(request: req, session: upstreamSession)
+            if Task.isCancelled {
+                dataTask.cancel()
+                return nil
+            }
+            return (http, chunkStream, dataTask, currentUpstream)
+        } catch {
+            return nil
+        }
+    }
+
+    private func forwardChunkStream(
+        _ chunkStream: AsyncThrowingStream<Data, Error>,
+        session: SessionConfig,
+        startOffset: Int64,
+        totalLength: Int64?,
+        etag: String?,
+        lastModified: String?,
+        on conn: NWConnection
+    ) async {
+        var writeCursor = startOffset
+        var cacheBuf = Data()
+        cacheBuf.reserveCapacity(1_048_576)
+        var cacheStart = startOffset
+
+        do {
+            for try await chunk in chunkStream {
+                if chunk.isEmpty { continue }
+                let ok = await sendChunk(chunk, on: conn)
+                if !ok {
+                    return
+                }
+                cacheBuf.append(chunk)
+                writeCursor += Int64(chunk.count)
+
+                if cacheBuf.count >= 1_048_576 {
+                    let flushData = cacheBuf
+                    let flushOffset = cacheStart
+                    rangeCache.write(cacheKey: session.cacheKey, offset: flushOffset, data: flushData, totalLength: totalLength, etag: etag, lastModified: lastModified)
+                    extraCacheWrite?(session.cacheKey, flushOffset, flushData, totalLength, etag, lastModified)
+                    cacheStart = writeCursor
+                    cacheBuf.removeAll(keepingCapacity: true)
+                }
+            }
+            if !cacheBuf.isEmpty {
+                rangeCache.write(cacheKey: session.cacheKey, offset: cacheStart, data: cacheBuf, totalLength: totalLength, etag: etag, lastModified: lastModified)
+                extraCacheWrite?(session.cacheKey, cacheStart, cacheBuf, totalLength, etag, lastModified)
+            }
+        } catch {
+            if !cacheBuf.isEmpty {
+                rangeCache.write(cacheKey: session.cacheKey, offset: cacheStart, data: cacheBuf, totalLength: totalLength, etag: etag, lastModified: lastModified)
+                extraCacheWrite?(session.cacheKey, cacheStart, cacheBuf, totalLength, etag, lastModified)
+            }
+        }
     }
 
     private func streamFromUpstream(
