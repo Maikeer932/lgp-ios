@@ -210,7 +210,8 @@ final class E2ESmokeTests: XCTestCase {
         flushPlayerDiagLogs(app)
     }
 
-    private func flushPlayerDiagLogs(_ app: XCUIApplication) {
+    @discardableResult
+    private func flushPlayerDiagLogs(_ app: XCUIApplication) -> [String] {
         let pdiagMain = element(in: app, id: "lg_e2e_pdiag_probe")
         let pdiagPlayer = element(in: app, id: "lg_e2e_player_pdiag_probe")
         var raw = ""
@@ -220,14 +221,17 @@ final class E2ESmokeTests: XCTestCase {
         if raw.isEmpty && pdiagPlayer.exists {
             raw = (pdiagPlayer.value as? String) ?? ""
         }
-        guard !raw.isEmpty else { return }
+        guard !raw.isEmpty else { return [] }
+        var emittedNow: [String] = []
         for sub in raw.split(separator: "\n") {
             let line = String(sub)
             if !line.isEmpty && !emittedPlayerDiagLines.contains(line) {
                 emittedPlayerDiagLines.insert(line)
+                emittedNow.append(line)
                 NSLog("%@", line)
             }
         }
+        return emittedNow
     }
 
     private func readPlayerProbe(_ app: XCUIApplication) -> PlayerProbeSnapshot? {
@@ -904,7 +908,28 @@ final class E2ESmokeTests: XCTestCase {
             let diagAfterExit3s = requireDiagnostics(app, step: "after_exit_3s_\(itemId)_\(seqIdx)")
             NSLog("[E2E] MEM id=%@ footprintMB=%.1f activeMpv=%d", itemId, diagAfterExit3s.footprintMB, diagAfterExit3s.activeMpv)
             memAfterExitMB.append(diagAfterExit3s.footprintMB)
-            flushPlayerDiagLogs(app)
+            let seqDiagLines = flushPlayerDiagLogs(app)
+
+            // S1（Claude 授权）：第 1 部播完切后台 5 秒再回前台后，播第 2 部要求 PROXY 显示 probe=ok 且未触发 fallback
+            if seqIdx == 1 {
+                let hasProxyOk = seqDiagLines.contains { $0.contains("[E2E] PROXY ") && $0.contains("probe=ok") }
+                let hasProxyFallback = seqDiagLines.contains { $0.contains("[E2E] PROXY fallback=direct") }
+                NSLog(
+                    "[E2E] BG_PROXY id=%@ seq=%d probeOk=%d fallback=%d",
+                    itemId, seqIdx + 1, hasProxyOk ? 1 : 0, hasProxyFallback ? 1 : 0
+                )
+                let prevContinue = continueAfterFailure
+                continueAfterFailure = true
+                XCTAssertTrue(
+                    hasProxyOk,
+                    "[E2E] 后台切回前台后播第 2 部未检测到 PROXY probe=ok"
+                )
+                XCTAssertFalse(
+                    hasProxyFallback,
+                    "[E2E] 后台切回前台后播第 2 部触发了 PROXY fallback=direct"
+                )
+                continueAfterFailure = prevContinue
+            }
 
             // 按 E2EThresholds 统一判定（仅 simSpecLimitedItemIds 与手动高码率集合豁免 advanced 判定，其余照常）
             var failReason: String? = nil
@@ -1019,12 +1044,23 @@ final class E2ESmokeTests: XCTestCase {
 
             // 若还有下一部，在同一会话内立即切到下一部详情页，并验证退出后 1.5 秒内能发出新请求（主线程不卡死）
             if seqIdx + 1 < itemIds.count {
+                // S1（Claude 授权）：播完第 1 部后切后台 5 秒再回前台，验证本地中转 listener 无条件重建且第 2 部直通 ok
+                var totalBeforeNext = diagAfterExit3s.total
+                if seqIdx == 0 {
+                    XCUIDevice.shared.press(.home)
+                    sleep(5)
+                    app.activate()
+                    _ = app.wait(for: .runningForeground, timeout: 10)
+                    sleep(1)
+                    let diagAfterBgResume = requireDiagnostics(app, step: "after_bg_resume_\(seqIdx)")
+                    totalBeforeNext = diagAfterBgResume.total
+                    NSLog("[E2E] BG_RESUME afterItem=%@ appState=%lu", itemId, app.state.rawValue)
+                }
                 let nextDetailBtn = app.buttons["lg_e2e_next_detail_button"].firstMatch
                 guard nextDetailBtn.waitForExistence(timeout: 5) else {
                     XCTFail("[E2E] 未找到 lg_e2e_next_detail_button 切换下一部")
                     return
                 }
-                let totalBeforeNext = diagAfterExit3s.total
                 nextDetailBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
                 Thread.sleep(forTimeInterval: E2EThresholds.nextRequestWindowSec)
                 let diagAfterSwitch = requireDiagnostics(app, step: "after_switch_\(seqIdx)")

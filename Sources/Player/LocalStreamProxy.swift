@@ -25,12 +25,21 @@ final class LocalStreamProxy: @unchecked Sendable {
         let onFirstByte: (@Sendable () -> Void)?
     }
 
+    enum ProxyProbeResult: String {
+        case ok
+        case rebuilt
+        case fail
+    }
+
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.liuguang.localstreamproxy", qos: .userInitiated, attributes: .concurrent)
     private let authToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
     private var listener: NWListener?
     private var listenPort: UInt16 = 0
+    private var listenerGeneration: UInt64 = 0
     private var listeningTask: Task<UInt16, Never>?
+    private var consecutiveAutoRebuildCount: Int = 0
+    private var lastAutoRebuildUptime: TimeInterval = 0
     private var sessions: [String: SessionConfig] = [:]
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private var activeUpstreamTasks: [ObjectIdentifier: URLSessionTask] = [:]
@@ -65,7 +74,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         }
     }
 
-    /// 异步确保 127.0.0.1 随机端口监听就绪（绝不在主线程使用 semaphore 阻塞；后台切回若端口被系统收回则自动重建）。
+    /// 异步确保 127.0.0.1 随机端口监听就绪（绝不在主线程使用 semaphore 阻塞）。
     @discardableResult
     func ensureListening() async -> UInt16 {
         lock.lock()
@@ -78,9 +87,34 @@ final class LocalStreamProxy: @unchecked Sendable {
             lock.unlock()
             return await inFlight.value
         }
-        listener?.cancel()
+        let task = startNewListenerLocked()
+        lock.unlock()
+        return await task.value
+    }
+
+    /// S1：无条件 cancel 旧 listener 并新建监听（切回前台、探测失败或 listener failed/waiting 时调用）。
+    @discardableResult
+    func rebuildListener() async -> UInt16 {
+        lock.lock()
+        let task = startNewListenerLocked()
+        lock.unlock()
+        return await task.value
+    }
+
+    /// 必须在持有 `lock` 时调用；先递增 generation 并清理旧 listener，再启动新 NWListener。
+    private func startNewListenerLocked() -> Task<UInt16, Never> {
+        listenerGeneration &+= 1
+        let gen = listenerGeneration
+        let oldListener = listener
         listener = nil
         listenPort = 0
+        listeningTask = nil
+
+        if let oldListener {
+            oldListener.stateUpdateHandler = nil
+            oldListener.newConnectionHandler = nil
+            oldListener.cancel()
+        }
 
         let task = Task<UInt16, Never> { [weak self] in
             guard let self else { return 0 }
@@ -90,7 +124,9 @@ final class LocalStreamProxy: @unchecked Sendable {
 
             guard let newListener = try? NWListener(using: params) else {
                 self.lock.lock()
-                self.listeningTask = nil
+                if self.listenerGeneration == gen {
+                    self.listeningTask = nil
+                }
                 self.lock.unlock()
                 return 0
             }
@@ -109,20 +145,59 @@ final class LocalStreamProxy: @unchecked Sendable {
                 }
 
                 newListener.stateUpdateHandler = { [weak self] state in
+                    guard let self else {
+                        resumeOnce(0)
+                        return
+                    }
                     switch state {
                     case .ready:
                         let p = newListener.port?.rawValue ?? 0
-                        self?.lock.lock()
-                        self?.listenPort = p
-                        self?.lock.unlock()
-                        resumeOnce(p)
-                    case .failed, .cancelled:
-                        self?.lock.lock()
-                        if self?.listener === newListener {
-                            self?.listener = nil
-                            self?.listenPort = 0
+                        self.lock.lock()
+                        let isCurrent = (self.listener === newListener && self.listenerGeneration == gen)
+                        if isCurrent {
+                            self.listenPort = p
+                            self.consecutiveAutoRebuildCount = 0
                         }
-                        self?.lock.unlock()
+                        self.lock.unlock()
+                        resumeOnce(isCurrent ? p : 0)
+                    case .failed, .waiting:
+                        var shouldAutoRebuild = false
+                        var delayNs: UInt64 = 0
+                        self.lock.lock()
+                        if self.listener === newListener && self.listenerGeneration == gen {
+                            self.listener = nil
+                            self.listenPort = 0
+                            let now = ProcessInfo.processInfo.systemUptime
+                            if now - self.lastAutoRebuildUptime > 3.0 {
+                                self.consecutiveAutoRebuildCount = 0
+                            }
+                            self.consecutiveAutoRebuildCount += 1
+                            self.lastAutoRebuildUptime = now
+                            shouldAutoRebuild = true
+                            if self.consecutiveAutoRebuildCount > 5 {
+                                delayNs = 500_000_000
+                            }
+                        }
+                        self.lock.unlock()
+                        resumeOnce(0)
+                        if shouldAutoRebuild {
+                            newListener.stateUpdateHandler = nil
+                            newListener.newConnectionHandler = nil
+                            newListener.cancel()
+                            Task.detached(priority: .userInitiated) { [weak self] in
+                                if delayNs > 0 {
+                                    try? await Task.sleep(nanoseconds: delayNs)
+                                }
+                                _ = await self?.rebuildListener()
+                            }
+                        }
+                    case .cancelled:
+                        self.lock.lock()
+                        if self.listener === newListener {
+                            self.listener = nil
+                            self.listenPort = 0
+                        }
+                        self.lock.unlock()
                         resumeOnce(0)
                     default:
                         break
@@ -134,6 +209,14 @@ final class LocalStreamProxy: @unchecked Sendable {
                 }
 
                 self.lock.lock()
+                if self.listenerGeneration != gen {
+                    self.lock.unlock()
+                    newListener.stateUpdateHandler = nil
+                    newListener.newConnectionHandler = nil
+                    newListener.cancel()
+                    resumeOnce(0)
+                    return
+                }
                 self.listener = newListener
                 self.lock.unlock()
                 newListener.start(queue: self.queue)
@@ -144,14 +227,18 @@ final class LocalStreamProxy: @unchecked Sendable {
             }
 
             self.lock.lock()
-            let finalPort = self.listenPort > 0 ? self.listenPort : resolvedPort
-            self.listeningTask = nil
+            let finalPort: UInt16
+            if self.listenerGeneration == gen {
+                finalPort = self.listenPort > 0 ? self.listenPort : resolvedPort
+                self.listeningTask = nil
+            } else {
+                finalPort = self.listenPort
+            }
             self.lock.unlock()
             return finalPort
         }
         listeningTask = task
-        lock.unlock()
-        return await task.value
+        return task
     }
 
     /// 查询当前 listener 状态与端口（用于每次 loadfile 前自检与 [E2E] PROXY 日志）。
@@ -175,14 +262,71 @@ final class LocalStreamProxy: @unchecked Sendable {
         return (stateStr, curPort)
     }
 
-    /// App 回到前台时异步自检 listener：若非 ready 则在后台自动重建（不阻塞主线程）。
+    /// S1：App 每次回到前台（scenePhase 变为 .active）都无条件 cancel 旧 listener 再新建一个，不信任旧 state。
     func ensureListeningOnForeground() {
-        let status = listenerStatus()
-        if status.state != "ready" || status.port == 0 {
-            Task.detached(priority: .utility) { [weak self] in
-                _ = await self?.ensureListening()
+        Task.detached(priority: .userInitiated) { [weak self] in
+            _ = await self?.rebuildListener()
+        }
+    }
+
+    /// S1：使用 NWConnection 对 127.0.0.1:port 做真实 TCP 连通探测，最多等待 timeoutMs（默认 300ms）。
+    func probeLoopbackPort(_ port: UInt16, timeoutMs: Int = 300) async -> Bool {
+        guard port > 0, let nwPort = NWEndpoint.Port(rawValue: port) else {
+            return false
+        }
+        let conn = NWConnection(host: .ipv4(.loopback), port: nwPort, using: .tcp)
+        return await withCheckedContinuation { cont in
+            let resumeLock = NSLock()
+            var resumed = false
+            let finish: (Bool) -> Void = { ok in
+                resumeLock.lock()
+                let shouldResume = !resumed
+                resumed = true
+                resumeLock.unlock()
+                guard shouldResume else { return }
+                conn.stateUpdateHandler = nil
+                conn.cancel()
+                cont.resume(returning: ok)
+            }
+
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    finish(true)
+                case .failed, .cancelled, .waiting:
+                    // 127.0.0.1 端口未监听时 Network.framework 会立即进入 .waiting(ECONNREFUSED) 或 .failed
+                    finish(false)
+                default:
+                    break
+                }
+            }
+            conn.start(queue: self.queue)
+
+            let boundedMs = max(50, timeoutMs)
+            self.queue.asyncAfter(deadline: .now() + .milliseconds(boundedMs)) {
+                finish(false)
             }
         }
+    }
+
+    /// S1：每次 loadfile 前做真实连通探测；连不上立即重建 listener 再探测一次，仍失败返回 .fail。
+    func ensureReachableListening(probeTimeoutMs: Int = 300) async -> (port: UInt16, probe: ProxyProbeResult, probeMs: Int) {
+        let startUptime = ProcessInfo.processInfo.systemUptime
+        let elapsed: () -> Int = {
+            max(0, Int(((ProcessInfo.processInfo.systemUptime - startUptime) * 1000.0).rounded()))
+        }
+
+        let port1 = await ensureListening()
+        if port1 > 0, await probeLoopbackPort(port1, timeoutMs: probeTimeoutMs) {
+            return (port1, .ok, elapsed())
+        }
+
+        let port2 = await rebuildListener()
+        if port2 > 0, await probeLoopbackPort(port2, timeoutMs: probeTimeoutMs) {
+            return (port2, .rebuilt, elapsed())
+        }
+
+        return (0, .fail, elapsed())
     }
 
     /// 注册一个直放代理会话，返回 `http://127.0.0.1:<port>/stream/<token>/<sessionId>`。
@@ -191,11 +335,17 @@ final class LocalStreamProxy: @unchecked Sendable {
         upstreamURL: URL,
         headers: [String: String],
         isGallery: Bool,
+        preferredPort: UInt16? = nil,
         refreshCallback: (@Sendable () async -> URL?)? = nil,
         onFallbackDirect: (@Sendable () -> Void)? = nil,
         onFirstByte: (@Sendable () -> Void)? = nil
     ) async -> URL? {
-        let port = await ensureListening()
+        let port: UInt16
+        if let preferredPort, preferredPort > 0 {
+            port = preferredPort
+        } else {
+            port = await ensureListening()
+        }
         guard port > 0 else { return nil }
         let sessionId = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         let cfg = SessionConfig(
@@ -530,6 +680,10 @@ final class LocalStreamProxy: @unchecked Sendable {
                 let headerData = acc[..<range.lowerBound]
                 let headerStr = String(data: headerData, encoding: .utf8) ?? ""
                 self.processHttpRequest(headerStr, on: conn)
+                return
+            }
+            if isComplete && acc.isEmpty {
+                self.closeConnection(conn)
                 return
             }
             if isComplete || acc.count > 65_536 {

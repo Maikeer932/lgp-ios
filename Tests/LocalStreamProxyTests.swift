@@ -415,4 +415,33 @@ final class LocalStreamProxyTests: XCTestCase {
         XCTAssertFalse(payload.stack.contains("XYZ"))
         reporter.resetForNewPlayback()
     }
+
+    func testLocalStreamProxyRebuildAndLoopbackProbe() async {
+        let shortDir = makeTempDir("proxy_s1_short")
+        let resumeDir = makeTempDir("proxy_s1_resume")
+        defer {
+            try? FileManager.default.removeItem(at: shortDir)
+            try? FileManager.default.removeItem(at: resumeDir)
+        }
+
+        let proxy = LocalStreamProxy(
+            rangeCache: ShortTermRangeCache(directory: shortDir),
+            resumeCache: ResumeByteCache(directory: resumeDir)
+        )
+        defer { proxy.abortActiveUpstreams() }
+
+        let port1 = await proxy.ensureListening()
+        XCTAssertGreaterThan(port1, 0)
+        let ok1 = await proxy.probeLoopbackPort(port1, timeoutMs: 300)
+        XCTAssertTrue(ok1)
+
+        let port2 = await proxy.rebuildListener()
+        XCTAssertGreaterThan(port2, 0)
+        let ok2 = await proxy.probeLoopbackPort(port2, timeoutMs: 300)
+        XCTAssertTrue(ok2)
+
+        let outcome = await proxy.ensureReachableListening(probeTimeoutMs: 300)
+        XCTAssertEqual(outcome.probe, .ok)
+        XCTAssertEqual(outcome.port, port2)
+    }
 }
