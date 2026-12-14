@@ -113,7 +113,7 @@ struct AnimatedPosterWall: View {
             Color.clear
                 .overlay(alignment: .topLeading) {
                 VStack(spacing: spacing) {
-                    ForEach(0..<4, id: \.self) { rowIdx in
+                    ForEach(0..<6, id: \.self) { rowIdx in
                         let direction: CGFloat = (rowIdx % 2 == 0) ? 1 : -1
                         let speedFactor: CGFloat = 0.85 + CGFloat(rowIdx % 3) * 0.15
                         let shift: CGFloat = motionEnabled ? (driftForward ? 72 : -72) * direction * speedFactor : 0
@@ -168,15 +168,15 @@ struct WelcomeScreen: View {
         ZStack(alignment: .bottomLeading) {
             LgColors.detailDarkMatteBg.ignoresSafeArea()
 
-            AnimatedPosterWall(posterUrls: posterUrls)
+            // 与流光画廊登录页保持一致的动态海报墙透明度与柔和渐暗遮罩
+            AnimatedPosterWall(posterUrls: posterUrls, wallOpacity: 0.65)
                 .ignoresSafeArea()
 
             LinearGradient(
                 stops: [
-                    .init(color: LgColors.detailDarkMatteBg.opacity(0.28), location: 0.0),
-                    .init(color: LgColors.detailDarkMatteBg.opacity(0.72), location: 0.38),
-                    .init(color: LgColors.detailDarkMatteBg, location: 0.64),
-                    .init(color: LgColors.detailDarkMatteBg, location: 1.0),
+                    .init(color: LgColors.detailDarkMatteBg.opacity(0.42), location: 0.0),
+                    .init(color: LgColors.detailDarkMatteBg.opacity(0.76), location: 0.45),
+                    .init(color: LgColors.detailDarkMatteBg.opacity(0.94), location: 1.0),
                 ],
                 startPoint: .top,
                 endPoint: .bottom
