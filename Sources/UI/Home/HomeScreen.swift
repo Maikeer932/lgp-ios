@@ -93,14 +93,18 @@ struct HomeScreenContent: View {
     var onRefreshClick: () -> Void = {}
     var onPullRefresh: (() async -> Void)? = nil
     var onShowcaseClick: (HomeShowcaseItemUi) -> Void = { _ in }
+    var onShowcasePressDown: ((HomeShowcaseItemUi) -> Void)? = nil
+    var onShowcaseLowResDetected: ((String) -> Void)? = nil
     var onShowcaseIndexChanged: ((Int) -> Void)? = nil
     var onAllLibrariesClick: () -> Void = {}
     var onLibraryClick: (HomeLibraryCardUi) -> Void = { _ in }
     var onResumeClick: (HomeResumeCardUi) -> Void = { _ in }
+    var onResumePressDown: ((HomeResumeCardUi) -> Void)? = nil
     var onResumeDelete: ((HomeResumeCardUi) -> Void)? = nil
     var onCategoryAllClick: (HomeCategoryRowUi) -> Void = { _ in }
     var onCategoryRowAppear: ((String) -> Void)? = nil
     var onPosterClick: (HomePosterCardUi) -> Void = { _ in }
+    var onPosterPressDown: ((HomePosterCardUi) -> Void)? = nil
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.lgDecorativeMotionEnabled) private var motionEnabled
@@ -306,7 +310,12 @@ struct HomeScreenContent: View {
                     ZStack {
                         current.placeholderColor
                         if let url = current.imageURL {
-                            LgCachedImage(url: url, contentMode: .fill)
+                            LgCachedImage(url: url, contentMode: .fill) { img in
+                                let pxW = img.cgImage?.width ?? Int(img.size.width * img.scale)
+                                if pxW > 0 && pxW < 700 {
+                                    onShowcaseLowResDetected?(current.id)
+                                }
+                            }
                         }
                     }
                     .id(current.id)
@@ -380,6 +389,11 @@ struct HomeScreenContent: View {
             .onTapGesture {
                 onShowcaseClick(current)
             }
+            .onLongPressGesture(minimumDuration: 0, pressing: { pressing in
+                if pressing {
+                    onShowcasePressDown?(current)
+                }
+            }, perform: {})
             .simultaneousGesture(
                 DragGesture(minimumDistance: 20)
                     .onEnded { value in
@@ -476,7 +490,7 @@ struct HomeScreenContent: View {
                             }
                         }
                         .frame(width: 228)
-                        .lgPressScale { onResumeClick(item) }
+                        .lgPressScale(onPressDown: { onResumePressDown?(item) }) { onResumeClick(item) }
                         .simultaneousGesture(
                             LongPressGesture(minimumDuration: 0.45).onEnded { _ in
                                 if onResumeDelete != nil {
@@ -622,7 +636,7 @@ struct HomeScreenContent: View {
                                 }
                             }
                             .frame(width: cardW)
-                            .lgPressScale { onPosterClick(card) }
+                            .lgPressScale(onPressDown: { onPosterPressDown?(card) }) { onPosterClick(card) }
                         }
                     }
                     .padding(.horizontal, 16)

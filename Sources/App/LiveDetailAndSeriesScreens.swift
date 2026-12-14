@@ -19,8 +19,8 @@ struct LiveDetailScreen: View {
         let code = DetailPolicies.extractCode(from: rawTitle)
         let displayTitle = DetailPolicies.stripLeadingCode(rawTitle, code: code)
 
-        // M2-C：push 动画进行期间优先复用列表卡片 360px 内存缓存图，避免解码大图阻塞动画；动画落定后切 720px 高清图
-        let posterMaxWidth = pushTransitionSettled ? 720 : 360
+        // 问题 E：始终固定使用 720px 高清海报（按下卡片时已预载进内存），进入详情页第一帧直接画出来，绝不先用小图再换大图
+        let posterMaxWidth = 720
         let posterURL: URL? = {
             if let item {
                 return env.apiClient.primaryImageURL(for: item, maxWidth: posterMaxWidth, preferThumb: false)
@@ -30,6 +30,16 @@ struct LiveDetailScreen: View {
             }
             return nil
         }()
+        let cardThumbURL: URL? = {
+            if let item {
+                return env.apiClient.primaryImageURL(for: item, maxWidth: 360, preferThumb: false)
+            }
+            if let preview, let tag = preview.primaryImageTag {
+                return env.apiClient.imageURL(itemId: preview.id, maxWidth: 360, imageType: "Primary", tag: tag)
+            }
+            return nil
+        }()
+        let heroFallbackColor = env.heroFallbackColor(itemId: vm.itemId, thumbURL: cardThumbURL)
 
         // M2-C：push 动画期间延迟动态取色，动画结束后再计算氛围光晕
         let ambientSampleURL: URL? = {
@@ -137,6 +147,7 @@ struct LiveDetailScreen: View {
                 infoTable: pushTransitionSettled ? infoTable : DetailInfoTableUi(),
                 posterURL: posterURL,
                 ambientSampleURL: ambientSampleURL,
+                heroFallbackColor: heroFallbackColor,
                 posterAspectRatio: aspectRatio,
                 containerWidth: containerWidth,
                 onBack: {

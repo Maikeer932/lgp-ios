@@ -448,6 +448,7 @@ struct LgDetailExtendedPosterBackdrop: View {
     var scrollOffsetY: CGFloat = 0
     var rawScrollMinY: CGFloat = 0
     var scrollCallbackCount: Int = 0
+    var fallbackColor: Color = LgColors.defaultHeroPlaceholder
 
     private var extendedHeight: CGFloat {
         DetailLayoutPolicy.extendedPosterHeight(heroHeight: heroHeight, isLandscapeCover: isLandscapeCover)
@@ -456,32 +457,33 @@ struct LgDetailExtendedPosterBackdrop: View {
     var body: some View {
         let clampedTranslation = -min(max(scrollOffsetY, 0), extendedHeight)
         ZStack(alignment: .top) {
-            if let posterURL {
-                Color.clear
-                    .frame(width: width, height: extendedHeight)
-                    .overlay {
+            // 问题 E：海报尚未就绪时显示卡片主色而非黑色；海报命中内存缓存则在第一帧直接渲染、无淡入
+            fallbackColor
+                .frame(width: width, height: extendedHeight)
+                .overlay {
+                    if let posterURL {
                         LgCachedImage(url: posterURL, contentMode: .fill, alignment: .top)
                     }
-                    .clipped()
-                    .mask {
-                        LinearGradient(
-                            stops: isLandscapeCover ? [
-                                .init(color: .black, location: 0.00),
-                                .init(color: .black, location: 0.66),
-                                .init(color: .black.opacity(0.42), location: 0.86),
-                                .init(color: .clear, location: 1.00),
-                            ] : [
-                                .init(color: .black, location: 0.00),
-                                .init(color: .black, location: 0.48),
-                                .init(color: .black.opacity(0.50), location: 0.72),
-                                .init(color: .black.opacity(0.14), location: 0.88),
-                                .init(color: .clear, location: 1.00),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    }
-            }
+                }
+                .clipped()
+                .mask {
+                    LinearGradient(
+                        stops: isLandscapeCover ? [
+                            .init(color: .black, location: 0.00),
+                            .init(color: .black, location: 0.66),
+                            .init(color: .black.opacity(0.42), location: 0.86),
+                            .init(color: .clear, location: 1.00),
+                        ] : [
+                            .init(color: .black, location: 0.00),
+                            .init(color: .black, location: 0.48),
+                            .init(color: .black.opacity(0.50), location: 0.72),
+                            .init(color: .black.opacity(0.14), location: 0.88),
+                            .init(color: .clear, location: 1.00),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
 
             // 顶部状态栏轻暗角保护
             LinearGradient(

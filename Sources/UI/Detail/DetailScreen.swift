@@ -139,6 +139,7 @@ struct DetailScreenContent: View {
     var infoTable: DetailInfoTableUi = DetailInfoTableUi()
     var posterURL: URL? = nil
     var ambientSampleURL: URL? = nil
+    var heroFallbackColor: Color = LgColors.defaultHeroPlaceholder
     var posterAspectRatio: Double? = nil
     var containerWidth: CGFloat = 393
     var initialScrollAnchor: String? = nil
@@ -183,17 +184,16 @@ struct DetailScreenContent: View {
         ZStack(alignment: .top) {
             LgDetailDynamicAmbientBackground(sampleURL: ambientSampleURL ?? posterURL)
 
-            if posterURL != nil {
-                LgDetailExtendedPosterBackdrop(
-                    posterURL: posterURL,
-                    heroHeight: heroHeight,
-                    isLandscapeCover: isLandscapeHero,
-                    width: pageWidth,
-                    scrollOffsetY: scrollOffsetY,
-                    rawScrollMinY: lastRawScrollMinY,
-                    scrollCallbackCount: scrollPrefCallbackCount
-                )
-            }
+            LgDetailExtendedPosterBackdrop(
+                posterURL: posterURL,
+                heroHeight: heroHeight,
+                isLandscapeCover: isLandscapeHero,
+                width: pageWidth,
+                scrollOffsetY: scrollOffsetY,
+                rawScrollMinY: lastRawScrollMinY,
+                scrollCallbackCount: scrollPrefCallbackCount,
+                fallbackColor: heroFallbackColor
+            )
 
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: false) {

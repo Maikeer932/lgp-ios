@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 /// 全局应用环境（SessionStore + EmbyApiClient + HomeCacheStore + 全局 Banner + 导航状态）。
 @MainActor
@@ -156,15 +157,124 @@ final class AppEnvironment: ObservableObject {
         activeServerVersion += 1
     }
 
+    private var pendingNavTask: Task<Void, Never>? = nil
+    private var pendingNavItemId: String? = nil
+
+    /// 详情页固定使用的高清海报 URL（按下预载与详情页渲染共用完全一致的 URL）。
+    func detailHeroURL(for item: EmbyItem) -> URL? {
+        apiClient.primaryImageURL(for: item, maxWidth: 720, preferThumb: false)
+    }
+
+    /// 手指按下卡片时立即预下载并解码详情页高清海报进内存（只下载按下的那一张）。
+    func prewarmDetailHero(for item: EmbyItem) {
+        guard let url = detailHeroURL(for: item) else { return }
+        if LgImageCache.shared.cachedImage(for: url) != nil { return }
+        Task.detached(priority: .userInitiated) {
+            _ = await LgImageCache.shared.loadImage(from: url)
+        }
+    }
+
+    /// 同步从内存中的卡片缩略图提取柔和深色主色（超时未拿到高清海报时的底色，绝不用纯黑）。
+    func heroFallbackColor(itemId: String, thumbURL: URL?) -> Color {
+        if let thumbURL, let img = LgImageCache.shared.cachedImage(for: thumbURL),
+           let extracted = Self.extractCardDominantColor(from: img) {
+            return extracted
+        }
+        return LgColors.placeholderTone(forKey: itemId)
+    }
+
+    private static func extractCardDominantColor(from image: UIImage) -> Color? {
+        guard let cg = image.cgImage else { return nil }
+        let width = 8
+        let height = 8
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .low
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var rSum: Double = 0
+        var gSum: Double = 0
+        var bSum: Double = 0
+        let count = Double(width * height)
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            rSum += Double(pixels[i]) / 255.0
+            gSum += Double(pixels[i + 1]) / 255.0
+            bSum += Double(pixels[i + 2]) / 255.0
+        }
+        // 压暗但保留色相，确保不是纯黑且白字清晰可读
+        let r = min(max((rSum / count) * 0.42, 0.08), 0.36)
+        let g = min(max((gSum / count) * 0.42, 0.08), 0.36)
+        let b = min(max((bSum / count) * 0.42, 0.10), 0.40)
+        return Color(red: r, green: g, blue: b)
+    }
+
     func navigateToItem(_ item: EmbyItem) {
         let preview = EmbyItemPreview(item: item)
-        switch ItemNavigator.route(item) {
+        let route = ItemNavigator.route(item)
+        let targetRoute: AppRoute
+        switch route {
         case let .detail(itemId):
-            navPath.append(.detail(itemId: itemId, preview: preview))
+            targetRoute = .detail(itemId: itemId, preview: preview)
         case let .series(seriesId, _):
-            navPath.append(.series(seriesId: seriesId, preview: preview))
+            targetRoute = .series(seriesId: seriesId, preview: preview)
         case let .listView(parentId, title, listMode):
             navPath.append(.category(viewId: parentId, title: title, listMode: listMode, initialLandscape: false))
+            return
+        }
+
+        guard let heroURL = detailHeroURL(for: item) else {
+            let line = "[E2E] DETAILPUSH id=\(item.id) heroReady=0 waitMs=0"
+            E2ETraceBuffer.recordPlayerDiag(line)
+            NSLog("%@", line)
+            navPath.append(targetRoute)
+            return
+        }
+
+        // 海报已在内存：立刻 push（0ms 等待）
+        if LgImageCache.shared.cachedImage(for: heroURL) != nil {
+            let line = "[E2E] DETAILPUSH id=\(item.id) heroReady=1 waitMs=0"
+            E2ETraceBuffer.recordPlayerDiag(line)
+            NSLog("%@", line)
+            navPath.append(targetRoute)
+            return
+        }
+
+        // 海报尚未在内存：最多等 350ms，等到了或超时都立刻 push
+        if pendingNavItemId == item.id { return }
+        pendingNavTask?.cancel()
+        pendingNavItemId = item.id
+        let startUptime = ProcessInfo.processInfo.systemUptime
+        let itemId = item.id
+        pendingNavTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let ready: Bool = await withTaskGroup(of: Bool.self) { group in
+                group.addTask {
+                    let img = await LgImageCache.shared.loadImage(from: heroURL)
+                    return img != nil
+                }
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    return false
+                }
+                let first = await group.next() ?? false
+                group.cancelAll()
+                return first || (LgImageCache.shared.cachedImage(for: heroURL) != nil)
+            }
+            guard !Task.isCancelled else { return }
+            let waitMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - startUptime) * 1000.0).rounded()))
+            let line = "[E2E] DETAILPUSH id=\(itemId) heroReady=\(ready ? 1 : 0) waitMs=\(waitMs)"
+            E2ETraceBuffer.recordPlayerDiag(line)
+            NSLog("%@", line)
+            self.pendingNavItemId = nil
+            self.pendingNavTask = nil
+            self.navPath.append(targetRoute)
         }
     }
 
@@ -339,6 +449,9 @@ final class HomeViewModel: ObservableObject {
 
     private var loadedServerId: String = ""
     private var inFlightEnsure: Bool = false
+    private var showcaseReserveItems: [EmbyItem] = []
+    private var showcaseReserveBadges: [String: String] = [:]
+    private var rejectedShowcaseIds: Set<String> = []
 
     init(apiClient: EmbyApiClient, sessionStore: SessionStore, homeLoader: HomeLoader, cacheStore: HomeCacheStore) {
         self.apiClient = apiClient
@@ -353,6 +466,9 @@ final class HomeViewModel: ObservableObject {
         rowsByViewId = [:]
         showcaseItems = []
         showcaseBadges = [:]
+        showcaseReserveItems = []
+        showcaseReserveBadges = [:]
+        rejectedShowcaseIds = []
         loadingRowIds = []
         movieCount = 0
         seriesCount = 0
@@ -414,6 +530,9 @@ final class HomeViewModel: ObservableObject {
             // 将展台与分类行一次性发布，避免 showcaseItems 为空时 LazyVStack 把屏外分类行提前压进首屏触发多余 Latest 请求
             self.showcaseItems = showcase.items
             self.showcaseBadges = showcase.badges
+            self.showcaseReserveItems = showcase.reserveItems
+            self.showcaseReserveBadges = showcase.reserveBadges
+            self.rejectedShowcaseIds = []
             self.views = visible.views
             self.resumeItems = visible.resume
             for (k, v) in visible.rows {
@@ -464,6 +583,9 @@ final class HomeViewModel: ObservableObject {
 
             self.showcaseItems = showcase.items
             self.showcaseBadges = showcase.badges
+            self.showcaseReserveItems = showcase.reserveItems
+            self.showcaseReserveBadges = showcase.reserveBadges
+            self.rejectedShowcaseIds = []
             self.views = visible.views
             self.resumeItems = visible.resume
             for (k, v) in visible.rows {
@@ -493,9 +615,9 @@ final class HomeViewModel: ObservableObject {
         }
     }
 
-    private func loadShowcase(userId: String, views: [EmbyItem], isGallery: Bool) async -> (items: [EmbyItem], badges: [String: String]) {
+    private func loadShowcase(userId: String, views: [EmbyItem], isGallery: Bool) async -> (items: [EmbyItem], badges: [String: String], reserveItems: [EmbyItem], reserveBadges: [String: String]) {
         let targetViews = HomeShowcasePolicy.pickShowcaseTargetViews(views: views, isGallery: isGallery)
-        guard !targetViews.isEmpty else { return ([], [:]) }
+        guard !targetViews.isEmpty else { return ([], [:], [], [:]) }
 
         var candidateItems: [EmbyItem] = []
         var badgeById: [String: String] = [:]
@@ -514,7 +636,7 @@ final class HomeViewModel: ObservableObject {
                                 }
                             }
                         }
-                        if candidateItems.count >= 12 { break outerWives }
+                        if candidateItems.count >= 18 { break outerWives }
                     }
                 }
             }
@@ -532,28 +654,75 @@ final class HomeViewModel: ObservableObject {
                         }
                     }
                 }
-                if candidateItems.count >= 12 { break }
+                if candidateItems.count >= 18 { break }
             }
         }
 
-        let picked = Array(candidateItems.shuffled().prefix(12))
+        let shuffled = candidateItems.shuffled()
+        let picked = Array(shuffled.prefix(12))
+        let reserve = Array(shuffled.dropFirst(12))
         var finalBadges: [String: String] = [:]
         for item in picked {
             if let b = badgeById[item.id] {
                 finalBadges[item.id] = b
             }
         }
+        var reserveBadges: [String: String] = [:]
+        for item in reserve {
+            if let b = badgeById[item.id] {
+                reserveBadges[item.id] = b
+            }
+        }
 
-        // 提前预加载前 2 张高清轮播封面
+        // 提前预加载前 2 张高清轮播封面，解码后像素宽 < 700 则剔除并用候选补位（不新增请求）
         for item in picked.prefix(2) {
             if let url = apiClient.primaryHdImageURL(for: item) {
-                Task.detached(priority: .utility) {
-                    _ = await LgImageCache.shared.loadImage(from: url)
+                let itemId = item.id
+                Task.detached(priority: .utility) { [weak self] in
+                    if let img = await LgImageCache.shared.loadImage(from: url) {
+                        let pxW = img.cgImage?.width ?? Int(img.size.width * img.scale)
+                        if pxW > 0 && pxW < 700 {
+                            await self?.rejectLowResShowcaseItem(id: itemId)
+                        }
+                    }
                 }
             }
         }
 
-        return (picked, finalBadges)
+        return (picked, finalBadges, reserve, reserveBadges)
+    }
+
+    /// 问题 D：轮播图解码后像素宽 < 700 时从轮播剔除，并用本地候选池下一条补上（零新增网络请求）。
+    func rejectLowResShowcaseItem(id: String) {
+        guard !rejectedShowcaseIds.contains(id) else { return }
+        rejectedShowcaseIds.insert(id)
+        guard let idx = showcaseItems.firstIndex(where: { $0.id == id }) else { return }
+        showcaseItems.remove(at: idx)
+        showcaseBadges.removeValue(forKey: id)
+
+        let existingIds = Set(showcaseItems.map(\.id))
+        while !showcaseReserveItems.isEmpty {
+            let next = showcaseReserveItems.removeFirst()
+            if rejectedShowcaseIds.contains(next.id) || existingIds.contains(next.id) {
+                continue
+            }
+            showcaseItems.append(next)
+            if let b = showcaseReserveBadges[next.id] {
+                showcaseBadges[next.id] = b
+            }
+            if let url = apiClient.primaryHdImageURL(for: next) {
+                let nextId = next.id
+                Task.detached(priority: .utility) { [weak self] in
+                    if let img = await LgImageCache.shared.loadImage(from: url) {
+                        let pxW = img.cgImage?.width ?? Int(img.size.width * img.scale)
+                        if pxW > 0 && pxW < 700 {
+                            await self?.rejectLowResShowcaseItem(id: nextId)
+                        }
+                    }
+                }
+            }
+            break
+        }
     }
 
     func loadCategoryRowIfNeeded(view: EmbyItem) async {

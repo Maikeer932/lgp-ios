@@ -25,6 +25,7 @@ struct CategoryScreen: View {
     var onSelectSort: (CategorySortOption, Bool) -> Void = { _, _ in }
     var onToggleFavorite: () -> Void = {}
     var onItemClick: (CategoryPosterCardUi) -> Void = { _ in }
+    var onItemPressDown: ((CategoryPosterCardUi) -> Void)? = nil
     var onItemAppear: ((CategoryPosterCardUi) -> Void)? = nil
     var onPullRefresh: (() async -> Void)? = nil
 
@@ -147,7 +148,7 @@ struct CategoryScreen: View {
                                             .lineLimit(1)
                                     }
                                 }
-                                .lgPressScale { onItemClick(item) }
+                                .lgPressScale(onPressDown: { onItemPressDown?(item) }) { onItemClick(item) }
                                 .accessibilityIdentifier("category_item_\(item.id)")
                                 .onAppear {
                                     onItemAppear?(item)

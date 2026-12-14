@@ -131,6 +131,16 @@ struct LiveHomeScreen: View {
                             env.navPath.append(.detail(itemId: entry.id, preview: nil))
                         }
                     },
+                    onShowcasePressDown: { entry in
+                        guard !entry.isPerson else { return }
+                        if let item = vm.showcaseItems.first(where: { $0.id == entry.id })
+                            ?? vm.rowsByViewId.values.flatMap({ $0 }).first(where: { $0.id == entry.id }) {
+                            env.prewarmDetailHero(for: item)
+                        }
+                    },
+                    onShowcaseLowResDetected: { id in
+                        vm.rejectLowResShowcaseItem(id: id)
+                    },
                     onShowcaseIndexChanged: { idx in
                         currentShowcaseIndex = idx
                     },
@@ -146,6 +156,11 @@ struct LiveHomeScreen: View {
                             env.navigateToItem(item)
                         } else {
                             env.navPath.append(.detail(itemId: card.id, preview: nil))
+                        }
+                    },
+                    onResumePressDown: { card in
+                        if let item = vm.resumeItems.first(where: { $0.id == card.id }) {
+                            env.prewarmDetailHero(for: item)
                         }
                     },
                     onResumeDelete: { card in
@@ -169,6 +184,11 @@ struct LiveHomeScreen: View {
                             env.navigateToItem(item)
                         } else {
                             env.navPath.append(.detail(itemId: card.id, preview: nil))
+                        }
+                    },
+                    onPosterPressDown: { card in
+                        if let item = vm.rowsByViewId.values.flatMap({ $0 }).first(where: { $0.id == card.id }) {
+                            env.prewarmDetailHero(for: item)
                         }
                     }
                 )
@@ -339,6 +359,11 @@ struct LiveCategoryScreen: View {
             onItemClick: { card in
                 if let item = vm.items.first(where: { $0.id == card.id }) {
                     env.navigateToItem(item)
+                }
+            },
+            onItemPressDown: { card in
+                if let item = vm.items.first(where: { $0.id == card.id }) {
+                    env.prewarmDetailHero(for: item)
                 }
             },
             onItemAppear: { card in

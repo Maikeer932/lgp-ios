@@ -115,7 +115,7 @@ struct PlayerCoreScreen: View {
                                 }
                             }
                         Spacer()
-                        if !controller.audioTracks.isEmpty || !controller.subtitleTracks.isEmpty {
+                        if !controller.subtitleTracks.isEmpty {
                             LgLiquidGlassIconButton(
                                 systemName: "captions.bubble",
                                 size: 40,
@@ -178,41 +178,16 @@ struct PlayerCoreScreen: View {
                 .transition(.opacity)
             }
 
-            // M2-E：音轨与字幕切换弹层（直接调用 controller.selectAudioTrack / selectSubtitleTrack）
+            // 问题 F：只保留字幕切换弹层（去掉音轨区）
             LgBottomSheet(
                 isPresented: $showTrackSheet,
-                title: "音轨与字幕",
+                title: "字幕",
                 fitContent: true,
                 maxHeightRatio: 0.78
             ) {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 14) {
-                        if !controller.audioTracks.isEmpty {
-                            Text("音轨")
-                                .lgTextStyle(LgType.footnote.withWeight(.semibold))
-                                .foregroundColor(LgColors.label2)
-                                .padding(.horizontal, 16)
-                            LgGroupedSection {
-                                ForEach(Array(controller.audioTracks.enumerated()), id: \.element.id) { idx, track in
-                                    LgGroupedRow(
-                                        title: track.displayLabel(),
-                                        leadingSystemImage: track.isSelected ? "checkmark.circle.fill" : "speaker.wave.2",
-                                        showDivider: idx < controller.audioTracks.count - 1,
-                                        onClick: {
-                                            controller.selectAudioTrack(id: track.id)
-                                            showTrackSheet = false
-                                        }
-                                    )
-                                }
-                            }
-                            .padding(.horizontal, 16)
-                        }
-
                         if !controller.subtitleTracks.isEmpty {
-                            Text("字幕")
-                                .lgTextStyle(LgType.footnote.withWeight(.semibold))
-                                .foregroundColor(LgColors.label2)
-                                .padding(.horizontal, 16)
                             LgGroupedSection {
                                 LgGroupedRow(
                                     title: "关闭字幕",

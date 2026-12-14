@@ -5,6 +5,7 @@ struct LgPressScaleButtonStyle: ButtonStyle {
     var enabled: Bool = true
     var pressedScale: CGFloat = 0.96
     var pressedAlpha: Double = 0.92
+    var onPressDown: (() -> Void)? = nil
 
     @Environment(\.lgDecorativeMotionEnabled) private var motionEnabled
 
@@ -14,6 +15,11 @@ struct LgPressScaleButtonStyle: ButtonStyle {
             .scaleEffect(pressed ? pressedScale : 1.0)
             .opacity(pressed ? pressedAlpha : 1.0)
             .animation(motionEnabled ? LgMotion.springSnappy : LgMotion.fadeFast, value: pressed)
+            .onChange(of: pressed) { isNowPressed in
+                if isNowPressed {
+                    onPressDown?()
+                }
+            }
     }
 }
 
@@ -22,12 +28,20 @@ extension View {
         enabled: Bool = true,
         pressedScale: CGFloat = 0.96,
         pressedAlpha: Double = 0.92,
+        onPressDown: (() -> Void)? = nil,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             self
         }
-        .buttonStyle(LgPressScaleButtonStyle(enabled: enabled, pressedScale: pressedScale, pressedAlpha: pressedAlpha))
+        .buttonStyle(
+            LgPressScaleButtonStyle(
+                enabled: enabled,
+                pressedScale: pressedScale,
+                pressedAlpha: pressedAlpha,
+                onPressDown: onPressDown
+            )
+        )
     }
 }
 
