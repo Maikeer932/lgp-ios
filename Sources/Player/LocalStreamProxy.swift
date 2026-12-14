@@ -47,7 +47,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 15.0
         cfg.timeoutIntervalForResource = 0
-        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.httpMaximumConnectionsPerHost = 12
         return URLSession(configuration: cfg)
     }()
 
@@ -257,38 +257,12 @@ final class LocalStreamProxy: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// P0/P1：同一会话收到新 GET 请求时，立即取消该会话之前的全部旧上游任务、旧背压转发器与旧连接（保留当前新连接）。
-    private func cancelSessionPreviousRequests(sessionId: String, keeping currentConn: NWConnection) {
-        let keepKey = ObjectIdentifier(currentConn)
+    /// P2：统计当前被背压挂起（suspended）的上游转发任务数，供 PROXYREQ 诊断使用。
+    private func suspendedRelayCount() -> Int {
         lock.lock()
-        let oldTasks = Array((sessionActiveTasks[sessionId] ?? [:]).values)
-        sessionActiveTasks[sessionId] = [:]
-        for t in oldTasks {
-            activeUpstreamTasks.removeValue(forKey: ObjectIdentifier(t))
-        }
-        let oldRelays = Array((sessionActiveRelays[sessionId] ?? [:]).values)
-        sessionActiveRelays[sessionId] = [:]
-        let oldConnsMap = sessionActiveConns[sessionId] ?? [:]
-        var connsToCancel: [NWConnection] = []
-        var keptMap: [ObjectIdentifier: NWConnection] = [:]
-        for (k, c) in oldConnsMap {
-            if k == keepKey {
-                keptMap[k] = c
-            } else {
-                connsToCancel.append(c)
-                activeConnections.removeValue(forKey: k)
-                connActiveRelays.removeValue(forKey: k)
-            }
-        }
-        keptMap[keepKey] = currentConn
-        sessionActiveConns[sessionId] = keptMap
-        let oldPrefetch = sessionPrefetchTasks.removeValue(forKey: sessionId)
+        let relays = Array(connActiveRelays.values)
         lock.unlock()
-
-        oldPrefetch?.cancel()
-        for r in oldRelays { r.cancelActiveTask() }
-        for t in oldTasks { t.cancel() }
-        for c in connsToCancel { c.cancel() }
+        return relays.reduce(0) { $0 + ($1.isCurrentlySuspended ? 1 : 0) }
     }
 
     private func bindRelay(_ relay: UpstreamChunkRelay, task: URLSessionTask, sessionId: String, conn: NWConnection) {
@@ -639,9 +613,7 @@ final class LocalStreamProxy: @unchecked Sendable {
     }
 
     private func handleGet(session: SessionConfig, rangeHeader: String?, on conn: NWConnection) async {
-        // P1：同一会话新 GET 请求到达时，立即取消该会话之前的全部旧上游任务与旧连接，绝不排队等待旧流
-        cancelSessionPreviousRequests(sessionId: session.sessionId, keeping: conn)
-
+        // P2：不因新 GET 到达而取消同会话旧流（mpv 缓存层会并行开多连接）；仅在客户端断连或退出播放器时取消上游任务
         let reqStartTime = ProcessInfo.processInfo.systemUptime
         let sessShort = String(session.sessionId.prefix(6))
         let parsedRange = Self.parseByteRange(rangeHeader)
@@ -706,14 +678,16 @@ final class LocalStreamProxy: @unchecked Sendable {
             let needsUpstreamTail = (tailStart <= targetEnd)
             let tailStartTime = ProcessInfo.processInfo.systemUptime
             let tailLaunchDeltaMs = max(0, Int(((tailStartTime - reqStartTime) * 1000.0).rounded()))
-            let prefetchTask: Task<(HTTPURLResponse, UpstreamChunkRelay, URLSessionDataTask, URL)?, Never>? = needsUpstreamTail
+            let tailSuspendedSnap = suspendedRelayCount()
+            let prefetchTask: Task<(HTTPURLResponse, UpstreamChunkRelay, URLSessionDataTask, URL, Int)?, Never>? = needsUpstreamTail
                 ? Task.detached(priority: .high) { [weak self] in
                     guard let self else { return nil }
                     return await self.openUpstreamOnce(
                         session: session,
                         reqStart: tailStart,
                         reqEnd: reqEnd,
-                        hasRangeHeader: true
+                        hasRangeHeader: true,
+                        enqueuedAt: tailStartTime
                     )
                 }
                 : nil
@@ -773,7 +747,7 @@ final class LocalStreamProxy: @unchecked Sendable {
 
             // 缓存发完立刻接上已并行建立的上游流；若预连失败则回退标准重试流程
             let tailRangeLabel = reqEnd.map { "bytes=\(tailStart)-\($0)" } ?? "bytes=\(tailStart)-"
-            if let (http, relay, dataTask, currentUpstream) = await prefetchTask?.value {
+            if let (http, relay, dataTask, currentUpstream, tailQueuedMs) = await prefetchTask?.value {
                 bindRelay(relay, task: dataTask, sessionId: session.sessionId, conn: conn)
                 defer {
                     unbindRelay(relay, task: dataTask, sessionId: session.sessionId, conn: conn)
@@ -806,8 +780,8 @@ final class LocalStreamProxy: @unchecked Sendable {
                         lastModified: lastMod,
                         on: conn
                     )
-                    E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=cache upStatus=206 sentBytes=\(sentFromCache + tailSent) firstByteMs=\(firstByteMs)")
-                    E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(tailRangeLabel) src=upstream upStatus=206 sentBytes=\(tailSent) firstByteMs=\(tailFirstMs) launchDeltaMs=\(tailLaunchDeltaMs)")
+                    E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=cache upStatus=206 sentBytes=\(sentFromCache + tailSent) firstByteMs=\(firstByteMs) queuedMs=0 suspendedTasks=\(tailSuspendedSnap)")
+                    E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(tailRangeLabel) src=upstream upStatus=206 sentBytes=\(tailSent) firstByteMs=\(tailFirstMs) launchDeltaMs=\(tailLaunchDeltaMs) queuedMs=\(tailQueuedMs) suspendedTasks=\(tailSuspendedSnap)")
                     closeConnection(conn)
                     return
                 } else {
@@ -849,8 +823,9 @@ final class LocalStreamProxy: @unchecked Sendable {
         session: SessionConfig,
         reqStart: Int64,
         reqEnd: Int64?,
-        hasRangeHeader: Bool
-    ) async -> (HTTPURLResponse, UpstreamChunkRelay, URLSessionDataTask, URL)? {
+        hasRangeHeader: Bool,
+        enqueuedAt: TimeInterval
+    ) async -> (HTTPURLResponse, UpstreamChunkRelay, URLSessionDataTask, URL, Int)? {
         guard !Task.isCancelled else { return nil }
         let currentUpstream = session.upstreamURL
         let effectiveURL = PlaybackPrewarmer.shared.redirectCache.get(key: currentUpstream.absoluteString)?.finalURL ?? currentUpstream
@@ -868,13 +843,14 @@ final class LocalStreamProxy: @unchecked Sendable {
         let relay = UpstreamChunkRelay(onBytesRead: { [weak self] n in
             self?.addUpstreamBytes(n, itemId: itemId)
         })
+        let queuedMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - enqueuedAt) * 1000.0).rounded()))
         do {
             let (http, dataTask) = try await relay.start(request: req, session: upstreamSession)
             if Task.isCancelled {
                 relay.cancelActiveTask()
                 return nil
             }
-            return (http, relay, dataTask, currentUpstream)
+            return (http, relay, dataTask, currentUpstream, queuedMs)
         } catch {
             relay.cancelActiveTask()
             return nil
@@ -966,6 +942,8 @@ final class LocalStreamProxy: @unchecked Sendable {
             let relay = UpstreamChunkRelay(onBytesRead: { [weak self] n in
                 self?.addUpstreamBytes(n, itemId: itemId)
             })
+            let queuedMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - reqStartTime) * 1000.0).rounded()))
+            let suspendedSnap = suspendedRelayCount()
             do {
                 // 3 秒首字节超时竞速（防止上游挂起卡死 mpv 拖动）
                 let started: (HTTPURLResponse, URLSessionDataTask)? = await withTaskGroup(of: (HTTPURLResponse, URLSessionDataTask)?.self) { group in
@@ -984,7 +962,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                 guard let (http, dataTask) = started else {
                     relay.cancelActiveTask()
                     let elapsedMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - reqStartTime) * 1000.0).rounded()))
-                    E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=wait timeout upStatus=0 sentBytes=0 firstByteMs=\(elapsedMs)")
+                    E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=wait timeout upStatus=0 sentBytes=0 firstByteMs=\(elapsedMs) queuedMs=\(queuedMs) suspendedTasks=\(suspendedSnap)")
                     recordFirstByteTimeout(session: session)
                     closeConnection(conn)
                     return
@@ -1097,7 +1075,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                     let ok = await sendChunk(chunk, on: conn)
                     if !ok {
                         relay.cancelActiveTask()
-                        E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=upstream upStatus=\(http.statusCode) sentBytes=\(sentBytes) firstByteMs=\(firstByteMs)")
+                        E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=upstream upStatus=\(http.statusCode) sentBytes=\(sentBytes) firstByteMs=\(firstByteMs) queuedMs=\(queuedMs) suspendedTasks=\(suspendedSnap)")
                         closeConnection(conn)
                         return
                     }
@@ -1123,7 +1101,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                     rangeCache.write(cacheKey: session.cacheKey, offset: cacheStart, data: cacheBuf, totalLength: totalLen, etag: etag, lastModified: lastMod)
                     extraCacheWrite?(session.cacheKey, cacheStart, cacheBuf, totalLen, etag, lastMod)
                 }
-                E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=upstream upStatus=\(http.statusCode) sentBytes=\(sentBytes) firstByteMs=\(firstByteMs)")
+                E2ETraceBuffer.recordPlayerDiag("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=upstream upStatus=\(http.statusCode) sentBytes=\(sentBytes) firstByteMs=\(firstByteMs) queuedMs=\(queuedMs) suspendedTasks=\(suspendedSnap)")
                 closeConnection(conn)
                 return
             } catch {
@@ -1190,11 +1168,18 @@ private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unche
     private var bufferQueue: [Data] = []
     private var bufferedBytes: Int = 0
     private var isSuspended: Bool = false
+    private var suspendTimeoutItem: DispatchWorkItem? = nil
     private var completed: Bool = false
     private var completionError: Error? = nil
     private var cancelled: Bool = false
     private var task: URLSessionDataTask?
     private var delegateSession: URLSession?
+
+    var isCurrentlySuspended: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isSuspended && !cancelled && !completed
+    }
 
     init(onBytesRead: (@Sendable (Int64) -> Void)? = nil) {
         self.onBytesRead = onBytesRead
@@ -1209,6 +1194,8 @@ private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unche
         bufferedBytes = 0
         let wasSuspended = isSuspended
         isSuspended = false
+        let timeoutItem = suspendTimeoutItem
+        suspendTimeoutItem = nil
         let t = task
         let s = delegateSession
         let respCont = responseContinuation
@@ -1217,6 +1204,7 @@ private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unche
         waitingConsumer = nil
         lock.unlock()
 
+        timeoutItem?.cancel()
         if wasSuspended {
             t?.resume()
         }
@@ -1264,11 +1252,15 @@ private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unche
                 let chunk = bufferQueue.removeFirst()
                 bufferedBytes = max(0, bufferedBytes - chunk.count)
                 var taskToResume: URLSessionDataTask? = nil
+                var timeoutToCancel: DispatchWorkItem? = nil
                 if isSuspended && bufferedBytes <= Self.lowWaterBytes && !cancelled && !completed {
                     isSuspended = false
                     taskToResume = task
+                    timeoutToCancel = suspendTimeoutItem
+                    suspendTimeoutItem = nil
                 }
                 lock.unlock()
+                timeoutToCancel?.cancel()
                 taskToResume?.resume()
                 cont.resume(returning: chunk)
                 return
@@ -1341,20 +1333,36 @@ private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unche
         bufferQueue.append(data)
         bufferedBytes += data.count
         var shouldSuspend = false
+        var newTimeoutItem: DispatchWorkItem? = nil
         if bufferedBytes >= Self.highWaterBytes && !isSuspended {
             isSuspended = true
             shouldSuspend = true
+            // P2：被背压挂起超过 10 秒直接 cancel，避免长期占住上游连接槽
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                if self.isCurrentlySuspended {
+                    self.cancelActiveTask()
+                }
+            }
+            suspendTimeoutItem?.cancel()
+            suspendTimeoutItem = item
+            newTimeoutItem = item
         }
         lock.unlock()
 
         if shouldSuspend {
             dataTask.suspend()
+            if let item = newTimeoutItem {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 10.0, execute: item)
+            }
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
         completed = true
+        let timeoutItem = suspendTimeoutItem
+        suspendTimeoutItem = nil
         if !cancelled {
             completionError = error
         }
@@ -1364,6 +1372,8 @@ private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unche
         waitingConsumer = nil
         let isCanceled = cancelled
         lock.unlock()
+
+        timeoutItem?.cancel()
 
         if let error, !isCanceled {
             respCont?.resume(throwing: error)

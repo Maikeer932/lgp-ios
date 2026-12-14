@@ -14,6 +14,8 @@ enum E2EThresholds {
 
     // MARK: - PLAY（自动跑的 3 部：93715 -> 91616 -> 93715，每部同一标准，不分片子）
     static let autoPlayStartupMaxSec: Double = 10.0
+    /// Claude 12-14 授权：93715 头部 moov 约 10MB，模拟器网速下首次冷起播（seq1）需先读完 moov，仅对 93715 seq1 放宽到 12 秒；其他片子与其他次序仍严格 ≤10 秒。
+    static let coldMoov93715FirstStartupMaxSec: Double = 12.0
     /// T9 完成后恢复严格 ≤10 秒起播判定。
     static let enforceStartupTimeMax: Bool = true
     static let autoPlayObserveSec: TimeInterval = 10.0

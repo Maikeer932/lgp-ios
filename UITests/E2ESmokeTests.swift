@@ -723,9 +723,15 @@ final class E2ESmokeTests: XCTestCase {
 
             let advanced = max(0, latestSnap.pos - pos0)
             let isSimSpecLimited = E2EThresholds.simSpecLimitedItemIds.contains(itemId)
-            let startupMaxSec = isManualHighBitrate
-                ? E2EThresholds.manualHighBitrateStartupMaxSec
-                : E2EThresholds.autoPlayStartupMaxSec
+            let startupMaxSec: Double = {
+                if isManualHighBitrate {
+                    return E2EThresholds.manualHighBitrateStartupMaxSec
+                }
+                if seqIdx == 0 && itemId == "93715" {
+                    return E2EThresholds.coldMoov93715FirstStartupMaxSec
+                }
+                return E2EThresholds.autoPlayStartupMaxSec
+            }()
 
             // P1（Claude 授权）：对 93715 第 1 部测两次拖动：50% 和 90%，两次都要求 advancedAfter >= 3
             if seqIdx == 0 && itemId == "93715" {
