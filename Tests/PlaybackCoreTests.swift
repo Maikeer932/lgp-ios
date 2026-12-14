@@ -134,4 +134,43 @@ final class PlaybackCoreTests: XCTestCase {
         XCTAssertTrue(MpvLifecycleTracker.testQuitLifecycleRoundTrip(), "mpv quit 应在 3 秒内触发 MPV_EVENT_SHUTDOWN 并完成销毁")
         XCTAssertEqual(MpvLifecycleTracker.activeCount, before, "销毁后全局存活 mpv 实例计数必须恢复原值")
     }
+
+    func testPlayerGestureMathAndSpeedSessionMatchAndroid() {
+        // 16pt 阈值内保持 none
+        XCTAssertEqual(
+            PlayerGestureMath.determineGestureDirection(dx: 10, dy: 12, startX: 100, containerWidth: 800),
+            .none
+        )
+        // 水平优先
+        XCTAssertEqual(
+            PlayerGestureMath.determineGestureDirection(dx: 20, dy: 18, startX: 100, containerWidth: 800),
+            .horizontalSeek
+        )
+        // 左侧上下亮度、右侧上下音量
+        XCTAssertEqual(
+            PlayerGestureMath.determineGestureDirection(dx: 4, dy: -24, startX: 200, containerWidth: 800),
+            .leftBrightness
+        )
+        XCTAssertEqual(
+            PlayerGestureMath.determineGestureDirection(dx: 4, dy: -24, startX: 600, containerWidth: 800),
+            .rightVolume
+        )
+        // 满屏拖动时长夹紧在 90s..600s
+        XCTAssertEqual(PlayerGestureMath.fullScreenSeekSeconds(durationSec: 300), 90.0, accuracy: 0.001)
+        XCTAssertEqual(PlayerGestureMath.fullScreenSeekSeconds(durationSec: 3600), 360.0, accuracy: 0.001)
+        XCTAssertEqual(PlayerGestureMath.fullScreenSeekSeconds(durationSec: 9000), 600.0, accuracy: 0.001)
+        // <1s 取消阈值
+        XCTAssertTrue(PlayerGestureMath.isSeekCancelled(deltaSec: 0.9))
+        XCTAssertFalse(PlayerGestureMath.isSeekCancelled(deltaSec: 1.0))
+        XCTAssertEqual(PlayerGestureMath.formatSignedDelta(85), "+1:25")
+        XCTAssertEqual(PlayerGestureMath.formatSignedDelta(-12), "-0:12")
+
+        // 长按倍速 1.5/2.0/3.0 与松手恢复
+        let session = PlaybackSpeedSession(initialBaseSpeed: 1.25)
+        XCTAssertEqual(session.startLongPress(initialSpeed: 2.0), 2.0, accuracy: 0.001)
+        XCTAssertEqual(session.updateLongPressDrag(dxFromAnchor: -60), 1.5, accuracy: 0.001)
+        XCTAssertEqual(session.updateLongPressDrag(dxFromAnchor: 0), 2.0, accuracy: 0.001)
+        XCTAssertEqual(session.updateLongPressDrag(dxFromAnchor: 60), 3.0, accuracy: 0.001)
+        XCTAssertEqual(session.endLongPress(), 1.25, accuracy: 0.001)
+    }
 }

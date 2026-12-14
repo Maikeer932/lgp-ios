@@ -4,6 +4,7 @@ import UIKit
 /// T6 播放页（libmpv 横屏全屏直连核心；T7 将替换为完整液态玻璃控件与全部手势）。
 struct PlayerCoreScreen: View {
     @StateObject private var controller: MpvPlayerController
+    private let sessionStore: SessionStore
     var onBack: (_ lastPositionSeconds: Double) -> Void
 
     @State private var showOverlay: Bool = true
@@ -11,6 +12,17 @@ struct PlayerCoreScreen: View {
     @State private var showTrackSheet: Bool = false
     @State private var draggingProgress: Double? = nil
     @State private var storedRenderPreset: PlayerRenderPreset = PlayerRenderPreset.stored
+
+    // R2：统一手势层状态（倍速标记、拖动/亮度/音量 HUD、双击提示、锁屏、退出恢复亮度）
+    @State private var isScreenLocked: Bool = false
+    @State private var showUnlockButton: Bool = false
+    @State private var longPressSpeedBadge: String? = nil
+    @State private var seekGesturePrimary: String? = nil
+    @State private var seekGestureDelta: String? = nil
+    @State private var levelHudText: String? = nil
+    @State private var doubleTapToastText: String? = nil
+    @State private var doubleTapToastTask: Task<Void, Never>? = nil
+    @State private var initialScreenBrightness: CGFloat? = nil
 
     init(
         apiClient: EmbyApiClient,
@@ -21,6 +33,7 @@ struct PlayerCoreScreen: View {
         e2ePlaySeq: Int = 0,
         onBack: @escaping (_ lastPositionSeconds: Double) -> Void
     ) {
+        self.sessionStore = sessionStore
         _controller = StateObject(
             wrappedValue: MpvPlayerController(
                 apiClient: apiClient,
@@ -55,12 +68,54 @@ struct PlayerCoreScreen: View {
                 }
             )
             .ignoresSafeArea()
-            .contentShape(Rectangle())
-            .onTapGesture {
-                withAnimation(LgMotion.fadeFast) {
-                    showOverlay.toggle()
+
+            // R2：统一手势层（单击、双击左/中/右、长按倍速及左右拖切档、横向拖 seek、左亮度、右音量、锁屏屏蔽）
+            PlayerGestureOverlay(
+                isLocked: isScreenLocked,
+                currentPositionProvider: { controller.positionSeconds },
+                durationProvider: { controller.durationSeconds },
+                longPressInitialSpeed: sessionStore.longPressSpeed,
+                onSingleTap: {
+                    withAnimation(LgMotion.fadeFast) {
+                        showOverlay.toggle()
+                    }
+                },
+                onToggleUnlockButton: {
+                    withAnimation(LgMotion.fadeFast) {
+                        showUnlockButton.toggle()
+                    }
+                },
+                onDoubleTapLeft: {
+                    let step = sessionStore.doubleTapSeekSeconds
+                    controller.seekRelative(by: -Double(step))
+                    showDoubleTapToast("« 后退 \(step) 秒")
+                },
+                onDoubleTapRight: {
+                    let step = sessionStore.doubleTapSeekSeconds
+                    controller.seekRelative(by: Double(step))
+                    showDoubleTapToast("前进 \(step) 秒 »")
+                },
+                onDoubleTapCenter: {
+                    controller.togglePlayPause()
+                },
+                onLongPressSpeedChange: { speed, badge in
+                    if let speed {
+                        controller.setPlaybackSpeed(speed)
+                    }
+                    longPressSpeedBadge = badge
+                },
+                onSeekPreview: { primary, delta in
+                    seekGesturePrimary = primary
+                    seekGestureDelta = delta
+                },
+                onCommitSeek: { target in
+                    controller.seek(toSeconds: target)
+                },
+                onLevelHud: { text in
+                    levelHudText = text
                 }
-            }
+            )
+            .ignoresSafeArea()
             .overlay {
                 ThreeFingerTapOverlay {
                     withAnimation(LgMotion.fadeFast) {
@@ -68,6 +123,70 @@ struct PlayerCoreScreen: View {
                     }
                 }
                 .ignoresSafeArea()
+            }
+
+            // R2：长按倍速顶部胶囊标记（居中）
+            if let badge = longPressSpeedBadge {
+                VStack {
+                    HStack(spacing: 8) {
+                        Text("▶▶")
+                            .lgTextStyle(LgType.footnote)
+                            .foregroundColor(LgColors.tint)
+                        Text(badge)
+                            .lgTextStyle(LgType.headline, tabularNums: true)
+                            .foregroundColor(.white)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.68))
+                    .clipShape(Capsule())
+                    .padding(.top, 24)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+            }
+
+            // R2：中央手势 HUD（横向拖动预览 / 亮度 / 音量 / 双击提示）
+            if let centerPrimary = seekGesturePrimary ?? levelHudText ?? doubleTapToastText {
+                VStack(spacing: 4) {
+                    Text(centerPrimary)
+                        .lgTextStyle(LgType.headline, tabularNums: true)
+                        .foregroundColor(.white)
+                    if let delta = seekGestureDelta {
+                        Text(delta)
+                            .lgTextStyle(LgType.subhead, tabularNums: true)
+                            .foregroundColor(LgColors.tint)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+                .background(Color.black.opacity(0.68))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .allowsHitTesting(false)
+            }
+
+            // R2：锁屏时单击显示的解锁按钮
+            if isScreenLocked && showUnlockButton {
+                HStack {
+                    LgLiquidGlassIconButton(
+                        systemName: "lock.fill",
+                        size: 44,
+                        iconSize: 18,
+                        iconTint: .white,
+                        darkScrim: true,
+                        useMaterial: false
+                    ) {
+                        withAnimation(LgMotion.fadeFast) {
+                            isScreenLocked = false
+                            showUnlockButton = false
+                            showOverlay = true
+                        }
+                    }
+                    .accessibilityIdentifier("player_unlock_button")
+                    .padding(.leading, 24)
+                    Spacer()
+                }
+                .transition(.opacity)
             }
 
             if controller.isLoading || controller.isBuffering {
@@ -89,7 +208,7 @@ struct PlayerCoreScreen: View {
                 .padding(24)
             }
 
-            if showOverlay {
+            if showOverlay && !isScreenLocked {
                 LgGlassContainer(spacing: 12) {
                     VStack {
                         // 顶栏
@@ -115,6 +234,21 @@ struct PlayerCoreScreen: View {
                                 }
                             }
                         Spacer()
+                        LgLiquidGlassIconButton(
+                            systemName: "lock.open",
+                            size: 40,
+                            iconSize: 17,
+                            iconTint: .white,
+                            darkScrim: true,
+                            useMaterial: false
+                        ) {
+                            withAnimation(LgMotion.fadeFast) {
+                                isScreenLocked = true
+                                showOverlay = false
+                                showUnlockButton = true
+                            }
+                        }
+                        .accessibilityIdentifier("player_lock_button")
                         if !controller.subtitleTracks.isEmpty {
                             LgLiquidGlassIconButton(
                                 systemName: "captions.bubble",
@@ -313,6 +447,11 @@ struct PlayerCoreScreen: View {
             }
         }
         .statusBarHidden(true)
+        .onAppear {
+            if initialScreenBrightness == nil {
+                initialScreenBrightness = UIScreen.main.brightness
+            }
+        }
         .onChange(of: showDiagOverlay) { visible in
             controller.isDiagOverlayVisible = visible
             if visible {
@@ -320,13 +459,36 @@ struct PlayerCoreScreen: View {
             }
         }
         .onDisappear {
+            restoreInitialBrightnessIfNeeded()
+            doubleTapToastTask?.cancel()
             controller.shutdown()
+        }
+    }
+
+    private func showDoubleTapToast(_ text: String) {
+        doubleTapToastTask?.cancel()
+        doubleTapToastText = text
+        doubleTapToastTask = Task {
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                doubleTapToastText = nil
+            }
+        }
+    }
+
+    private func restoreInitialBrightnessIfNeeded() {
+        if let saved = initialScreenBrightness {
+            UIScreen.main.brightness = saved
+            initialScreenBrightness = nil
         }
     }
 
     private func exitPlayer() {
         E2ETraceBuffer.markPlayerStage(seq: controller.e2ePlaySeq, stage: .backTap)
         let lastPos = controller.positionSeconds
+        restoreInitialBrightnessIfNeeded()
+        doubleTapToastTask?.cancel()
         controller.shutdown()
         onBack(lastPos)
     }

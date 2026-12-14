@@ -286,6 +286,18 @@ final class MpvPlayerController: ObservableObject {
         reportProgressIfAllowed(isEvent: true)
     }
 
+    func setPlaybackSpeed(_ speed: Double) {
+        guard let handle = mpv, !isShuttingDown else { return }
+        let clamped = min(max(speed, 0.5), 3.0)
+        let speedStr = String(format: "%.2f", clamped)
+        setMpvStringAsync(handle: handle, name: "speed", value: speedStr)
+    }
+
+    func seekRelative(by deltaSec: Double) {
+        let base = max(positionSeconds, latestRawPositionSeconds)
+        seek(toSeconds: base + deltaSec)
+    }
+
     private func elapsedMsSinceStartup() -> Int {
         let base = tapBeginTime > 0 ? tapBeginTime : startupBeginTime
         guard base > 0 else { return -1 }

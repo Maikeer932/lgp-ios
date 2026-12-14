@@ -819,6 +819,49 @@ final class E2ESmokeTests: XCTestCase {
                 }
             }
 
+            // R2（Claude 授权）：在第 2 部（91616）上测播放页手势：双击右侧前进 >= 步长×0.8（默认 10s -> >= 8s）；向右横向拖动位置前进
+            if seqIdx == 1 && itemId == "91616" && latestSnap.dur > 60.0 {
+                let beforeDT = readPlayerProbe(app)?.pos ?? latestSnap.pos
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.80, dy: 0.50)).doubleTap()
+                var afterDT = beforeDT
+                let dtDeadline = Date().addingTimeInterval(6.0)
+                while Date() < dtDeadline {
+                    if let cur = readPlayerProbe(app) {
+                        afterDT = cur.pos
+                        if afterDT - beforeDT >= 8.0 {
+                            break
+                        }
+                    }
+                    usleep(300_000)
+                }
+                let deltaDT = afterDT - beforeDT
+                NSLog("[E2E] GESTURE id=%@ op=double_tap_right before=%.2f after=%.2f delta=%.2f min=8.00", itemId, beforeDT, afterDT, deltaDT)
+
+                let beforeDrag = readPlayerProbe(app)?.pos ?? afterDT
+                let dragStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.30, dy: 0.50))
+                let dragEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: 0.50))
+                dragStart.press(forDuration: 0.05, thenDragTo: dragEnd)
+                var afterDrag = beforeDrag
+                let dragDeadline = Date().addingTimeInterval(6.0)
+                while Date() < dragDeadline {
+                    if let cur = readPlayerProbe(app) {
+                        afterDrag = cur.pos
+                        if afterDrag > beforeDrag + 2.0 {
+                            break
+                        }
+                    }
+                    usleep(300_000)
+                }
+                let deltaDrag = afterDrag - beforeDrag
+                NSLog("[E2E] GESTURE id=%@ op=drag_seek_right before=%.2f after=%.2f delta=%.2f", itemId, beforeDrag, afterDrag, deltaDrag)
+
+                let prevContinue = continueAfterFailure
+                continueAfterFailure = true
+                XCTAssertGreaterThanOrEqual(deltaDT, 8.0, "[E2E] GESTURE 双击右侧前进不足：delta=\(deltaDT) < 8.0")
+                XCTAssertGreaterThan(deltaDrag, 0.0, "[E2E] GESTURE 向右横向拖动未向前进：delta=\(deltaDrag)")
+                continueAfterFailure = prevContinue
+            }
+
             // 先退出播放页返回详情，拿到完整 PSTAGE 和 activeMpvAfterExit，再统一按 E2EThresholds 判定
             let backBtn = element(in: app, id: "player_back_button")
             if !backBtn.exists {
