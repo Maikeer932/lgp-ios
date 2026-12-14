@@ -41,21 +41,41 @@ struct PlayerGestureOverlay: UIViewRepresentable {
         uiView.coordinator = context.coordinator
     }
 
-    final class GestureSurfaceView: UIView {
+    final class GestureSurfaceView: UIView, UIGestureRecognizerDelegate {
         weak var coordinator: Coordinator?
 
+        // iOS 16+ 要求 MPVolumeView 处于窗口内且 alpha >= 0.01 才会真正激活内部 MPVolumeSlider（alpha=0.001 或 (-2000,-2000) 在 iOS 16 会失效）
+        private let volumeContainer: UIView = {
+            let c = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+            c.clipsToBounds = true
+            c.alpha = 0.01
+            c.isUserInteractionEnabled = false
+            return c
+        }()
+
         private let hiddenVolumeView: MPVolumeView = {
-            let v = MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 120, height: 40))
-            v.alpha = 0.001
+            let v = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 120, height: 40))
+            v.showsVolumeSlider = true
             v.isUserInteractionEnabled = false
             return v
         }()
 
         private var cachedVolumeFraction: Float = 0.5
+        private lazy var panRecognizer: UIPanGestureRecognizer = {
+            let p = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            p.minimumNumberOfTouches = 1
+            p.maximumNumberOfTouches = 1
+            p.cancelsTouchesInView = true
+            p.delegate = self
+            return p
+        }()
 
         override init(frame: CGRect) {
             super.init(frame: frame)
-            addSubview(hiddenVolumeView)
+            volumeContainer.addSubview(hiddenVolumeView)
+            addSubview(volumeContainer)
+            addGestureRecognizer(panRecognizer)
+            hiddenVolumeView.layoutIfNeeded()
             cachedVolumeFraction = AVAudioSession.sharedInstance().outputVolume
         }
 
@@ -63,7 +83,22 @@ struct PlayerGestureOverlay: UIViewRepresentable {
             fatalError("init(coder:) has not been implemented")
         }
 
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                hiddenVolumeView.setNeedsLayout()
+                hiddenVolumeView.layoutIfNeeded()
+            }
+        }
+
+        var currentScreen: UIScreen {
+            window?.windowScene?.screen ?? UIScreen.main
+        }
+
         private func volumeSlider() -> UISlider? {
+            if hiddenVolumeView.subviews.isEmpty {
+                hiddenVolumeView.layoutIfNeeded()
+            }
             for sub in hiddenVolumeView.subviews {
                 if let slider = sub as? UISlider {
                     return slider
@@ -73,17 +108,17 @@ struct PlayerGestureOverlay: UIViewRepresentable {
         }
 
         func currentVolumeFraction() -> Float {
+            let avVol = AVAudioSession.sharedInstance().outputVolume
+            if avVol.isFinite {
+                cachedVolumeFraction = avVol
+                return avVol
+            }
             if let slider = volumeSlider() {
                 let v = slider.value
                 if v.isFinite {
                     cachedVolumeFraction = v
                     return v
                 }
-            }
-            let avVol = AVAudioSession.sharedInstance().outputVolume
-            if avVol.isFinite {
-                cachedVolumeFraction = avVol
-                return avVol
             }
             return cachedVolumeFraction
         }
@@ -93,10 +128,33 @@ struct PlayerGestureOverlay: UIViewRepresentable {
             let clamped = min(max(fraction, 0.0), 1.0)
             cachedVolumeFraction = clamped
             if let slider = volumeSlider() {
-                slider.value = clamped
+                slider.setValue(clamped, animated: false)
                 slider.sendActions(for: .valueChanged)
             }
             return Int((clamped * 100.0).rounded())
+        }
+
+        @objc private func handlePan(_ gr: UIPanGestureRecognizer) {
+            coordinator?.handlePan(gr, in: self)
+        }
+
+        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === panRecognizer {
+                if coordinator?.isLongPressActive == true {
+                    return false
+                }
+                if coordinator?.parent.isLocked == true {
+                    return false
+                }
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            false
         }
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -135,7 +193,9 @@ struct PlayerGestureOverlay: UIViewRepresentable {
         private var lastPos: CGPoint = .zero
         private var lockedMoved: Bool = false
         private var direction: PlayerGestureDirection = .none
+        private var panActive: Bool = false
         private var longPressActive: Bool = false
+        var isLongPressActive: Bool { longPressActive }
         private var longPressAnchorX: CGFloat = 0
         private var startPosSec: Double = 0
         private var startDuration: Double = 0
@@ -169,7 +229,7 @@ struct PlayerGestureOverlay: UIViewRepresentable {
             startPosSec = parent.currentPositionProvider()
             startDuration = parent.durationProvider()
             lastSeekTarget = startPosSec
-            startBrightness = UIScreen.main.brightness
+            startBrightness = view.currentScreen.brightness
             startVolume = view.currentVolumeFraction()
 
             longPressWork?.cancel()
@@ -263,7 +323,7 @@ struct PlayerGestureOverlay: UIViewRepresentable {
             case .leftBrightness:
                 let deltaFrac = -dy / (height * PlayerGestureMath.verticalDragHeightFraction)
                 let nextB = min(max(startBrightness + deltaFrac, 0.0), 1.0)
-                UIScreen.main.brightness = nextB
+                view.currentScreen.brightness = nextB
                 let pct = Int((nextB * 100.0).rounded())
                 parent.onLevelHud("亮度 \(pct)%")
 
@@ -273,6 +333,105 @@ struct PlayerGestureOverlay: UIViewRepresentable {
                 parent.onLevelHud("音量 \(pct)%")
 
             case .none:
+                break
+            }
+        }
+
+        /// 使用原生 UIPanGestureRecognizer 处理横拖进度/左滑亮度/右滑音量，避免 iOS 16 UIHostingController 截断原始 touchesMoved。
+        func handlePan(_ gr: UIPanGestureRecognizer, in view: GestureSurfaceView) {
+            guard !parent.isLocked, !longPressActive else { return }
+            let width = max(view.bounds.width, 1)
+            let height = max(view.bounds.height, 1)
+
+            switch gr.state {
+            case .began:
+                panActive = true
+                activeTouch = nil
+                longPressWork?.cancel()
+                longPressWork = nil
+                pendingSingleTapWork?.cancel()
+                pendingSingleTapWork = nil
+                let loc = gr.location(in: view)
+                downPos = loc
+                lastPos = loc
+                direction = .none
+                lastSeekDelta = 0
+                startPosSec = parent.currentPositionProvider()
+                startDuration = parent.durationProvider()
+                lastSeekTarget = startPosSec
+                startBrightness = view.currentScreen.brightness
+                startVolume = view.currentVolumeFraction()
+
+            case .changed:
+                guard panActive else { return }
+                let translation = gr.translation(in: view)
+                let dx = translation.x
+                let dy = translation.y
+
+                if direction == .none {
+                    let detected = PlayerGestureMath.determineGestureDirection(
+                        dx: dx,
+                        dy: dy,
+                        startX: downPos.x,
+                        containerWidth: width,
+                        threshold: PlayerGestureMath.gestureThresholdPt
+                    )
+                    if detected != .none {
+                        direction = detected
+                    } else {
+                        return
+                    }
+                }
+
+                switch direction {
+                case .horizontalSeek:
+                    guard startDuration > 0 else { return }
+                    let rawDelta = PlayerGestureMath.calculateSeekDeltaSeconds(
+                        dx: dx,
+                        containerWidth: width,
+                        durationSec: startDuration
+                    )
+                    let target = min(max(startPosSec + rawDelta, 0), startDuration)
+                    let effectiveDelta = target - startPosSec
+                    lastSeekDelta = effectiveDelta
+                    lastSeekTarget = target
+                    let primary = "\(TimeTicks.formatSeconds(Int64(target))) / \(TimeTicks.formatSeconds(Int64(startDuration)))"
+                    let deltaText = PlayerGestureMath.isSeekCancelled(deltaSec: effectiveDelta)
+                        ? "松手取消"
+                        : PlayerGestureMath.formatSignedDelta(effectiveDelta)
+                    parent.onSeekPreview(primary, deltaText)
+
+                case .leftBrightness:
+                    let deltaFrac = -dy / (height * PlayerGestureMath.verticalDragHeightFraction)
+                    let nextB = min(max(startBrightness + deltaFrac, 0.0), 1.0)
+                    view.currentScreen.brightness = nextB
+                    let pct = Int((nextB * 100.0).rounded())
+                    parent.onLevelHud("亮度 \(pct)%")
+
+                case .rightVolume:
+                    let deltaFrac = Float(-dy / (height * PlayerGestureMath.verticalDragHeightFraction))
+                    let pct = view.setVolumeFraction(startVolume + deltaFrac)
+                    parent.onLevelHud("音量 \(pct)%")
+
+                case .none:
+                    break
+                }
+
+            case .ended, .cancelled, .failed:
+                guard panActive else { return }
+                panActive = false
+                let finishedDir = direction
+                direction = .none
+                if gr.state == .ended,
+                   finishedDir == .horizontalSeek,
+                   startDuration > 0,
+                   !PlayerGestureMath.isSeekCancelled(deltaSec: lastSeekDelta) {
+                    parent.onCommitSeek(lastSeekTarget)
+                }
+                parent.onSeekPreview(nil, nil)
+                parent.onLevelHud(nil)
+
+            default:
                 break
             }
         }
@@ -341,6 +500,13 @@ struct PlayerGestureOverlay: UIViewRepresentable {
         }
 
         func cancelActiveGesture() {
+            // 如果是因为 panRecognizer 接管导致的 touchesCancelled，不要清掉正在进行的 pan 状态
+            if panActive {
+                activeTouch = nil
+                longPressWork?.cancel()
+                longPressWork = nil
+                return
+            }
             activeTouch = nil
             longPressWork?.cancel()
             longPressWork = nil
