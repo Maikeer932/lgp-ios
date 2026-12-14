@@ -100,13 +100,6 @@ final class SessionStore: ObservableObject, @unchecked Sendable {
     static let defaultPlayerMaxCacheMobileMb = 150
     static let allowedPlayerMaxCacheMb = [150, 300, 500, 1024, 2048, 4096]
 
-    static func formatPlayerCacheMb(_ mb: Int) -> String {
-        if mb >= 1024 && mb % 1024 == 0 {
-            return "\(mb / 1024)G"
-        }
-        return "\(mb)M"
-    }
-
     private enum Keys {
         static let deviceId = "lg_device_id"
         static let serversJson = "lg_servers_json_v1"
