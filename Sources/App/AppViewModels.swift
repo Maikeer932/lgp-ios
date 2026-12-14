@@ -232,7 +232,7 @@ final class AppEnvironment: ObservableObject {
         }
 
         guard let heroURL = detailHeroURL(for: item) else {
-            let line = "[E2E] DETAILPUSH id=\(item.id) heroReady=0 waitMs=0 heroDecodeMs=0"
+            let line = "[E2E] DETAILPUSH id=\(item.id) heroReady=0 waitMs=0 heroDecodeMs=0 heroSrc=net"
             E2ETraceBuffer.recordPlayerDiag(line)
             NSLog("%@", line)
             navPath.append(targetRoute)
@@ -241,40 +241,49 @@ final class AppEnvironment: ObservableObject {
 
         // 海报已在内存：立刻 push（0ms 等待）
         if LgImageCache.shared.cachedImage(for: heroURL) != nil {
-            let line = "[E2E] DETAILPUSH id=\(item.id) heroReady=1 waitMs=0 heroDecodeMs=0"
+            let line = "[E2E] DETAILPUSH id=\(item.id) heroReady=1 waitMs=0 heroDecodeMs=0 heroSrc=mem"
             E2ETraceBuffer.recordPlayerDiag(line)
             NSLog("%@", line)
             navPath.append(targetRoute)
             return
         }
 
-        // 海报尚未在内存：最多等 350ms，等到了或超时都立刻 push
+        // Q2：海报尚未在内存时最多只等 120ms，等到了或超时都立刻 push
         if pendingNavItemId == item.id { return }
         pendingNavTask?.cancel()
         pendingNavItemId = item.id
         let startUptime = ProcessInfo.processInfo.systemUptime
         let itemId = item.id
+        let hadDiskAtTap = LgImageCache.shared.hasDiskCache(for: heroURL)
         pendingNavTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let decodeStart = ProcessInfo.processInfo.systemUptime
-            let ready: Bool = await withTaskGroup(of: Bool.self) { group in
+            let raceResult: (ready: Bool, src: LgImageSource) = await withTaskGroup(of: (Bool, LgImageSource).self) { group in
                 group.addTask {
-                    let img = await LgImageCache.shared.loadImage(from: heroURL)
-                    return img != nil
+                    let res = await LgImageCache.shared.loadImageWithSource(from: heroURL)
+                    return (res.image != nil, res.source)
                 }
                 group.addTask {
-                    try? await Task.sleep(nanoseconds: 350_000_000)
-                    return false
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    return (false, hadDiskAtTap ? .disk : .net)
                 }
-                let first = await group.next() ?? false
+                let first = await group.next() ?? (false, hadDiskAtTap ? .disk : .net)
                 group.cancelAll()
-                return first || (LgImageCache.shared.cachedImage(for: heroURL) != nil)
+                if first.0 {
+                    return first
+                }
+                if LgImageCache.shared.cachedImage(for: heroURL) != nil {
+                    return (true, hadDiskAtTap ? .disk : .mem)
+                }
+                return first
             }
             guard !Task.isCancelled else { return }
             let nowUptime = ProcessInfo.processInfo.systemUptime
             let waitMs = max(0, Int(((nowUptime - startUptime) * 1000.0).rounded()))
+            let ready = raceResult.ready
             let heroDecodeMs = ready ? max(0, Int(((nowUptime - decodeStart) * 1000.0).rounded())) : -1
-            let line = "[E2E] DETAILPUSH id=\(itemId) heroReady=\(ready ? 1 : 0) waitMs=\(waitMs) heroDecodeMs=\(heroDecodeMs)"
+            let srcLabel = (raceResult.src == .none ? (hadDiskAtTap ? "disk" : "net") : raceResult.src.rawValue)
+            let line = "[E2E] DETAILPUSH id=\(itemId) heroReady=\(ready ? 1 : 0) waitMs=\(waitMs) heroDecodeMs=\(heroDecodeMs) heroSrc=\(srcLabel)"
             E2ETraceBuffer.recordPlayerDiag(line)
             NSLog("%@", line)
             self.pendingNavItemId = nil

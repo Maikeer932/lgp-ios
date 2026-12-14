@@ -3,6 +3,14 @@ import Foundation
 import ImageIO
 import UIKit
 
+/// 图片加载来源（供 Q2 DETAILPUSH 诊断记录 mem/disk/net）。
+enum LgImageSource: String, Sendable {
+    case mem
+    case disk
+    case net
+    case none
+}
+
 /// 图片内存 + 磁盘缓存（100MB 磁盘上限 + 36MB 内存缓存 + 后台降采样/preparingForDisplay 解码 + 并发去重）。
 final class LgImageCache: @unchecked Sendable {
     static let shared = LgImageCache()
@@ -11,10 +19,11 @@ final class LgImageCache: @unchecked Sendable {
     private let diskDirectory: URL
     private let maxDiskBytes: UInt64 = 100 * 1024 * 1024
     private let ioQueue = DispatchQueue(label: "com.liuguang.player.imagecache.io", qos: .utility)
+    private let diskReadQueue = DispatchQueue(label: "com.liuguang.player.imagecache.read", qos: .userInitiated, attributes: .concurrent)
     private let screenScale: CGFloat
 
     private let lock = NSLock()
-    private var inFlight: [String: Task<UIImage?, Never>] = [:]
+    private var inFlight: [String: Task<(UIImage?, LgImageSource), Never>] = [:]
     private var session: URLSession
 
     init(diskDirectory: URL? = nil, urlSession: URLSession? = nil) {
@@ -51,12 +60,16 @@ final class LgImageCache: @unchecked Sendable {
     }
 
     func loadImage(from url: URL) async -> UIImage? {
+        await loadImageWithSource(from: url).image
+    }
+
+    func loadImageWithSource(from url: URL) async -> (image: UIImage?, source: LgImageSource) {
         let key = cacheKey(for: url)
         if let mem = memoryCache.object(forKey: key as NSString) {
-            return mem
+            return (mem, .mem)
         }
 
-        let existingTask: Task<UIImage?, Never>? = {
+        let existingTask: Task<(UIImage?, LgImageSource), Never>? = {
             lock.lock()
             defer { lock.unlock() }
             return inFlight[key]
@@ -66,8 +79,8 @@ final class LgImageCache: @unchecked Sendable {
         }
 
         let maxPixel = targetMaxPixelSize(for: url)
-        let task = Task<UIImage?, Never> { [weak self] in
-            guard let self else { return nil }
+        let task = Task<(UIImage?, LgImageSource), Never> { [weak self] in
+            guard let self else { return (nil, .none) }
             defer {
                 self.lock.lock()
                 self.inFlight.removeValue(forKey: key)
@@ -78,14 +91,14 @@ final class LgImageCache: @unchecked Sendable {
             if url.isFileURL {
                 if let decoded = await Self.decodeInBackground(fileURL: url, maxPixelSize: maxPixel) {
                     self.storeInMemory(decoded, key: key)
-                    return decoded
+                    return (decoded, .disk)
                 }
-                return nil
+                return (nil, .disk)
             }
 
             if let diskImage = await self.readFromDisk(key: key, maxPixelSize: maxPixel) {
                 self.storeInMemory(diskImage, key: key)
-                return diskImage
+                return (diskImage, .disk)
             }
 
             let activeSession: URLSession = {
@@ -99,16 +112,16 @@ final class LgImageCache: @unchecked Sendable {
             do {
                 let (data, response) = try await activeSession.data(for: req)
                 if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                    return nil
+                    return (nil, .net)
                 }
                 guard let image = await Self.decodeInBackground(data: data, maxPixelSize: maxPixel) else {
-                    return nil
+                    return (nil, .net)
                 }
                 self.storeInMemory(image, key: key)
                 self.writeToDisk(data: data, key: key)
-                return image
+                return (image, .net)
             } catch {
-                return nil
+                return (nil, .net)
             }
         }
 
@@ -117,6 +130,12 @@ final class LgImageCache: @unchecked Sendable {
         lock.unlock()
 
         return await task.value
+    }
+
+    /// 检查给定 URL 的图片文件是否已存在于磁盘缓存中（不阻塞解码）。
+    func hasDiskCache(for url: URL) -> Bool {
+        let key = cacheKey(for: url)
+        return FileManager.default.fileExists(atPath: diskFileURL(for: key).path)
     }
 
     func clearAll() {
@@ -203,7 +222,7 @@ final class LgImageCache: @unchecked Sendable {
     private func readFromDisk(key: String, maxPixelSize: Int) async -> UIImage? {
         let fileURL = diskFileURL(for: key)
         return await withCheckedContinuation { continuation in
-            ioQueue.async {
+            diskReadQueue.async {
                 guard let data = try? Data(contentsOf: fileURL),
                       let image = Self.decodeSync(data: data, maxPixelSize: maxPixelSize) else {
                     continuation.resume(returning: nil)
