@@ -64,7 +64,7 @@ final class LandscapePlayerHostingController<Content: View>: UIHostingController
 
     override init(rootView: Content) {
         super.init(rootView: rootView)
-        modalPresentationStyle = .overFullScreen
+        modalPresentationStyle = .fullScreen
         modalTransitionStyle = .crossDissolve
     }
 
@@ -306,7 +306,7 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
 
             let playSeq = request.e2ePlaySeq
             E2ETraceBuffer.record("presentStart(\(request.itemId))")
-            host.present(vc, animated: true) { [weak self] in
+            host.present(vc, animated: false) { [weak self] in
                 guard let self else { return }
                 self.isPresenting = false
                 E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .presentDone)
