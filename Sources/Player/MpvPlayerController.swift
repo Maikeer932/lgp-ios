@@ -928,13 +928,13 @@ final class MpvPlayerController: ObservableObject {
                 mpv_set_option_string(handle, "demuxer-cache-dir", cacheDir)
                 mpv_set_option_string(handle, "demuxer-max-bytes", "\(activeMaxCacheMb)MiB")
                 mpv_set_option_string(handle, "demuxer-max-back-bytes", "\(backMb)MiB")
-                // 放开预读时长上限（由 demuxer-max-bytes 封顶），让进度条缓存条真正往前长、缓存区内拖动秒跳且不易断流
-                mpv_set_option_string(handle, "demuxer-readahead-secs", "3600")
+                // 预读 90 秒（由 demuxer-max-bytes 封顶）：既保证进度条缓存条可见、抗抖动，又避免 3600 秒满速狂拉把小火箭等 iOS 50MB 代理扩展撑爆断网
+                mpv_set_option_string(handle, "demuxer-readahead-secs", "90")
             } else {
                 mpv_set_option_string(handle, "cache-on-disk", "no")
                 mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
                 mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
-                mpv_set_option_string(handle, "demuxer-readahead-secs", "120")
+                mpv_set_option_string(handle, "demuxer-readahead-secs", "45")
             }
             mpv_set_option_string(handle, "cache-pause-initial", "no")
             mpv_set_option_string(handle, "cache-pause-wait", "0.5")

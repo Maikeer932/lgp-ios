@@ -63,7 +63,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 60.0
         cfg.timeoutIntervalForResource = 0
-        cfg.httpMaximumConnectionsPerHost = 12
+        cfg.httpMaximumConnectionsPerHost = 4
         return URLSession(configuration: cfg)
     }()
 
@@ -1726,8 +1726,8 @@ final class LocalStreamProxy: @unchecked Sendable {
 
 /// R1：带硬背压的 URLSessionDataDelegate 流式转发器（对齐安卓 DEFAULT_MAX_WRITE_QUEUE_BYTES = 16MB：缓冲 >= 16MB 立即 suspend()，降到 <= 4MB 再 resume()）。
 private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private static let highWaterBytes = 16 * 1024 * 1024
-    private static let lowWaterBytes = 4 * 1024 * 1024
+    private static let highWaterBytes = 6 * 1024 * 1024
+    private static let lowWaterBytes = 2 * 1024 * 1024
 
     private let lock = NSLock()
     private let onBytesRead: (@Sendable (Int64) -> Void)?
