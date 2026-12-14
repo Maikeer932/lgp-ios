@@ -940,11 +940,12 @@ final class MpvPlayerController: ObservableObject {
             mpv_set_option_string(handle, "framedrop", "vo")
             mpv_set_option_string(handle, "vd-lavc-dr", "yes")
 
-            // 缓存与拖拽优化：普通模式 128MiB / 48MiB / 180s 预读（进度条清晰可见缓存段、区间内拖动秒播）；最大缓存模式 3600s 跑满上限；
-            // stream-buffer-size=512KiB 提速高码率 4K 拉流；cache-pause-wait=0.15 减少拖动后硬等出画时间
+            // 缓存与拖拽优化：普通模式 64MiB / 24MiB / 90s 预读（进度条清晰可见缓存段、区间内拖动秒播）；最大缓存模式 600s；
+            // 配合 LocalStreamProxy 首段 4MB 全速 + 12MB/s 平滑整形与禁 HTTP/3，彻底防止突发洪峰冲断 Wi-Fi；
+            // stream-buffer-size=256KiB 兼顾 4K 拉流速度与稳定；cache-pause-wait=0.15 减少拖动出画等待
             mpv_set_option_string(handle, "cache", "yes")
             if maxCacheEnabled && activeMaxCacheMb > 0, let cacheDir = Self.prepareFreshMpvDiskCacheDir() {
-                let backMb = min(max(activeMaxCacheMb / 4, 48), 512)
+                let backMb = min(max(activeMaxCacheMb / 4, 32), 512)
                 mpv_set_option_string(handle, "cache-on-disk", "yes")
                 mpv_set_option_string(handle, "demuxer-cache-dir", cacheDir)
                 mpv_set_option_string(handle, "demuxer-max-bytes", "\(activeMaxCacheMb)MiB")
@@ -952,11 +953,11 @@ final class MpvPlayerController: ObservableObject {
                 mpv_set_option_string(handle, "demuxer-readahead-secs", PlaybackReadaheadPolicy.maxCacheReadaheadSecs)
             } else {
                 mpv_set_option_string(handle, "cache-on-disk", "no")
-                mpv_set_option_string(handle, "demuxer-max-bytes", "128MiB")
-                mpv_set_option_string(handle, "demuxer-max-back-bytes", "48MiB")
+                mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
+                mpv_set_option_string(handle, "demuxer-max-back-bytes", "24MiB")
                 mpv_set_option_string(handle, "demuxer-readahead-secs", PlaybackReadaheadPolicy.normalReadaheadSecs)
             }
-            mpv_set_option_string(handle, "stream-buffer-size", "512KiB")
+            mpv_set_option_string(handle, "stream-buffer-size", "256KiB")
             mpv_set_option_string(handle, "cache-pause-initial", "no")
             mpv_set_option_string(handle, "cache-pause-wait", "0.15")
             mpv_set_option_string(handle, "hr-seek", "no")

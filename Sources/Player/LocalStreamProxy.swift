@@ -60,16 +60,17 @@ final class LocalStreamProxy: @unchecked Sendable {
     private var prewarmCompletedAtByItem: [String: TimeInterval] = [:]
     private let rangeCache: ShortTermRangeCache
 
-    /// 构造禁用本地 HTTP 缓存与 Cookie、但保留系统级 TLS Session Ticket 与 DNS 复用的干净配置（每条流独立 URLSession，避免 HTTP/2 HOL 阻塞同时加速拖拽 TLS 握手）。
+    /// 构造禁用本地 HTTP 缓存与 Cookie、禁用 Multipath、但保留系统级 TLS Session Ticket 与 DNS 复用的干净配置（每条流独立 URLSession，避免 HTTP/2 HOL 阻塞同时加速拖拽 TLS 握手）。
     private static func makeUpstreamSessionConfig() -> URLSessionConfiguration {
         let cfg = URLSessionConfiguration.default
         cfg.urlCache = nil
         cfg.httpCookieStorage = nil
         cfg.httpShouldSetCookies = false
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.multipathServiceType = .none
         cfg.timeoutIntervalForRequest = 60.0
         cfg.timeoutIntervalForResource = 0
-        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.httpMaximumConnectionsPerHost = 3
         return cfg
     }
 
@@ -1493,6 +1494,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         var req = URLRequest(url: effectiveURL)
         req.httpMethod = "GET"
         req.timeoutInterval = 60.0
+        req.assumesHTTP3Capable = false
         if hasRangeHeader {
             let rangeVal = reqEnd.map { "bytes=\(reqStart)-\($0)" } ?? "bytes=\(reqStart)-"
             req.setValue(rangeVal, forHTTPHeaderField: "Range")
@@ -1532,6 +1534,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         on conn: NWConnection
     ) async -> Int64 {
         var totalSent: Int64 = 0
+        var pacer = StreamRatePacer()
         do {
             while let chunk = try await relay.nextChunk() {
                 if chunk.isEmpty { continue }
@@ -1541,6 +1544,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                     return totalSent
                 }
                 totalSent += Int64(chunk.count)
+                await pacer.pace(bytesSent: chunk.count)
             }
         } catch {
             // 上游异常或取消时直接结束转发
@@ -1577,6 +1581,7 @@ final class LocalStreamProxy: @unchecked Sendable {
             var req = URLRequest(url: effectiveURL)
             req.httpMethod = "GET"
             req.timeoutInterval = 60.0
+            req.assumesHTTP3Capable = false
             if hasRangeHeader {
                 let rangeVal = reqEnd.map { "bytes=\(reqStart)-\($0)" } ?? "bytes=\(reqStart)-"
                 req.setValue(rangeVal, forHTTPHeaderField: "Range")
@@ -1722,9 +1727,10 @@ final class LocalStreamProxy: @unchecked Sendable {
                     }
                 }
 
-                // 零盘写透传热循环：直接把合并后的大块 Data 流式转发给 mpv（不再在热循环里同步双重写盘）
+                // 零盘写透传热循环：前 4MB 全速直通保秒开/拖动，之后平滑限速 12MB/s 防止突发洪峰冲垮 Wi-Fi / 代理 50MB 内存红线
                 var sentBytes: Int64 = 0
                 var firstByteMs = -1
+                var pacer = StreamRatePacer()
 
                 forChunkLoop: while let chunk = try await relay.nextChunk() {
                     if chunk.isEmpty { continue }
@@ -1740,6 +1746,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                         recordFirstByteSuccess(session: session, reqStart: reqStart, isNewUpstream: true)
                     }
                     sentBytes += Int64(chunk.count)
+                    await pacer.pace(bytesSent: chunk.count)
                 }
 
                 emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=upstream upStatus=\(http.statusCode) sentBytes=\(sentBytes) firstByteMs=\(firstByteMs) queuedMs=\(queuedMs) suspendedTasks=\(suspendedSnap)")
@@ -1810,11 +1817,49 @@ final class LocalStreamProxy: @unchecked Sendable {
     }
 }
 
+/// 首段全速爆发 + 稳态平滑流量整形器：
+/// 前 4MB（起播/拖动首帧关键帧）零限速直通；之后平滑限速到 12MB/s（≈96Mbps），
+/// 既高于高码率 4K 码率 2 倍以上保证缓冲条流畅上涨，又彻底削平 50–100MB/s 瞬时洪峰防止冲断 Wi-Fi / 代理 OOM。
+private struct StreamRatePacer {
+    private static let freeBurstBytes: Int64 = 4 * 1024 * 1024
+    private static let steadyBytesPerSec: Double = 12.0 * 1024.0 * 1024.0
+    private static let maxSingleSleepSec: Double = 0.08
+
+    private var totalBytes: Int64 = 0
+    private var pacedBytes: Int64 = 0
+    private var pacingStartUptime: TimeInterval = 0
+
+    mutating func pace(bytesSent: Int) async {
+        guard bytesSent > 0 else { return }
+        totalBytes += Int64(bytesSent)
+        guard totalBytes > Self.freeBurstBytes else { return }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        if pacingStartUptime <= 0 {
+            pacingStartUptime = now
+            pacedBytes = totalBytes - Self.freeBurstBytes
+            return
+        }
+        pacedBytes += Int64(bytesSent)
+        let expectedElapsed = Double(pacedBytes) / Self.steadyBytesPerSec
+        let actualElapsed = now - pacingStartUptime
+        let delay = expectedElapsed - actualElapsed
+        if delay > 0.005 {
+            let clamped = min(delay, Self.maxSingleSleepSec)
+            try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+        } else if actualElapsed - expectedElapsed > 1.0 {
+            // 上游本身变慢时重置窗口，避免后续积攒突发额度
+            pacingStartUptime = now
+            pacedBytes = 0
+        }
+    }
+}
+
 /// R1：带硬背压的独立 URLSessionDataDelegate 流式转发器（每条流独立 URLSession，避免共享 HTTP/2 连接上 dataTask.suspend() 造成队头阻塞卡死）。
 private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private static let highWaterBytes = 6 * 1024 * 1024
-    private static let lowWaterBytes = 2 * 1024 * 1024
-    private static let maxCoalesceBytes = 512 * 1024
+    private static let highWaterBytes = 2 * 1024 * 1024
+    private static let lowWaterBytes = 512 * 1024
+    private static let maxCoalesceBytes = 256 * 1024
 
     private let lock = NSLock()
     private let onBytesRead: (@Sendable (Int64) -> Void)?
@@ -2138,6 +2183,7 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
         var req = URLRequest(url: streamURL)
         req.httpMethod = "GET"
         req.timeoutInterval = 10.0
+        req.assumesHTTP3Capable = false
         req.setValue("bytes=0-\(headEndInclusive)", forHTTPHeaderField: "Range")
         for (k, v) in headers {
             req.setValue(v, forHTTPHeaderField: k)
