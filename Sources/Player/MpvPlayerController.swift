@@ -936,15 +936,13 @@ final class MpvPlayerController: ObservableObject {
                 mpv_set_option_string(handle, "demuxer-cache-dir", cacheDir)
                 mpv_set_option_string(handle, "demuxer-max-bytes", "\(activeMaxCacheMb)MiB")
                 mpv_set_option_string(handle, "demuxer-max-back-bytes", "\(backMb)MiB")
-                // 稳态预读 25 秒 + 限制底层 TCP 流缓冲 128KiB，防止 4K 突发拉流撑爆小火箭/路由器触发 iOS 切 5G 掉 Wi-Fi
-                mpv_set_option_string(handle, "demuxer-readahead-secs", "25")
+                mpv_set_option_string(handle, "demuxer-readahead-secs", "30")
             } else {
                 mpv_set_option_string(handle, "cache-on-disk", "no")
-                mpv_set_option_string(handle, "demuxer-max-bytes", "48MiB")
-                mpv_set_option_string(handle, "demuxer-max-back-bytes", "24MiB")
-                mpv_set_option_string(handle, "demuxer-readahead-secs", "15")
+                mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
+                mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
+                mpv_set_option_string(handle, "demuxer-readahead-secs", "20")
             }
-            mpv_set_option_string(handle, "stream-buffer-size", "128KiB")
             mpv_set_option_string(handle, "cache-pause-initial", "no")
             mpv_set_option_string(handle, "cache-pause-wait", "0.5")
             mpv_set_option_string(handle, "hr-seek", "no")

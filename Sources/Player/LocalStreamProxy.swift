@@ -1682,73 +1682,10 @@ final class LocalStreamProxy: @unchecked Sendable {
     }
 }
 
-/// 全局共享上游连接池路由器：所有拖动/预连/播放请求共用同一个 URLSession，直接复用已建好的 TCP+TLS+HTTP/2 长连接（对齐安卓单 OkHttpClient 连接池，省去每次拖动 400–800ms 握手）。
-private final class SharedRelaySessionPool: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    static let shared = SharedRelaySessionPool()
-
-    private let lock = NSLock()
-    private var relaysByTaskId: [Int: UpstreamChunkRelay] = [:]
-    private lazy var sharedSession: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 60.0
-        cfg.timeoutIntervalForResource = 0
-        cfg.httpMaximumConnectionsPerHost = 4
-        return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
-    }()
-
-    func createAndRegisterTask(request: URLRequest, relay: UpstreamChunkRelay) -> URLSessionDataTask {
-        let task = sharedSession.dataTask(with: request)
-        lock.lock()
-        relaysByTaskId[task.taskIdentifier] = relay
-        lock.unlock()
-        return task
-    }
-
-    func unregister(taskId: Int) {
-        lock.lock()
-        relaysByTaskId.removeValue(forKey: taskId)
-        lock.unlock()
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-    ) {
-        lock.lock()
-        let relay = relaysByTaskId[dataTask.taskIdentifier]
-        lock.unlock()
-        guard let relay else {
-            completionHandler(.cancel)
-            return
-        }
-        relay.handleResponse(dataTask: dataTask, response: response, completionHandler: completionHandler)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        lock.lock()
-        let relay = relaysByTaskId[dataTask.taskIdentifier]
-        lock.unlock()
-        guard let relay else {
-            dataTask.cancel()
-            return
-        }
-        relay.handleData(dataTask: dataTask, data: data)
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        lock.lock()
-        let relay = relaysByTaskId.removeValue(forKey: task.taskIdentifier)
-        lock.unlock()
-        relay?.handleComplete(error: error)
-    }
-}
-
-/// R1：带硬背压的流式转发器（共用 SharedRelaySessionPool 长连接池：缓冲 >= 6MB 立即 suspend()，降到 <= 2MB 再 resume()）。
-private final class UpstreamChunkRelay: @unchecked Sendable {
-    private static let highWaterBytes = 2 * 1024 * 1024
-    private static let lowWaterBytes = 512 * 1024
+/// R1：带硬背压的独立 URLSessionDataDelegate 流式转发器（每条流独立 URLSession，避免共享 HTTP/2 连接上 dataTask.suspend() 造成队头阻塞卡死）。
+private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private static let highWaterBytes = 6 * 1024 * 1024
+    private static let lowWaterBytes = 2 * 1024 * 1024
     private static let maxCoalesceBytes = 512 * 1024
 
     private let lock = NSLock()
@@ -1764,6 +1701,7 @@ private final class UpstreamChunkRelay: @unchecked Sendable {
     private var completionError: Error? = nil
     private var cancelled: Bool = false
     private var task: URLSessionDataTask?
+    private var delegateSession: URLSession?
 
     var isCurrentlySuspended: Bool {
         lock.lock()
@@ -1773,6 +1711,7 @@ private final class UpstreamChunkRelay: @unchecked Sendable {
 
     init(onBytesRead: (@Sendable (Int64) -> Void)? = nil) {
         self.onBytesRead = onBytesRead
+        super.init()
     }
 
     func cancelActiveTask() {
@@ -1788,6 +1727,8 @@ private final class UpstreamChunkRelay: @unchecked Sendable {
         suspendTimeoutItem = nil
         let t = task
         task = nil
+        let s = delegateSession
+        delegateSession = nil
         let respCont = responseContinuation
         responseContinuation = nil
         let consumer = waitingConsumer
@@ -1795,13 +1736,11 @@ private final class UpstreamChunkRelay: @unchecked Sendable {
         lock.unlock()
 
         timeoutItem?.cancel()
-        if let t {
-            SharedRelaySessionPool.shared.unregister(taskId: t.taskIdentifier)
-            if wasSuspended {
-                t.resume()
-            }
-            t.cancel()
+        if wasSuspended {
+            t?.resume()
         }
+        t?.cancel()
+        s?.invalidateAndCancel()
         respCont?.resume(throwing: URLError(.cancelled))
         consumer?.resume(returning: nil)
     }
@@ -1810,15 +1749,27 @@ private final class UpstreamChunkRelay: @unchecked Sendable {
         request: URLRequest,
         session: URLSession
     ) async throws -> (HTTPURLResponse, URLSessionDataTask) {
+        let cfg = session.configuration
+        let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            s.invalidateAndCancel()
+            throw URLError(.cancelled)
+        }
+        self.delegateSession = s
+        lock.unlock()
+
         return try await withCheckedThrowingContinuation { cont in
             lock.lock()
             if cancelled {
                 lock.unlock()
+                s.invalidateAndCancel()
                 cont.resume(throwing: URLError(.cancelled))
                 return
             }
             self.responseContinuation = cont
-            let t = SharedRelaySessionPool.shared.createAndRegisterTask(request: request, relay: self)
+            let t = s.dataTask(with: request)
             self.task = t
             lock.unlock()
             t.resume()
@@ -1899,9 +1850,10 @@ private final class UpstreamChunkRelay: @unchecked Sendable {
         }
     }
 
-    func handleResponse(
+    func urlSession(
+        _ session: URLSession,
         dataTask: URLSessionDataTask,
-        response: URLResponse,
+        didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         lock.lock()
@@ -1913,7 +1865,7 @@ private final class UpstreamChunkRelay: @unchecked Sendable {
         if isCanceled {
             cont?.resume(throwing: URLError(.cancelled))
             completionHandler(.cancel)
-            SharedRelaySessionPool.shared.unregister(taskId: dataTask.taskIdentifier)
+            session.invalidateAndCancel()
             return
         }
 
@@ -1923,11 +1875,11 @@ private final class UpstreamChunkRelay: @unchecked Sendable {
         } else {
             cont?.resume(throwing: URLError(.badServerResponse))
             completionHandler(.cancel)
-            SharedRelaySessionPool.shared.unregister(taskId: dataTask.taskIdentifier)
+            session.finishTasksAndInvalidate()
         }
     }
 
-    func handleData(dataTask: URLSessionDataTask, data: Data) {
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard !data.isEmpty else { return }
         onBytesRead?(Int64(data.count))
 
@@ -1950,7 +1902,6 @@ private final class UpstreamChunkRelay: @unchecked Sendable {
         if bufferedBytes >= Self.highWaterBytes && !isSuspended {
             isSuspended = true
             shouldSuspend = true
-            // P2：被背压挂起超过 60 秒直接 cancel，避免长期占住上游连接槽
             let item = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 if self.isCurrentlySuspended {
@@ -1971,7 +1922,7 @@ private final class UpstreamChunkRelay: @unchecked Sendable {
         }
     }
 
-    func handleComplete(error: Error?) {
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
         completed = true
         let timeoutItem = suspendTimeoutItem
@@ -1995,6 +1946,7 @@ private final class UpstreamChunkRelay: @unchecked Sendable {
             respCont?.resume(throwing: isCanceled ? URLError(.cancelled) : URLError(.cannotParseResponse))
             consumer?.resume(returning: nil)
         }
+        session.finishTasksAndInvalidate()
     }
 }
 
