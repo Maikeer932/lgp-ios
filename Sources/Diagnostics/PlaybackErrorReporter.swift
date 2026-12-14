@@ -98,9 +98,12 @@ final class PlaybackErrorReporter: @unchecked Sendable {
     }
 
     /// URL 脱敏：仅保留路径（绝不带 token/query/完整上游域名）；loopback 代理地址保留 `127.0.0.1:<port>/stream/<redacted>/<sess6>` 便于核对真机端口。
+    /// 注意：严禁在此回调用 `sanitizeText`，否则在 iOS 16 下 `URL(string:)` 对含中文/特殊字符的 URL 返回 nil 时会触发无限递归栈溢出闪退。
     static func sanitizeURL(_ raw: String) -> String {
-        guard let url = URL(string: raw) else {
-            return sanitizeText(raw)
+        let parsedURL = URL(string: raw)
+            ?? raw.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap { URL(string: $0) }
+        guard let url = parsedURL else {
+            return "<redacted-url>"
         }
         let host = url.host?.lowercased() ?? ""
         if host == "127.0.0.1" || host == "localhost" {
