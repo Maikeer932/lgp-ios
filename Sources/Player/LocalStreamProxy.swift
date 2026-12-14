@@ -1747,8 +1747,8 @@ private final class SharedRelaySessionPool: NSObject, URLSessionDataDelegate, @u
 
 /// R1：带硬背压的流式转发器（共用 SharedRelaySessionPool 长连接池：缓冲 >= 6MB 立即 suspend()，降到 <= 2MB 再 resume()）。
 private final class UpstreamChunkRelay: @unchecked Sendable {
-    private static let highWaterBytes = 6 * 1024 * 1024
-    private static let lowWaterBytes = 2 * 1024 * 1024
+    private static let highWaterBytes = 2 * 1024 * 1024
+    private static let lowWaterBytes = 512 * 1024
     private static let maxCoalesceBytes = 512 * 1024
 
     private let lock = NSLock()
