@@ -187,14 +187,13 @@ final class LocalStreamProxyTests: XCTestCase {
         let proxy = LocalStreamProxy(rangeCache: shortCache, resumeCache: resumeCache)
         defer { proxy.abortActiveUpstreams() }
 
-        let proxyURL = try XCTUnwrap(
-            await proxy.registerSession(
-                itemId: "proxy_item_1",
-                upstreamURL: URL(string: "https://example.invalid/video.mp4")!,
-                headers: [:],
-                isGallery: true
-            )
+        let rawProxyURL = await proxy.registerSession(
+            itemId: "proxy_item_1",
+            upstreamURL: URL(string: "https://example.invalid/video.mp4")!,
+            headers: [:],
+            isGallery: true
         )
+        let proxyURL = try XCTUnwrap(rawProxyURL)
 
         // 1. HEAD 本地直回总长
         var headReq = URLRequest(url: proxyURL)
@@ -246,14 +245,13 @@ final class LocalStreamProxyTests: XCTestCase {
         let proxy = LocalStreamProxy(rangeCache: shortCache, resumeCache: resumeCache)
         defer { proxy.abortActiveUpstreams() }
 
-        let proxyURL = try XCTUnwrap(
-            await proxy.registerSession(
-                itemId: "splice_item",
-                upstreamURL: upstream.url,
-                headers: [:],
-                isGallery: true
-            )
+        let rawProxyURL = await proxy.registerSession(
+            itemId: "splice_item",
+            upstreamURL: upstream.url,
+            headers: [:],
+            isGallery: true
         )
+        let proxyURL = try XCTUnwrap(rawProxyURL)
 
         var req = URLRequest(url: proxyURL)
         req.httpMethod = "GET"
@@ -295,14 +293,13 @@ final class LocalStreamProxyTests: XCTestCase {
         let proxy = LocalStreamProxy(rangeCache: shortCache, resumeCache: resumeCache)
         defer { proxy.abortActiveUpstreams() }
 
-        let proxyURL = try XCTUnwrap(
-            await proxy.registerSession(
-                itemId: "unknown_total_item",
-                upstreamURL: upstream.url,
-                headers: [:],
-                isGallery: true
-            )
+        let rawProxyURL = await proxy.registerSession(
+            itemId: "unknown_total_item",
+            upstreamURL: upstream.url,
+            headers: [:],
+            isGallery: true
         )
+        let proxyURL = try XCTUnwrap(rawProxyURL)
 
         var req = URLRequest(url: proxyURL)
         req.httpMethod = "GET"
@@ -340,14 +337,13 @@ final class LocalStreamProxyTests: XCTestCase {
         let proxy = LocalStreamProxy(rangeCache: shortCache, resumeCache: resumeCache)
         defer { proxy.abortActiveUpstreams() }
 
-        let proxyURL = try XCTUnwrap(
-            await proxy.registerSession(
-                itemId: "norange_item",
-                upstreamURL: upstream.url,
-                headers: [:],
-                isGallery: true
-            )
+        let rawProxyURL = await proxy.registerSession(
+            itemId: "norange_item",
+            upstreamURL: upstream.url,
+            headers: [:],
+            isGallery: true
         )
+        let proxyURL = try XCTUnwrap(rawProxyURL)
 
         // 不带 Range 头：应返回 206 完整总长 200 字节并拼接上游剩余 150 字节
         var req = URLRequest(url: proxyURL)
