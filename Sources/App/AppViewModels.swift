@@ -21,6 +21,8 @@ final class AppEnvironment: ObservableObject {
         }
     }
     @Published var presentedPlayback: PlaybackLaunchRequest? = nil
+    @Published var recentlyDismissedPlayer: Bool = false
+    private var dismissDeferTask: Task<Void, Never>? = nil
     @Published var showServerSwitchSheet: Bool = false
     @Published var scrollToTopToken: [LgBottomTab: Int] = [.home: 0, .rooms: 0, .settings: 0]
     @Published var activeServerVersion: Int = 0
@@ -315,6 +317,14 @@ final class AppEnvironment: ObservableObject {
             detailVMs[key]?.updateLocalPlaybackPosition(seconds: secs)
         }
         presentedPlayback = nil
+        // P6：播放器关闭后 1 秒内保持底部边缘手势延迟，防止快速返回误触回桌面
+        recentlyDismissedPlayer = true
+        dismissDeferTask?.cancel()
+        dismissDeferTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.recentlyDismissedPlayer = false
+        }
     }
 
     /// 仅在 -e2e-reset 下供连播 3 部用例在同一会话内切到下一部详情页。
@@ -1125,6 +1135,7 @@ final class SeriesViewModel: ObservableObject {
     @Published var allEpisodes: [EmbyItem] = []
     @Published var similarItems: [EmbyItem] = []
     @Published var selectedSeason: Int = 1
+    @Published var isFavorite: Bool
     @Published var isPlayed: Bool
     @Published var isLoading: Bool = false
     @Published var hasLoadedOnce: Bool = false
@@ -1134,6 +1145,7 @@ final class SeriesViewModel: ObservableObject {
         self.sessionStore = sessionStore
         self.seriesId = seriesId
         self.preview = preview
+        self.isFavorite = preview?.isFavorite ?? false
         self.isPlayed = preview?.isPlayed ?? false
     }
 
@@ -1149,6 +1161,7 @@ final class SeriesViewModel: ObservableObject {
 
         if let fetched = await detailTask {
             series = fetched
+            isFavorite = fetched.userData?.isFavorite ?? false
             isPlayed = fetched.userData?.played ?? false
         }
         if let eps = await episodesTask {
@@ -1163,6 +1176,19 @@ final class SeriesViewModel: ObservableObject {
             similarItems = sim
         }
         hasLoadedOnce = true
+    }
+
+    func toggleFavorite() async -> Bool? {
+        guard let active = sessionStore.activeServer, active.hasValidSession else { return nil }
+        let target = !isFavorite
+        isFavorite = target
+        do {
+            try await apiClient.setFavorite(userId: active.userId, itemId: seriesId, favorite: target)
+            return target
+        } catch {
+            isFavorite = !target
+            return nil
+        }
     }
 
     func togglePlayed() async {

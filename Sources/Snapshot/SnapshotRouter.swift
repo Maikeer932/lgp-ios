@@ -485,6 +485,8 @@ enum SnapshotRouter {
                     ("分级", "TV-MA"),
                     ("发行商", "流光动画社"),
                 ],
+                showWatchTogether: true,
+                isFavorite: true,
                 posterURL: portraitFixture,
                 ambientSampleURL: portraitFixture
             )
@@ -521,6 +523,8 @@ enum SnapshotRouter {
                     ("分级", "TV-MA"),
                     ("发行商", "流光动画社"),
                 ],
+                showWatchTogether: true,
+                isFavorite: true,
                 posterURL: portraitFixture,
                 ambientSampleURL: portraitFixture,
                 initialScrollAnchor: "series_info"

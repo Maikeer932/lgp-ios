@@ -340,8 +340,8 @@ jobs:
           git commit -m "artifact: liuguang-player iOS ${APP_VERSION} unsigned + screenshots (run_id=${GITHUB_RUN_ID}, sha=${GITHUB_SHA::12}, shots=${NEED_SHOTS})"
           git push -f origin HEAD:refs/heads/transfer/ipa
 
-      - name: Publish failure diagnostic log on error
-        if: failure() || steps.e2e.outcome == 'failure'
+      - name: Publish CI diagnostic log to transfer branch
+        if: always()
         run: |
           set -euo pipefail
           git config user.name 'Liuguang Build Relay'

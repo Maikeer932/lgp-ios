@@ -28,6 +28,8 @@ struct SeriesScreenContent: View {
     var stills: [DetailStillUi] = []
     var similarItems: [DetailSimilarUi] = []
     var infoPairs: [(String, String)] = []
+    var showWatchTogether: Bool = false
+    var isFavorite: Bool = false
     var isPlayed: Bool = false
     var posterURL: URL? = nil
     var ambientSampleURL: URL? = nil
@@ -38,6 +40,8 @@ struct SeriesScreenContent: View {
 
     var onBack: () -> Void = {}
     var onPrimaryPlay: () -> Void = {}
+    var onWatchTogether: () -> Void = {}
+    var onToggleFavorite: () -> Void = {}
     var onTogglePlayed: () -> Void = {}
     var onSelectSeason: ((Int) -> Void)? = nil
     var onEpisodeClick: (SeriesEpisodeCellUi) -> Void = { _ in }
@@ -63,6 +67,8 @@ struct SeriesScreenContent: View {
         stills: [DetailStillUi] = [],
         similarItems: [DetailSimilarUi] = [],
         infoPairs: [(String, String)] = [],
+        showWatchTogether: Bool = false,
+        isFavorite: Bool = false,
         isPlayed: Bool = false,
         posterURL: URL? = nil,
         ambientSampleURL: URL? = nil,
@@ -72,6 +78,8 @@ struct SeriesScreenContent: View {
         initialScrollAnchor: String? = nil,
         onBack: @escaping () -> Void = {},
         onPrimaryPlay: @escaping () -> Void = {},
+        onWatchTogether: @escaping () -> Void = {},
+        onToggleFavorite: @escaping () -> Void = {},
         onTogglePlayed: @escaping () -> Void = {},
         onSelectSeason: ((Int) -> Void)? = nil,
         onEpisodeClick: @escaping (SeriesEpisodeCellUi) -> Void = { _ in },
@@ -92,6 +100,8 @@ struct SeriesScreenContent: View {
         self.stills = stills
         self.similarItems = similarItems
         self.infoPairs = infoPairs
+        self.showWatchTogether = showWatchTogether
+        self.isFavorite = isFavorite
         self.isPlayed = isPlayed
         self.posterURL = posterURL
         self.ambientSampleURL = ambientSampleURL
@@ -101,6 +111,8 @@ struct SeriesScreenContent: View {
         self.initialScrollAnchor = initialScrollAnchor
         self.onBack = onBack
         self.onPrimaryPlay = onPrimaryPlay
+        self.onWatchTogether = onWatchTogether
+        self.onToggleFavorite = onToggleFavorite
         self.onTogglePlayed = onTogglePlayed
         self.onSelectSeason = onSelectSeason
         self.onEpisodeClick = onEpisodeClick
@@ -224,21 +236,26 @@ struct SeriesScreenContent: View {
                         .accessibilityIdentifier("detail_play_button")
                         .padding(.horizontal, 36)
 
-                        HStack(spacing: 6) {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 14, weight: .medium))
-                            Text("已看")
-                                .lgTextStyle(LgType.footnote.withWeight(.medium))
+                        // P5：与电影详情页 1:1 一致的操作行（一起看 → 收藏 → 已看，等宽均分、水平 36pt 对齐）
+                        LgGlassContainer(spacing: 8) {
+                            HStack(spacing: 8) {
+                                if showWatchTogether {
+                                    seriesActionPill(title: "一起看", systemImage: "person.2", activeColor: nil, action: onWatchTogether)
+                                }
+                                seriesActionPill(
+                                    title: isFavorite ? "已收藏" : "收藏",
+                                    systemImage: isFavorite ? "heart.fill" : "heart",
+                                    activeColor: isFavorite ? LgColors.favoritePink : nil,
+                                    action: onToggleFavorite
+                                )
+                                seriesActionPill(
+                                    title: "已看",
+                                    systemImage: "checkmark",
+                                    activeColor: isPlayed ? LgColors.success : nil,
+                                    action: onTogglePlayed
+                                )
+                            }
                         }
-                        .foregroundColor(isPlayed ? LgColors.success : Color.white.opacity(0.92))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 36)
-                        .lgLiquidGlassButton(
-                            shape: Capsule(style: .continuous),
-                            fill: isPlayed ? LgColors.success.opacity(0.18) : LgLiquidGlassDefaults.clearFill,
-                            useMaterial: false,
-                            action: onTogglePlayed
-                        )
                         .padding(.horizontal, 36)
                         .padding(.top, 10)
                     }
@@ -562,5 +579,24 @@ struct SeriesScreenContent: View {
         }
         .coordinateSpace(name: "seriesScrollSpace")
         .preferredColorScheme(.dark)
+    }
+
+    private func seriesActionPill(title: String, systemImage: String, activeColor: Color?, action: @escaping () -> Void) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: systemImage)
+                .font(.system(size: 14, weight: .medium))
+            Text(title)
+                .lgTextStyle(LgType.footnote.withWeight(.medium))
+                .lineLimit(1)
+        }
+        .foregroundColor(activeColor ?? Color.white.opacity(0.92))
+        .frame(maxWidth: .infinity)
+        .frame(height: 34)
+        .lgLiquidGlassButton(
+            shape: Capsule(style: .continuous),
+            fill: activeColor != nil ? activeColor!.opacity(0.18) : LgLiquidGlassDefaults.clearFill,
+            useMaterial: false,
+            action: action
+        )
     }
 }

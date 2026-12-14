@@ -50,6 +50,10 @@ final class LandscapePlayerHostingController<Content: View>: UIHostingController
     override var prefersHomeIndicatorAutoHidden: Bool {
         true
     }
+
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge {
+        .bottom
+    }
 }
 
 private final class OrientationTraceAnchorController: UIViewController {

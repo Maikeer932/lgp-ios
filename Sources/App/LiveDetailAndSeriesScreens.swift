@@ -272,6 +272,7 @@ struct LiveDetailScreen: View {
             pushTransitionSettled = false
             async let loadTask: Void = vm.ensureLoaded()
             try? await Task.sleep(nanoseconds: 320_000_000)
+            await Task.yield()
             if !Task.isCancelled {
                 pushTransitionSettled = true
             }
@@ -289,6 +290,7 @@ struct LiveDetailScreen: View {
             }
         }
         .id(vm.itemId)
+        .defersSystemGestures(on: .bottom)
         .lgHideNavBarWithSwipeBack()
     }
 }
@@ -301,6 +303,7 @@ struct LiveSeriesScreen: View {
     var containerWidth: CGFloat = 393
     @Environment(\.dismiss) private var dismiss
     @State private var photoViewerIndex: Int? = nil
+    @State private var pushTransitionSettled: Bool = false
 
     var body: some View {
         let series = vm.series
@@ -411,6 +414,8 @@ struct LiveSeriesScreen: View {
         let ambientURL: URL? = series.flatMap { env.apiClient.primaryImageURL(for: $0, maxWidth: 180) }
             ?? preview.flatMap { p in p.primaryImageTag.flatMap { env.apiClient.imageURL(itemId: p.id, maxWidth: 180, imageType: "Primary", tag: $0) } }
 
+        let showWatchTogether = GalleryFeatureGate.enableWatchParty(env.activeServer)
+
         ZStack {
             SeriesScreenContent(
                 title: title,
@@ -420,15 +425,17 @@ struct LiveSeriesScreen: View {
                 officialRating: series?.officialRating,
                 primaryButtonText: primaryAction?.label ?? "播放第 1 集",
                 overview: DetailPolicies.cleanOverview(series?.overview),
-                seasons: seasons,
+                seasons: pushTransitionSettled ? seasons : [],
                 selectedSeason: vm.selectedSeason,
-                episodes: episodeCells,
-                stills: stillsList,
-                similarItems: similarList,
-                infoPairs: infoPairs,
+                episodes: pushTransitionSettled ? episodeCells : [],
+                stills: pushTransitionSettled ? stillsList : [],
+                similarItems: pushTransitionSettled ? similarList : [],
+                infoPairs: pushTransitionSettled ? infoPairs : [],
+                showWatchTogether: showWatchTogether,
+                isFavorite: vm.isFavorite,
                 isPlayed: vm.isPlayed,
                 posterURL: posterURL,
-                ambientSampleURL: ambientURL,
+                ambientSampleURL: pushTransitionSettled ? ambientURL : nil,
                 heroFallbackColor: heroFallbackColor,
                 posterAspectRatio: series?.primaryImageAspectRatio ?? preview?.primaryImageAspectRatio,
                 containerWidth: containerWidth,
@@ -451,6 +458,18 @@ struct LiveSeriesScreen: View {
                             resumeTicks: ep.userData?.playbackPositionTicks ?? 0,
                             seriesId: vm.seriesId
                         )
+                    }
+                },
+                onWatchTogether: {
+                    env.bannerState.show("一起看暂未开放", tone: .info)
+                },
+                onToggleFavorite: {
+                    Task {
+                        if let newState = await vm.toggleFavorite() {
+                            env.bannerState.show(newState ? "已加入收藏" : "已取消收藏", tone: .success)
+                        } else {
+                            env.bannerState.show("操作失败，请稍后重试", tone: .danger)
+                        }
                     }
                 },
                 onTogglePlayed: {
@@ -493,9 +512,17 @@ struct LiveSeriesScreen: View {
                 .zIndex(50)
             }
         }
-        .task {
-            await vm.ensureLoaded()
+        .task(id: vm.seriesId) {
+            pushTransitionSettled = false
+            async let loadTask: Void = vm.ensureLoaded()
+            try? await Task.sleep(nanoseconds: 320_000_000)
+            await Task.yield()
+            if !Task.isCancelled {
+                pushTransitionSettled = true
+            }
+            await loadTask
         }
+        .defersSystemGestures(on: .bottom)
         .lgHideNavBarWithSwipeBack()
     }
 }

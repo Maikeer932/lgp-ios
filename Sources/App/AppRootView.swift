@@ -48,6 +48,7 @@ struct AppRootView: View {
             }
         }
         .background(PlayerFullScreenPresenter(env: env))
+        .defersSystemGestures(on: env.recentlyDismissedPlayer ? .bottom : [])
         .preferredColorScheme(.dark)
         .onAppear {
             crashMonitor.setPageProvider { [weak env] in
