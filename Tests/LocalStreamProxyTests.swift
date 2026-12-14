@@ -469,4 +469,51 @@ final class LocalStreamProxyTests: XCTestCase {
         XCTAssertEqual(k1, k2)
         XCTAssertEqual(LgImageCache.shared.cacheKeyPrefix(for: nil), "none")
     }
+
+    func testS3ParallelPrewarmAndInFlightHeadHandoffNoZeroZeroProbe() async throws {
+        let shortDir = makeTempDir("proxy_s3_short")
+        let resumeDir = makeTempDir("proxy_s3_resume")
+        defer {
+            try? FileManager.default.removeItem(at: shortDir)
+            try? FileManager.default.removeItem(at: resumeDir)
+        }
+
+        let fullPayload = Data((0..<4096).map { UInt8(($0 * 7) & 0xFF) })
+        let upstream = try LoopbackMockUpstreamServer(payload: fullPayload)
+        defer { upstream.stop() }
+
+        let proxy = LocalStreamProxy(
+            rangeCache: ShortTermRangeCache(directory: shortDir),
+            resumeCache: ResumeByteCache(directory: resumeDir)
+        )
+        defer { proxy.abortActiveUpstreams() }
+
+        proxy.prewarmHeadAndTail(
+            itemId: "s3_handoff_item",
+            streamURL: upstream.url,
+            headers: [:],
+            totalLength: Int64(fullPayload.count),
+            etag: nil,
+            lastModified: nil,
+            container: "mkv"
+        )
+
+        let rawURL = await proxy.registerSession(
+            itemId: "s3_handoff_item",
+            upstreamURL: upstream.url,
+            headers: [:],
+            isGallery: true,
+            knownTotalLength: Int64(fullPayload.count)
+        )
+        let proxyURL = try XCTUnwrap(rawURL)
+
+        var req = URLRequest(url: proxyURL)
+        req.httpMethod = "GET"
+        req.setValue("bytes=0-\(fullPayload.count - 1)", forHTTPHeaderField: "Range")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let http = try XCTUnwrap(resp as? HTTPURLResponse)
+        XCTAssertEqual(http.statusCode, 206)
+        XCTAssertEqual(data, fullPayload)
+        XCTAssertFalse(upstream.receivedRanges.contains("bytes=0-0"))
+    }
 }

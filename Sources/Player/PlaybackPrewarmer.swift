@@ -61,8 +61,8 @@ final class PlaybackPrewarmer: @unchecked Sendable {
 
     let redirectCache = RedirectUrlCache()
 
-    /// 供 T9 第 2/3 步注入：302 解析完成后触发头/尾/续播区间预读。
-    var onDirectStreamPrewarmed: ((_ itemId: String, _ finalURL: URL, _ headers: [String: String], _ totalLength: Int64, _ etag: String?, _ lastModified: String?, _ resumeTicks: Int64, _ runTimeTicks: Int64, _ container: String?) -> Void)?
+    /// S3：PlaybackInfo 拿到后直接触发并行头/尾/续播区间预读（不再发 bytes=0-0 探测）。
+    var onDirectStreamPrewarmed: ((_ itemId: String, _ streamURL: URL, _ redirectCacheKey: String, _ headers: [String: String], _ totalLength: Int64?, _ etag: String?, _ lastModified: String?, _ resumeTicks: Int64, _ runTimeTicks: Int64, _ container: String?) -> Void)?
 
     private struct CachedInfo {
         let itemId: String
@@ -75,6 +75,7 @@ final class PlaybackPrewarmer: @unchecked Sendable {
     private var activeDetailTask: Task<PlaybackInfoResponse?, Never>?
     private var activeDetailItemId: String?
     private var cachedInfos: [String: CachedInfo] = [:]
+    private var prewarmStartUptimeByItem: [String: TimeInterval] = [:]
 
     private lazy var probeSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -85,30 +86,42 @@ final class PlaybackPrewarmer: @unchecked Sendable {
     }()
 
     private init() {
-        onDirectStreamPrewarmed = { itemId, finalURL, headers, totalLength, etag, lastModified, resumeTicks, runTimeTicks, container in
+        onDirectStreamPrewarmed = { itemId, streamURL, redirectCacheKey, headers, totalLength, etag, lastModified, resumeTicks, runTimeTicks, container in
             LocalStreamProxy.shared.prewarmHeadAndTail(
                 itemId: itemId,
-                finalURL: finalURL,
+                streamURL: streamURL,
+                redirectCacheKey: redirectCacheKey,
                 headers: headers,
                 totalLength: totalLength,
                 etag: etag,
                 lastModified: lastModified,
                 container: container
             )
-            ResumeByteCache.shared.prewarmResumeRange(
-                itemId: itemId,
-                finalURL: finalURL,
-                headers: headers,
-                totalLength: totalLength,
-                etag: etag,
-                lastModified: lastModified,
-                resumeTicks: resumeTicks,
-                runTimeTicks: runTimeTicks
-            )
+            if let totalLength, totalLength > 0 {
+                ResumeByteCache.shared.prewarmResumeRange(
+                    itemId: itemId,
+                    finalURL: streamURL,
+                    headers: headers,
+                    totalLength: totalLength,
+                    etag: etag,
+                    lastModified: lastModified,
+                    resumeTicks: resumeTicks,
+                    runTimeTicks: runTimeTicks
+                )
+            }
         }
     }
 
-    /// 进入详情页调用：仅画廊服预取 PlaybackInfo 与 302 最终地址。
+    /// S3：查询该影片详情页预热开始至今的毫秒数（无记录返回 -1）。
+    func prewarmAgeMs(for itemId: String) -> Int {
+        lock.lock()
+        let started = prewarmStartUptimeByItem[itemId]
+        lock.unlock()
+        guard let started, started > 0 else { return -1 }
+        return max(0, Int(((ProcessInfo.processInfo.systemUptime - started) * 1000.0).rounded()))
+    }
+
+    /// 进入详情页调用：仅画廊服预取 PlaybackInfo，拿到后立即并行预读头/尾（彻底去掉 bytes=0-0 探测）。
     func prewarmDetail(
         itemId: String,
         apiClient: EmbyApiClient,
@@ -132,6 +145,7 @@ final class PlaybackPrewarmer: @unchecked Sendable {
         }
         activeDetailTask?.cancel()
         activeDetailItemId = itemId
+        prewarmStartUptimeByItem[itemId] = ProcessInfo.processInfo.systemUptime
         let task = Task<PlaybackInfoResponse?, Never> { [weak self] in
             guard let self else { return nil }
             do {
@@ -159,26 +173,23 @@ final class PlaybackPrewarmer: @unchecked Sendable {
                         token: token,
                         startTimeTicks: 0
                     )
-                    if !resolved.isTranscoding, let streamURL = URL(string: resolved.url) {
+                    if !resolved.isTranscoding, let streamURL = URL(string: resolved.url), !Task.isCancelled {
                         let headers = ["X-Emby-Authorization": authHeader]
-                        if let entry = await self.probeFinalRedirect(url: streamURL, headers: headers) {
-                            self.redirectCache.put(key: resolved.url, entry: entry)
-                            if let total = entry.totalLength, total > 0, !Task.isCancelled {
-                                let container = source.container ?? (source.path as NSString?)?.pathExtension
-                                let hook = self.onDirectStreamPrewarmed
-                                hook?(
-                                    itemId,
-                                    entry.finalURL,
-                                    headers,
-                                    total,
-                                    entry.etag,
-                                    entry.lastModified,
-                                    resumeTicks,
-                                    source.runTimeTicks ?? runTimeTicks,
-                                    container
-                                )
-                            }
-                        }
+                        let knownTotal = (source.size ?? 0) > 0 ? source.size : nil
+                        let container = source.container ?? (source.path as NSString?)?.pathExtension
+                        let hook = self.onDirectStreamPrewarmed
+                        hook?(
+                            itemId,
+                            streamURL,
+                            resolved.url,
+                            headers,
+                            knownTotal,
+                            nil,
+                            nil,
+                            resumeTicks,
+                            source.runTimeTicks ?? runTimeTicks,
+                            container
+                        )
                     }
                 }
                 return info
@@ -205,6 +216,7 @@ final class PlaybackPrewarmer: @unchecked Sendable {
     /// 任何一次真正开始播放时，作废其他条目的旧预取缓存。
     func invalidateAllOnPlaybackStart(exceptItemId: String) {
         ResumeByteCache.shared.cancelPrewarm()
+        LocalStreamProxy.shared.cancelPrewarms(exceptItemId: exceptItemId)
         lock.lock()
         if activeDetailItemId != exceptItemId {
             activeDetailTask?.cancel()
@@ -212,6 +224,7 @@ final class PlaybackPrewarmer: @unchecked Sendable {
             activeDetailItemId = nil
         }
         cachedInfos = cachedInfos.filter { $0.value.itemId == exceptItemId }
+        prewarmStartUptimeByItem = prewarmStartUptimeByItem.filter { $0.key == exceptItemId }
         lock.unlock()
     }
 

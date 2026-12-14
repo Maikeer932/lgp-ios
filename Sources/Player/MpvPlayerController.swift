@@ -104,6 +104,8 @@ final class MpvPlayerController: ObservableObject {
     private var lastProxyPortSnapshot: UInt16 = 0
     private var lastProxyProbeResult: String = "none"
     private var lastProxyProbeMs: Int = -1
+    private var lastPrewarmState: String = "none"
+    private var lastPrewarmAgeMs: Int = -1
     private var lastLoadUrlSanitized: String = "-"
     private var fallbackDirectReason: String = "none"
     private var firstByteReceivedForCurrentLoad: Bool = false
@@ -215,6 +217,8 @@ final class MpvPlayerController: ObservableObject {
         fallbackDirectReason = "none"
         lastProxyProbeResult = "none"
         lastProxyProbeMs = -1
+        lastPrewarmState = "none"
+        lastPrewarmAgeMs = -1
         didReportFailureForCurrentSession = false
         didReportFallbackForCurrentSession = false
         stageLoadfileSentMs = -1
@@ -353,7 +357,7 @@ final class MpvPlayerController: ObservableObject {
         let proxyFlag = isUsingProxyForCurrentLoad ? 1 : 0
         let fallbackFlag = didFallbackDirectOnce ? 1 : 0
         let resumeFlag = initialResumeTicks > 0 ? 1 : 0
-        let msg = "item=\(itemId) tap=0 presentDone=\(stagePresentDoneMs) loadfile=\(stageLoadfileSentMs) firstByte=\(stageFirstByteMs) firstFrame=\(stageFirstFrameMs) proxy=\(proxyFlag) fallback=\(fallbackFlag) resume=\(resumeFlag) proxyProbe=\(lastProxyProbeResult) probeMs=\(lastProxyProbeMs)"
+        let msg = "item=\(itemId) tap=0 presentDone=\(stagePresentDoneMs) loadfile=\(stageLoadfileSentMs) firstByte=\(stageFirstByteMs) firstFrame=\(stageFirstFrameMs) proxy=\(proxyFlag) fallback=\(fallbackFlag) resume=\(resumeFlag) proxyProbe=\(lastProxyProbeResult) probeMs=\(lastProxyProbeMs) prewarm=\(lastPrewarmState) prewarmAgeMs=\(lastPrewarmAgeMs)"
         let snap = PlaybackErrorReporter.shared.snapshotLines()
         var stackLines: [String] = [buildPStageLine(), buildProxySummaryLine()]
         stackLines.append(contentsOf: snap.proxyReqs.suffix(6))
@@ -536,6 +540,9 @@ final class MpvPlayerController: ObservableObject {
 
         do {
             let t0 = ProcessInfo.processInfo.systemUptime
+            let pwSnap = LocalStreamProxy.shared.prewarmStatus(for: itemId)
+            lastPrewarmState = pwSnap.state
+            lastPrewarmAgeMs = pwSnap.ageMs
             PlaybackPrewarmer.shared.invalidateAllOnPlaybackStart(exceptItemId: itemId)
             let info: PlaybackInfoResponse
             if forceFresh {
@@ -602,7 +609,7 @@ final class MpvPlayerController: ObservableObject {
                 lastProxyProbeResult = probeOutcome.probe.rawValue
                 lastProxyProbeMs = probeOutcome.probeMs
                 E2ETraceBuffer.recordPlayerDiag(
-                    "[E2E] PROXY item=\(itemId) seq=\(e2ePlaySeq) state=\(status.state) port=\(probeOutcome.port) probe=\(probeOutcome.probe.rawValue) probeMs=\(probeOutcome.probeMs)"
+                    "[E2E] PROXY item=\(itemId) seq=\(e2ePlaySeq) state=\(status.state) port=\(probeOutcome.port) probe=\(probeOutcome.probe.rawValue) probeMs=\(probeOutcome.probeMs) prewarm=\(lastPrewarmState) prewarmAgeMs=\(lastPrewarmAgeMs)"
                 )
                 if probeOutcome.port > 0, probeOutcome.probe != .fail {
                     let capturedApiClient = apiClient
@@ -615,6 +622,7 @@ final class MpvPlayerController: ObservableObject {
                         upstreamURL: upstreamURL,
                         headers: ["X-Emby-Authorization": authHeader],
                         isGallery: active.isGallery,
+                        knownTotalLength: source.size,
                         preferredPort: probeOutcome.port,
                         refreshCallback: {
                             guard let refreshed = try? await capturedApiClient.getPlaybackInfo(
