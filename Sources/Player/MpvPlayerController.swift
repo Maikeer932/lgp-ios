@@ -962,9 +962,8 @@ final class MpvPlayerController: ObservableObject {
             mpv_set_option_string(handle, "framedrop", "vo")
             mpv_set_option_string(handle, "vd-lavc-dr", "yes")
 
-            // 缓存与拖拽优化：普通模式 64MiB / 24MiB / 90s 预读（进度条清晰可见缓存段、区间内拖动秒播）；最大缓存模式 600s；
-            // 配合 LocalStreamProxy 首段 4MB 全速 + 12MB/s 平滑整形与禁 HTTP/3，彻底防止突发洪峰冲断 Wi-Fi；
-            // stream-buffer-size=256KiB 兼顾 4K 拉流速度与稳定；cache-pause-wait=0.15 减少拖动出画等待
+            // 缓存参数：恢复 197b646 丝滑配置（不手设 stream-buffer-size，cache-pause-wait=0.5 防鬼畜抖动），
+            // 保留普通模式 90s / 最大缓存 600s 预读让进度条缓冲段清晰可见
             mpv_set_option_string(handle, "cache", "yes")
             if maxCacheEnabled && activeMaxCacheMb > 0, let cacheDir = Self.prepareFreshMpvDiskCacheDir() {
                 let backMb = min(max(activeMaxCacheMb / 4, 32), 512)
@@ -976,12 +975,11 @@ final class MpvPlayerController: ObservableObject {
             } else {
                 mpv_set_option_string(handle, "cache-on-disk", "no")
                 mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
-                mpv_set_option_string(handle, "demuxer-max-back-bytes", "24MiB")
+                mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
                 mpv_set_option_string(handle, "demuxer-readahead-secs", PlaybackReadaheadPolicy.normalReadaheadSecs)
             }
-            mpv_set_option_string(handle, "stream-buffer-size", "256KiB")
             mpv_set_option_string(handle, "cache-pause-initial", "no")
-            mpv_set_option_string(handle, "cache-pause-wait", "0.15")
+            mpv_set_option_string(handle, "cache-pause-wait", "0.5")
             mpv_set_option_string(handle, "hr-seek", "no")
             mpv_set_option_string(handle, "demuxer-lavf-probesize", "2097152")
             mpv_set_option_string(handle, "demuxer-lavf-analyzeduration", "1.5")
