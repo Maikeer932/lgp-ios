@@ -261,6 +261,7 @@ struct LiveDetailScreen: View {
                 let line = "[E2E] DETAILPUSH id=\(vm.itemId) bodyBuildMs=\(bodyBuildMs)"
                 E2ETraceBuffer.recordPlayerDiag(line)
                 NSLog("%@", line)
+                env.completeDetailPushTimingReport(itemId: vm.itemId, bodyBuildMs: bodyBuildMs)
             }
             E2ETraceBuffer.record("detail.appear(\(vm.itemId))")
         }
@@ -511,6 +512,9 @@ struct LiveSeriesScreen: View {
                 .transition(.opacity)
                 .zIndex(50)
             }
+        }
+        .onAppear {
+            env.completeDetailPushTimingReport(itemId: vm.seriesId, bodyBuildMs: 0)
         }
         .task(id: vm.seriesId) {
             pushTransitionSettled = false
