@@ -336,7 +336,7 @@ final class MpvPlayerController: ObservableObject {
         if !forceReport {
             didReportFailureForCurrentSession = true
         }
-        let deviceStr = "\(sessionStore.deviceModel) (iOS \(UIDevice.current.systemVersion))"
+        let deviceStr = "\(SessionStore.resolveHardwareModelIdentifier()) (iOS \(UIDevice.current.systemVersion))"
         let message = "[\(trigger)] item=\(itemId) \(detail)"
         let payload = PlaybackErrorReporter.shared.buildPayload(
             appVersion: sessionStore.appVersion,
