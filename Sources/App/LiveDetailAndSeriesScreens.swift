@@ -21,14 +21,13 @@ struct LiveDetailScreen: View {
         let code = DetailPolicies.extractCode(from: rawTitle)
         let displayTitle = DetailPolicies.stripLeadingCode(rawTitle, code: code)
 
-        // 问题 E：始终固定使用 720px 高清海报（按下卡片时已预载进内存），进入详情页第一帧直接画出来，绝不先用小图再换大图
-        let posterMaxWidth = 720
+        // S2：始终与轮播及预热使用完全一致的 Primary 1080/q90 高清海报 URL（同 URL 同 cacheKey），进入详情页第一帧直接命中缓存画出来
         let posterURL: URL? = {
             if let item {
-                return env.apiClient.primaryImageURL(for: item, maxWidth: posterMaxWidth, preferThumb: false)
+                return env.detailHeroURL(for: item)
             }
-            if let preview, let tag = preview.primaryImageTag {
-                return env.apiClient.imageURL(itemId: preview.id, maxWidth: posterMaxWidth, imageType: "Primary", tag: tag)
+            if let preview {
+                return env.detailHeroURL(for: preview)
             }
             return nil
         }()
@@ -258,10 +257,11 @@ struct LiveDetailScreen: View {
             if !didLogBodyBuild {
                 didLogBodyBuild = true
                 let bodyBuildMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - bodyBuildStart) * 1000.0).rounded()))
-                let line = "[E2E] DETAILPUSH id=\(vm.itemId) bodyBuildMs=\(bodyBuildMs)"
+                let detailKey = LgImageCache.shared.cacheKeyPrefix(for: posterURL)
+                let line = "[E2E] DETAILPUSH id=\(vm.itemId) bodyBuildMs=\(bodyBuildMs) detailKey=\(detailKey)"
                 E2ETraceBuffer.recordPlayerDiag(line)
                 NSLog("%@", line)
-                env.completeDetailPushTimingReport(itemId: vm.itemId, bodyBuildMs: bodyBuildMs)
+                env.completeDetailPushTimingReport(itemId: vm.itemId, bodyBuildMs: bodyBuildMs, detailHeroKey: detailKey)
             }
             E2ETraceBuffer.record("detail.appear(\(vm.itemId))")
         }
@@ -407,8 +407,8 @@ struct LiveSeriesScreen: View {
             return pairs
         }()
 
-        let posterURL: URL? = series.flatMap { env.apiClient.primaryImageURL(for: $0, maxWidth: 720) }
-            ?? preview.flatMap { p in p.primaryImageTag.flatMap { env.apiClient.imageURL(itemId: p.id, maxWidth: 720, imageType: "Primary", tag: $0) } }
+        let posterURL: URL? = series.flatMap { env.detailHeroURL(for: $0) }
+            ?? preview.flatMap { env.detailHeroURL(for: $0) }
         let cardThumbURL: URL? = series.flatMap { env.apiClient.primaryImageURL(for: $0, maxWidth: 360) }
             ?? preview.flatMap { p in p.primaryImageTag.flatMap { env.apiClient.imageURL(itemId: p.id, maxWidth: 360, imageType: "Primary", tag: $0) } }
         let heroFallbackColor = env.heroFallbackColor(itemId: vm.seriesId, thumbURL: cardThumbURL)
@@ -514,7 +514,8 @@ struct LiveSeriesScreen: View {
             }
         }
         .onAppear {
-            env.completeDetailPushTimingReport(itemId: vm.seriesId, bodyBuildMs: 0)
+            let detailKey = LgImageCache.shared.cacheKeyPrefix(for: posterURL)
+            env.completeDetailPushTimingReport(itemId: vm.seriesId, bodyBuildMs: 0, detailHeroKey: detailKey)
         }
         .task(id: vm.seriesId) {
             pushTransitionSettled = false

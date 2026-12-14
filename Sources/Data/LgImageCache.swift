@@ -28,7 +28,7 @@ final class LgImageCache: @unchecked Sendable {
 
     init(diskDirectory: URL? = nil, urlSession: URLSession? = nil) {
         self.memoryCache.countLimit = 180
-        self.memoryCache.totalCostLimit = 36 * 1024 * 1024
+        self.memoryCache.totalCostLimit = 64 * 1024 * 1024
         self.screenScale = min(max(UIScreen.main.scale, 1.0), 3.0)
 
         let baseDir = diskDirectory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
@@ -167,9 +167,14 @@ final class LgImageCache: @unchecked Sendable {
         return Int(720 * screenScale)
     }
 
-    private func cacheKey(for url: URL) -> String {
+    func cacheKey(for url: URL) -> String {
         let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    func cacheKeyPrefix(for url: URL?, length: Int = 8) -> String {
+        guard let url else { return "none" }
+        return String(cacheKey(for: url).prefix(max(1, length)))
     }
 
     private func diskFileURL(for key: String) -> URL {

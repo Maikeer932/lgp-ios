@@ -165,6 +165,8 @@ final class AppEnvironment: ObservableObject {
         let waitMs: Int
         let heroDecodeMs: Int
         let heroSrc: String
+        let prewarmHeroKey: String
+        let navHeroKey: String
         let card360Mem: Bool
         let card360Disk: Bool
         let tapUptime: TimeInterval
@@ -174,9 +176,11 @@ final class AppEnvironment: ObservableObject {
     private var pendingNavTask: Task<Void, Never>? = nil
     private var pendingNavItemId: String? = nil
     private var pendingDetailPushTiming: PendingDetailPushTiming? = nil
+    private var prewarmedHeroKeyByItem: [String: String] = [:]
+    private var batchPrewarmTask: Task<Void, Never>? = nil
 
-    /// R3：详情页/剧集页 onAppear 后汇总并上报一次真机 DETAILPUSH 全链路耗时（仅测试期开关开启时发送）。
-    func completeDetailPushTimingReport(itemId: String, bodyBuildMs: Int) {
+    /// R3/S2：详情页/剧集页 onAppear 后汇总并上报一次真机 DETAILPUSH 全链路耗时与 heroKey 对比（仅测试期开关开启时发送）。
+    func completeDetailPushTimingReport(itemId: String, bodyBuildMs: Int, detailHeroKey: String = "none") {
         guard LgDiagnosticsSwitches.enableTestTimingReports else { return }
         guard let pending = pendingDetailPushTiming, pending.itemId == itemId else { return }
         pendingDetailPushTiming = nil
@@ -184,11 +188,13 @@ final class AppEnvironment: ObservableObject {
         let pushToAppearMs = max(0, Int(((now - pending.pushUptime) * 1000.0).rounded()))
         let tapToAppearMs = max(0, Int(((now - pending.tapUptime) * 1000.0).rounded()))
         let deviceStr = "\(SessionStore.resolveHardwareModelIdentifier()) (iOS \(UIDevice.current.systemVersion))"
-        let msg = "item=\(itemId) heroReady=\(pending.heroReady ? 1 : 0) waitMs=\(pending.waitMs) heroDecodeMs=\(pending.heroDecodeMs) heroSrc=\(pending.heroSrc) bodyBuildMs=\(bodyBuildMs) pushToAppearMs=\(pushToAppearMs) tapToAppearMs=\(tapToAppearMs)"
+        let msg = "item=\(itemId) heroReady=\(pending.heroReady ? 1 : 0) waitMs=\(pending.waitMs) heroDecodeMs=\(pending.heroDecodeMs) heroSrc=\(pending.heroSrc) bodyBuildMs=\(bodyBuildMs) pushToAppearMs=\(pushToAppearMs) tapToAppearMs=\(tapToAppearMs) prewarmKey=\(pending.prewarmHeroKey) detailKey=\(detailHeroKey)"
+        let sameKey = (pending.prewarmHeroKey != "none" && pending.prewarmHeroKey == detailHeroKey) ? 1 : 0
         let stackLines = [
             "DETAILPUSH id=\(itemId) heroReady=\(pending.heroReady ? 1 : 0) waitMs=\(pending.waitMs) heroDecodeMs=\(pending.heroDecodeMs) heroSrc=\(pending.heroSrc)",
             "DETAILAPPEAR id=\(itemId) bodyBuildMs=\(bodyBuildMs) pushToAppearMs=\(pushToAppearMs) tapToAppearMs=\(tapToAppearMs)",
-            "URLCHECK detailHeroMaxW=720 cardThumbMaxW=360 card360Mem=\(pending.card360Mem ? 1 : 0) card360Disk=\(pending.card360Disk ? 1 : 0)",
+            "HEROKEY prewarm=\(pending.prewarmHeroKey) nav=\(pending.navHeroKey) detail=\(detailHeroKey) same=\(sameKey)",
+            "URLCHECK detailHeroMaxW=1080 q=90 cardThumbMaxW=360 card360Mem=\(pending.card360Mem ? 1 : 0) card360Disk=\(pending.card360Disk ? 1 : 0)",
         ]
         PlaybackErrorReporter.shared.uploadTestTimingAsync(
             exceptionClass: "IOSDetailPushTiming",
@@ -203,17 +209,71 @@ final class AppEnvironment: ObservableObject {
         )
     }
 
-    /// 详情页固定使用的高清海报 URL（按下预载与详情页渲染共用完全一致的 URL）。
+    /// S2：详情页固定使用与轮播完全一致的 Primary 高清海报 URL（maxWidth=1080, quality=90），无 Primary tag 时回落。
     func detailHeroURL(for item: EmbyItem) -> URL? {
-        apiClient.primaryImageURL(for: item, maxWidth: 720, preferThumb: false)
+        if let hd = apiClient.primaryHdImageURL(for: item) {
+            return hd
+        }
+        return apiClient.primaryImageURL(for: item, maxWidth: 720, preferThumb: false)
+    }
+
+    /// S2：详情页/剧集页 preview 阶段使用的同款 Primary 高清海报 URL（与 detailHeroURL(for: EmbyItem) 100% 同 key）。
+    func detailHeroURL(for preview: EmbyItemPreview) -> URL? {
+        if let hd = apiClient.primaryHdImageURL(itemId: preview.id, tag: preview.primaryImageTag) {
+            return hd
+        }
+        return apiClient.imageURL(itemId: preview.id, maxWidth: 720, imageType: "Primary", tag: preview.primaryImageTag)
+    }
+
+    /// 记录轮播/预热已覆盖的 heroKey 前 8 位，供 S2 上报对比。
+    func recordPrewarmedHeroKey(for item: EmbyItem) {
+        guard let url = detailHeroURL(for: item) else { return }
+        prewarmedHeroKeyByItem[item.id] = LgImageCache.shared.cacheKeyPrefix(for: url)
     }
 
     /// 手指按下卡片时立即预下载并解码详情页高清海报进内存（只下载按下的那一张）。
     func prewarmDetailHero(for item: EmbyItem) {
         guard let url = detailHeroURL(for: item) else { return }
+        prewarmedHeroKeyByItem[item.id] = LgImageCache.shared.cacheKeyPrefix(for: url)
         if LgImageCache.shared.cachedImage(for: url) != nil { return }
         Task.detached(priority: .userInitiated) {
             _ = await LgImageCache.shared.loadImage(from: url)
+        }
+    }
+
+    /// S2：首页数据就绪后低优先级批量预热首屏高概率点击卡片的详情高清图（Primary 1080/q90），避免点击瞬间现拉网络。
+    func prewarmDetailHeroBatch(for items: [EmbyItem], maxCount: Int = 8) {
+        var targets: [(id: String, url: URL)] = []
+        var seen = Set<String>()
+        for item in items {
+            guard targets.count < maxCount else { break }
+            guard !seen.contains(item.id), let url = detailHeroURL(for: item) else { continue }
+            seen.insert(item.id)
+            prewarmedHeroKeyByItem[item.id] = LgImageCache.shared.cacheKeyPrefix(for: url)
+            if LgImageCache.shared.cachedImage(for: url) == nil {
+                targets.append((item.id, url))
+            }
+        }
+        guard !targets.isEmpty else { return }
+        batchPrewarmTask?.cancel()
+        batchPrewarmTask = Task.detached(priority: .utility) {
+            // 错开首页首屏卡片渲染高峰，随后两路并发静默预热进内存/磁盘缓存
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            let batchSize = 2
+            var idx = 0
+            while idx < targets.count && !Task.isCancelled {
+                let end = min(idx + batchSize, targets.count)
+                let slice = targets[idx..<end]
+                await withTaskGroup(of: Void.self) { group in
+                    for entry in slice {
+                        group.addTask {
+                            _ = await LgImageCache.shared.loadImage(from: entry.url)
+                        }
+                    }
+                }
+                idx = end
+            }
         }
     }
 
@@ -276,39 +336,61 @@ final class AppEnvironment: ObservableObject {
         let card360URL = apiClient.primaryImageURL(for: item, maxWidth: 360, preferThumb: false)
         let card360Mem = card360URL.map { LgImageCache.shared.cachedImage(for: $0) != nil } ?? false
         let card360Disk = card360URL.map { LgImageCache.shared.hasDiskCache(for: $0) } ?? false
+        let prewarmKey = prewarmedHeroKeyByItem[item.id] ?? "none"
 
         guard let heroURL = detailHeroURL(for: item) else {
-            let line = "[E2E] DETAILPUSH id=\(item.id) heroReady=0 waitMs=0 heroDecodeMs=0 heroSrc=net"
+            let line = "[E2E] DETAILPUSH id=\(item.id) heroReady=0 waitMs=0 heroDecodeMs=0 heroSrc=net prewarmKey=\(prewarmKey) detailKey=none"
             E2ETraceBuffer.recordPlayerDiag(line)
             NSLog("%@", line)
             pendingDetailPushTiming = PendingDetailPushTiming(
                 itemId: item.id, heroReady: false, waitMs: 0, heroDecodeMs: 0, heroSrc: "net",
+                prewarmHeroKey: prewarmKey, navHeroKey: "none",
                 card360Mem: card360Mem, card360Disk: card360Disk, tapUptime: tapUptime, pushUptime: tapUptime
             )
             navPath.append(targetRoute)
             return
         }
 
+        let navHeroKey = LgImageCache.shared.cacheKeyPrefix(for: heroURL)
+
         // 海报已在内存：立刻 push（0ms 等待）
         if LgImageCache.shared.cachedImage(for: heroURL) != nil {
-            let line = "[E2E] DETAILPUSH id=\(item.id) heroReady=1 waitMs=0 heroDecodeMs=0 heroSrc=mem"
+            let line = "[E2E] DETAILPUSH id=\(item.id) heroReady=1 waitMs=0 heroDecodeMs=0 heroSrc=mem prewarmKey=\(prewarmKey) detailKey=\(navHeroKey)"
             E2ETraceBuffer.recordPlayerDiag(line)
             NSLog("%@", line)
             pendingDetailPushTiming = PendingDetailPushTiming(
                 itemId: item.id, heroReady: true, waitMs: 0, heroDecodeMs: 0, heroSrc: "mem",
+                prewarmHeroKey: prewarmKey, navHeroKey: navHeroKey,
                 card360Mem: card360Mem, card360Disk: card360Disk, tapUptime: tapUptime, pushUptime: tapUptime
             )
             navPath.append(targetRoute)
             return
         }
 
-        // Q2/R3：海报尚未在内存时最多只等 120ms，等到了或超时都立刻 push
+        // S2：不在内存也不在磁盘时，不再白等网络超时阻塞点击；立刻后台拉取并 0ms 推入详情页
+        let hadDiskAtTap = LgImageCache.shared.hasDiskCache(for: heroURL)
+        if !hadDiskAtTap {
+            Task.detached(priority: .userInitiated) {
+                _ = await LgImageCache.shared.loadImage(from: heroURL)
+            }
+            let line = "[E2E] DETAILPUSH id=\(item.id) heroReady=0 waitMs=0 heroDecodeMs=-1 heroSrc=net prewarmKey=\(prewarmKey) detailKey=\(navHeroKey)"
+            E2ETraceBuffer.recordPlayerDiag(line)
+            NSLog("%@", line)
+            pendingDetailPushTiming = PendingDetailPushTiming(
+                itemId: item.id, heroReady: false, waitMs: 0, heroDecodeMs: -1, heroSrc: "net",
+                prewarmHeroKey: prewarmKey, navHeroKey: navHeroKey,
+                card360Mem: card360Mem, card360Disk: card360Disk, tapUptime: tapUptime, pushUptime: tapUptime
+            )
+            navPath.append(targetRoute)
+            return
+        }
+
+        // Q2/R3/S2：命中磁盘缓存时在后台并发解码，最多等 120ms，解码完成或超时均立即 push
         if pendingNavItemId == item.id { return }
         pendingNavTask?.cancel()
         pendingNavItemId = item.id
         let startUptime = tapUptime
         let itemId = item.id
-        let hadDiskAtTap = LgImageCache.shared.hasDiskCache(for: heroURL)
         pendingNavTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let decodeStart = ProcessInfo.processInfo.systemUptime
@@ -319,15 +401,15 @@ final class AppEnvironment: ObservableObject {
                 }
                 group.addTask {
                     try? await Task.sleep(nanoseconds: 120_000_000)
-                    return (false, hadDiskAtTap ? .disk : .net)
+                    return (false, .disk)
                 }
-                let first = await group.next() ?? (false, hadDiskAtTap ? .disk : .net)
+                let first = await group.next() ?? (false, .disk)
                 group.cancelAll()
                 if first.0 {
                     return first
                 }
                 if LgImageCache.shared.cachedImage(for: heroURL) != nil {
-                    return (true, hadDiskAtTap ? .disk : .mem)
+                    return (true, .disk)
                 }
                 return first
             }
@@ -336,12 +418,13 @@ final class AppEnvironment: ObservableObject {
             let waitMs = max(0, Int(((nowUptime - startUptime) * 1000.0).rounded()))
             let ready = raceResult.ready
             let heroDecodeMs = ready ? max(0, Int(((nowUptime - decodeStart) * 1000.0).rounded())) : -1
-            let srcLabel = (raceResult.src == .none ? (hadDiskAtTap ? "disk" : "net") : raceResult.src.rawValue)
-            let line = "[E2E] DETAILPUSH id=\(itemId) heroReady=\(ready ? 1 : 0) waitMs=\(waitMs) heroDecodeMs=\(heroDecodeMs) heroSrc=\(srcLabel)"
+            let srcLabel = (raceResult.src == .none ? "disk" : raceResult.src.rawValue)
+            let line = "[E2E] DETAILPUSH id=\(itemId) heroReady=\(ready ? 1 : 0) waitMs=\(waitMs) heroDecodeMs=\(heroDecodeMs) heroSrc=\(srcLabel) prewarmKey=\(prewarmKey) detailKey=\(navHeroKey)"
             E2ETraceBuffer.recordPlayerDiag(line)
             NSLog("%@", line)
             self.pendingDetailPushTiming = PendingDetailPushTiming(
                 itemId: itemId, heroReady: ready, waitMs: waitMs, heroDecodeMs: heroDecodeMs, heroSrc: srcLabel,
+                prewarmHeroKey: prewarmKey, navHeroKey: navHeroKey,
                 card360Mem: card360Mem, card360Disk: card360Disk, tapUptime: startUptime, pushUptime: nowUptime
             )
             self.pendingNavItemId = nil

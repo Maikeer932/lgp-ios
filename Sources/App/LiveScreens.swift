@@ -143,6 +143,9 @@ struct LiveHomeScreen: View {
                     },
                     onShowcaseIndexChanged: { idx in
                         currentShowcaseIndex = idx
+                        if idx >= 0 && idx < vm.showcaseItems.count {
+                            env.recordPrewarmedHeroKey(for: vm.showcaseItems[idx])
+                        }
                     },
                     onAllLibrariesClick: { env.navPath.append(.allLibraries) },
                     onLibraryClick: { lib in
@@ -196,6 +199,19 @@ struct LiveHomeScreen: View {
         }
         .task(id: env.activeServerVersion) {
             await vm.ensureLoaded()
+        }
+        .task(id: "\(env.activeServerVersion)-\(vm.showcaseItems.count)-\(vm.resumeItems.count)-\(vm.rowsByViewId.count)") {
+            var candidates: [EmbyItem] = []
+            candidates.append(contentsOf: vm.showcaseItems.prefix(2))
+            candidates.append(contentsOf: vm.resumeItems.prefix(4))
+            for view in vm.views.prefix(2) {
+                if let rowItems = vm.rowsByViewId[view.id] {
+                    candidates.append(contentsOf: rowItems.prefix(4))
+                }
+            }
+            if !candidates.isEmpty {
+                env.prewarmDetailHeroBatch(for: candidates, maxCount: 8)
+            }
         }
     }
 }

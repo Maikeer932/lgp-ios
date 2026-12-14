@@ -444,4 +444,29 @@ final class LocalStreamProxyTests: XCTestCase {
         XCTAssertEqual(outcome.probe, .ok)
         XCTAssertEqual(outcome.port, port2)
     }
+
+    func testDetailHeroURLAndCacheKeyPrefixConsistent() {
+        let suiteName = "lg.s2.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = SessionStore(userDefaults: defaults)
+        let client = EmbyApiClient(sessionStore: store)
+        let item = EmbyItem(
+            id: "93715",
+            name: "Sample",
+            type: "Movie",
+            imageTags: ["Primary": "tagABC123"]
+        )
+        let preview = EmbyItemPreview(item: item)
+        let hdFromItem = client.primaryHdImageURL(for: item)
+        let hdFromPreview = client.primaryHdImageURL(itemId: preview.id, tag: preview.primaryImageTag)
+        XCTAssertNotNil(hdFromItem)
+        XCTAssertEqual(hdFromItem, hdFromPreview)
+        XCTAssertTrue(hdFromItem?.absoluteString.contains("/Items/93715/Images/Primary?maxWidth=1080&quality=90&tag=tagABC123") == true)
+        let k1 = LgImageCache.shared.cacheKeyPrefix(for: hdFromItem)
+        let k2 = LgImageCache.shared.cacheKeyPrefix(for: hdFromPreview)
+        XCTAssertEqual(k1.count, 8)
+        XCTAssertEqual(k1, k2)
+        XCTAssertEqual(LgImageCache.shared.cacheKeyPrefix(for: nil), "none")
+    }
 }
