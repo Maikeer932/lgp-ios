@@ -340,9 +340,13 @@ struct PlayerCoreScreen: View {
                             .lgTextStyle(LgType.caption1, tabularNums: true)
                             .foregroundColor(.white)
 
-                        // P1：全宽可点可拖的高热区进度条（点击轨道任意位置或拖动均立刻触发 seek，解决真机原生 UISlider 点不动/难按中圆点的问题）
+                        // P1：全宽可点可拖的高热区进度条（1:1 对齐安卓三段轨道：未缓冲 15% / 已缓冲 48% / 已播放 96%）
                         PlayerSeekBar(
                             value: draggingProgress ?? controller.positionSeconds,
+                            bufferedSeconds: min(
+                                max(controller.durationSeconds, 1),
+                                controller.positionSeconds + max(0, controller.bufferAheadSeconds)
+                            ),
                             duration: max(controller.durationSeconds, 1),
                             onChanged: { newVal in
                                 draggingProgress = newVal
@@ -641,9 +645,10 @@ private struct ThreeFingerTapOverlay: UIViewRepresentable {
     }
 }
 
-/// P1：高热区可点可拖播放器进度条（44pt 垂直热区，支持点击轨道任意位置直接跳转及拖动松手跳转）。
+/// P1：高热区可点可拖播放器进度条（44pt 垂直热区，1:1 对齐安卓三段轨道：未缓冲 15% / 已缓冲 48% / 已播放 96%）。
 private struct PlayerSeekBar: View {
     let value: Double
+    let bufferedSeconds: Double
     let duration: Double
     var onChanged: (Double) -> Void
     var onEnded: (Double) -> Void
@@ -655,18 +660,37 @@ private struct PlayerSeekBar: View {
         return CGFloat(min(max(value / duration, 0), 1))
     }
 
+    private var bufferedFraction: CGFloat {
+        guard duration > 0 else { return 0 }
+        let clampedBuf = min(max(bufferedSeconds, value), duration)
+        return CGFloat(min(max(clampedBuf / duration, 0), 1))
+    }
+
     var body: some View {
         GeometryReader { geo in
             let w = max(geo.size.width, 1)
             let thumbX = w * fraction
+            let bufW = w * bufferedFraction
+            let trackH: CGFloat = isDragging ? 8 : 6
             ZStack(alignment: .leading) {
+                // 未缓冲底轨 白 15%
                 Capsule(style: .continuous)
-                    .fill(Color.white.opacity(0.28))
-                    .frame(height: isDragging ? 6 : 4)
+                    .fill(Color.white.opacity(0.15))
+                    .frame(height: trackH)
 
-                Capsule(style: .continuous)
-                    .fill(Color.white)
-                    .frame(width: max(0, thumbX), height: isDragging ? 6 : 4)
+                // 已缓冲段 白 48%
+                if bufW > 0 {
+                    Capsule(style: .continuous)
+                        .fill(Color.white.opacity(0.48))
+                        .frame(width: bufW, height: trackH)
+                }
+
+                // 已播放段 白 96%
+                if thumbX > 0 {
+                    Capsule(style: .continuous)
+                        .fill(Color.white.opacity(0.96))
+                        .frame(width: thumbX, height: trackH)
+                }
 
                 Circle()
                     .fill(Color.white)
