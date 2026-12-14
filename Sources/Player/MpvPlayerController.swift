@@ -286,6 +286,14 @@ final class MpvPlayerController: ObservableObject {
         LocalStreamProxy.shared.abortActiveUpstreams()
         ShortTermRangeCache.shared.pruneExpired()
         ResumeByteCache.shared.enforceCaps()
+        let capturedItemIdForDiag = itemId
+        Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            let snap = LocalStreamProxy.shared.diagnosticsSnapshot(itemId: capturedItemIdForDiag)
+            let line = "[E2E] PROXYUP active=\(snap.activeCount) bytesTotal=\(snap.bytesTotal)"
+            E2ETraceBuffer.recordPlayerDiag(line)
+            NSLog("%@", line)
+        }
         E2ETraceBuffer.record("mpv.shutdownStart(\(itemId),rep=\(didReportPlaying ? 1 : 0))")
 
         progressTimerTask?.cancel()
