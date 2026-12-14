@@ -548,6 +548,7 @@ final class MpvPlayerController: ObservableObject {
         LocalStreamProxy.shared.abortActiveUpstreams()
         ShortTermRangeCache.shared.pruneExpired()
         ResumeByteCache.shared.enforceCaps()
+        Self.clearMpvDiskCacheDirAsync()
         let capturedItemIdForDiag = itemId
         Task.detached(priority: .utility) {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -863,9 +864,32 @@ final class MpvPlayerController: ObservableObject {
 
     // MARK: - libmpv 后台初始化与事件循环（§6.3 & 问题 A/C/D）
 
+    private nonisolated static func mpvDiskCacheDirectoryURL() -> URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("lg_mpv_disk_cache", isDirectory: true)
+    }
+
+    private nonisolated static func prepareFreshMpvDiskCacheDir() -> String? {
+        guard let dir = mpvDiskCacheDirectoryURL() else { return nil }
+        try? FileManager.default.removeItem(at: dir)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.path
+    }
+
+    private nonisolated static func clearMpvDiskCacheDirAsync() {
+        guard let dir = mpvDiskCacheDirectoryURL() else { return }
+        DispatchQueue.global(qos: .utility).async {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
     private func initMpvAsyncAndRunLoop(wid: Int64, decodeMode: DecodeModeOption, caPath: String?) {
         let playSeq = e2ePlaySeq
         let renderPreset = activeRenderPreset
+        let maxCacheEnabled = sessionStore.isPlayerMaxCacheEnabled
+        let activeMaxCacheMb = LgNetworkMonitor.shared.isWiFiOrWired
+            ? sessionStore.playerMaxCacheWifiMb
+            : sessionStore.playerMaxCacheMobileMb
         let bundledFontsDir: String? = {
             if let path = Bundle.main.resourceURL?.appendingPathComponent("Fonts", isDirectory: true).path,
                FileManager.default.fileExists(atPath: path) {
@@ -898,15 +922,23 @@ final class MpvPlayerController: ObservableObject {
 
             // R1：严格对齐安卓 PlayerController.kt 297–326 行（不设 cache-secs；probesize=2097152；analyzeduration=1.5；network-timeout=20）
             mpv_set_option_string(handle, "cache", "yes")
-            mpv_set_option_string(handle, "cache-on-disk", "no")
+            if maxCacheEnabled && activeMaxCacheMb > 0, let cacheDir = Self.prepareFreshMpvDiskCacheDir() {
+                let backMb = min(max(activeMaxCacheMb / 4, 32), 512)
+                mpv_set_option_string(handle, "cache-on-disk", "yes")
+                mpv_set_option_string(handle, "demuxer-cache-dir", cacheDir)
+                mpv_set_option_string(handle, "demuxer-max-bytes", "\(activeMaxCacheMb)MiB")
+                mpv_set_option_string(handle, "demuxer-max-back-bytes", "\(backMb)MiB")
+            } else {
+                mpv_set_option_string(handle, "cache-on-disk", "no")
+                mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
+                mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
+            }
             mpv_set_option_string(handle, "cache-pause-initial", "no")
             mpv_set_option_string(handle, "cache-pause-wait", "0.2")
             mpv_set_option_string(handle, "hr-seek", "no")
             mpv_set_option_string(handle, "demuxer-readahead-secs", "5")
             mpv_set_option_string(handle, "demuxer-lavf-probesize", "2097152")
             mpv_set_option_string(handle, "demuxer-lavf-analyzeduration", "1.5")
-            mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
-            mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
 
             mpv_set_option_string(handle, "network-timeout", "20")
             mpv_set_option_string(handle, "tls-verify", "yes")
@@ -1297,10 +1329,15 @@ final class MpvPlayerController: ObservableObject {
         isLoading = false
         isBuffering = false
 
-        if usedResumeZeroReadahead, let handle = mpv {
-            usedResumeZeroReadahead = false
-            let steady = PlaybackReadaheadPolicy.steadyStateReadaheadSecs(maxCacheEnabled: false)
-            setMpvStringAsync(handle: handle, name: "demuxer-readahead-secs", value: steady)
+        if let handle = mpv {
+            if usedResumeZeroReadahead {
+                usedResumeZeroReadahead = false
+                let steady = PlaybackReadaheadPolicy.steadyStateReadaheadSecs(maxCacheEnabled: sessionStore.isPlayerMaxCacheEnabled)
+                setMpvStringAsync(handle: handle, name: "demuxer-readahead-secs", value: steady)
+            } else if !firstFrameReported && sessionStore.isPlayerMaxCacheEnabled {
+                let steady = PlaybackReadaheadPolicy.steadyStateReadaheadSecs(maxCacheEnabled: true)
+                setMpvStringAsync(handle: handle, name: "demuxer-readahead-secs", value: steady)
+            }
         }
 
         if firstFrameReported {

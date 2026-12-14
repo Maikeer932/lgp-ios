@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Security
 import UIKit
 
@@ -98,6 +99,13 @@ final class SessionStore: ObservableObject, @unchecked Sendable {
     static let defaultPlayerMaxCacheWifiMb = 500
     static let defaultPlayerMaxCacheMobileMb = 150
     static let allowedPlayerMaxCacheMb = [150, 300, 500, 1024, 2048, 4096]
+
+    static func formatPlayerCacheMb(_ mb: Int) -> String {
+        if mb >= 1024 && mb % 1024 == 0 {
+            return "\(mb / 1024)G"
+        }
+        return "\(mb)M"
+    }
 
     private enum Keys {
         static let deviceId = "lg_device_id"
@@ -436,5 +444,32 @@ final class SessionStore: ObservableObject, @unchecked Sendable {
         }
         servers = list
         activeServer = resolvedActive
+    }
+}
+
+/// 轻量网络类型监听器（基于 NWPathMonitor，实时区分 Wi-Fi/有线 与 移动蜂窝网络，供播放器最大缓存策略使用）。
+final class LgNetworkMonitor: @unchecked Sendable {
+    static let shared = LgNetworkMonitor()
+
+    private let monitor = NWPathMonitor()
+    private let queue = DispatchQueue(label: "com.liuguang.player.netmonitor", qos: .utility)
+    private let lock = NSLock()
+    private var _isWiFiOrWired: Bool = true
+
+    var isWiFiOrWired: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isWiFiOrWired
+    }
+
+    private init() {
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let wifiOrWired = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet) || !path.usesInterfaceType(.cellular)
+            self.lock.lock()
+            self._isWiFiOrWired = wifiOrWired
+            self.lock.unlock()
+        }
+        monitor.start(queue: queue)
     }
 }

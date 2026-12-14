@@ -37,6 +37,7 @@ struct SettingsScreenContent: View {
     let isConnected: Bool
     let routes: [SettingsRouteRowUi]
     let diskCacheMB: Double
+    var playerMaxCacheText: String = "已禁用"
     var showDiagnostics: Bool = false
     var totalApiCount: Int = 0
     var imageNetworkCount: Int = 0
@@ -47,6 +48,7 @@ struct SettingsScreenContent: View {
     var onManageServers: () -> Void = {}
     var onSelectRoute: (Int) -> Void = { _ in }
     var onRefreshDiagnostics: () -> Void = {}
+    var onClickPlayerMaxCache: () -> Void = {}
     var onClearDiskCache: () -> Void = {}
     var onLogout: () -> Void = {}
 
@@ -121,6 +123,14 @@ struct SettingsScreenContent: View {
                             // 存储与账号
                             LgGroupedSection(header: "缓存与账号") {
                                 LgGroupedRow(
+                                    title: "最大缓存",
+                                    subtitle: "按 Wi-Fi / 移动网络预缓存，退出播放自动清除",
+                                    leadingSystemImage: "internaldrive",
+                                    trailing: .chevron(value: playerMaxCacheText),
+                                    onClick: onClickPlayerMaxCache
+                                )
+                                .accessibilityIdentifier("settings_max_cache_row")
+                                LgGroupedRow(
                                     title: "清空图片磁盘缓存",
                                     subtitle: String(format: "已用 %.1f MB", diskCacheMB),
                                     leadingSystemImage: "trash",
@@ -159,10 +169,27 @@ struct SettingsPlaceholderScreen: View {
         apiCounts: [:], imageNetworkCount: 0, otherTopPaths: [], playbackInfoByReason: [:]
     )
     @State private var worstPerMinute: (path: String, count: Int) = ("", 0)
+    @State private var showMaxCacheSheet: Bool = false
+    @State private var maxCacheEnabled: Bool = false
+    @State private var maxCacheWifiMb: Int = SessionStore.defaultPlayerMaxCacheWifiMb
+    @State private var maxCacheMobileMb: Int = SessionStore.defaultPlayerMaxCacheMobileMb
 
     private var isE2EMode: Bool {
         CommandLine.arguments.contains("-e2e-reset")
             || ProcessInfo.processInfo.environment["LG_E2E_RESET"] == "1"
+    }
+
+    private func reloadMaxCacheState() {
+        maxCacheEnabled = env.sessionStore.isPlayerMaxCacheEnabled
+        maxCacheWifiMb = env.sessionStore.playerMaxCacheWifiMb
+        maxCacheMobileMb = env.sessionStore.playerMaxCacheMobileMb
+    }
+
+    private var playerMaxCacheSummary: String {
+        if maxCacheEnabled {
+            return "Wi-Fi \(SessionStore.formatPlayerCacheMb(maxCacheWifiMb)) / 移动 \(SessionStore.formatPlayerCacheMb(maxCacheMobileMb))"
+        }
+        return "已禁用"
     }
 
     private func reloadDiagnostics() {
@@ -183,44 +210,167 @@ struct SettingsPlaceholderScreen: View {
             )
         }
 
-        SettingsScreenContent(
-            serverName: active?.displayName ?? "未连接",
-            activeUrl: active?.activeUrl ?? "点击管理或切换服务器",
-            username: active?.username,
-            isConnected: active?.hasValidSession == true,
-            routes: routes,
-            diskCacheMB: Double(LgImageCache.shared.currentDiskUsageBytes()) / (1024 * 1024),
-            showDiagnostics: isE2EMode,
-            totalApiCount: snapshot.totalApiCount,
-            imageNetworkCount: snapshot.imageNetworkCount,
-            worstPerMinutePath: worstPerMinute.path,
-            worstPerMinuteCount: worstPerMinute.count,
-            scrollToTopToken: env.scrollToTopToken[.settings, default: 0],
-            onManageServers: { env.navPath.append(.manageServers) },
-            onSelectRoute: { idx in
-                guard let active else { return }
-                env.sessionStore.updateServer(id: active.id) { cur in
-                    var copy = cur
-                    copy.activeUrlIndex = idx
-                    copy.lockedUrlIndex = idx
-                    return copy
-                }
-                env.activeServerVersion += 1
-                env.bannerState.show("已切换线路", tone: .success)
-            },
-            onRefreshDiagnostics: { reloadDiagnostics() },
-            onClearDiskCache: {
-                LgImageCache.shared.clearAll()
-                ShortTermRangeCache.shared.clearAll()
-                ResumeByteCache.shared.clearAll()
-                PlaybackPrewarmer.shared.redirectCache.clearAll()
-                env.bannerState.show("已清空全部缓存", tone: .success)
-            },
-            onLogout: { env.logoutActiveServer() }
-        )
-        .onAppear { reloadDiagnostics() }
-        .onChange(of: env.selectedTab) { tab in
-            if tab == .settings { reloadDiagnostics() }
+        ZStack {
+            SettingsScreenContent(
+                serverName: active?.displayName ?? "未连接",
+                activeUrl: active?.activeUrl ?? "点击管理或切换服务器",
+                username: active?.username,
+                isConnected: active?.hasValidSession == true,
+                routes: routes,
+                diskCacheMB: Double(LgImageCache.shared.currentDiskUsageBytes()) / (1024 * 1024),
+                playerMaxCacheText: playerMaxCacheSummary,
+                showDiagnostics: isE2EMode,
+                totalApiCount: snapshot.totalApiCount,
+                imageNetworkCount: snapshot.imageNetworkCount,
+                worstPerMinutePath: worstPerMinute.path,
+                worstPerMinuteCount: worstPerMinute.count,
+                scrollToTopToken: env.scrollToTopToken[.settings, default: 0],
+                onManageServers: { env.navPath.append(.manageServers) },
+                onSelectRoute: { idx in
+                    guard let active else { return }
+                    env.sessionStore.updateServer(id: active.id) { cur in
+                        var copy = cur
+                        copy.activeUrlIndex = idx
+                        copy.lockedUrlIndex = idx
+                        return copy
+                    }
+                    env.activeServerVersion += 1
+                    env.bannerState.show("已切换线路", tone: .success)
+                },
+                onRefreshDiagnostics: { reloadDiagnostics() },
+                onClickPlayerMaxCache: {
+                    reloadMaxCacheState()
+                    showMaxCacheSheet = true
+                },
+                onClearDiskCache: {
+                    LgImageCache.shared.clearAll()
+                    ShortTermRangeCache.shared.clearAll()
+                    ResumeByteCache.shared.clearAll()
+                    PlaybackPrewarmer.shared.redirectCache.clearAll()
+                    env.bannerState.show("已清空全部缓存", tone: .success)
+                },
+                onLogout: { env.logoutActiveServer() }
+            )
+
+            LgBottomSheet(
+                isPresented: $showMaxCacheSheet,
+                title: "播放器最大缓存",
+                fitContent: true,
+                maxHeightRatio: 0.78
+            ) {
+                PlayerMaxCacheSheetContent(
+                    enabled: $maxCacheEnabled,
+                    wifiMb: $maxCacheWifiMb,
+                    mobileMb: $maxCacheMobileMb,
+                    onToggleEnabled: { next in
+                        maxCacheEnabled = next
+                        env.sessionStore.isPlayerMaxCacheEnabled = next
+                    },
+                    onSelectWifiMb: { mb in
+                        maxCacheWifiMb = mb
+                        env.sessionStore.playerMaxCacheWifiMb = mb
+                    },
+                    onSelectMobileMb: { mb in
+                        maxCacheMobileMb = mb
+                        env.sessionStore.playerMaxCacheMobileMb = mb
+                    }
+                )
+            }
         }
+        .onAppear {
+            reloadDiagnostics()
+            reloadMaxCacheState()
+        }
+        .onChange(of: env.selectedTab) { tab in
+            if tab == .settings {
+                reloadDiagnostics()
+                reloadMaxCacheState()
+            }
+        }
+    }
+}
+
+/// 1:1 对齐安卓 SettingsScreen.kt:1010-1120：Wi-Fi / 移动网络最大缓存弹层。
+private struct PlayerMaxCacheSheetContent: View {
+    @Binding var enabled: Bool
+    @Binding var wifiMb: Int
+    @Binding var mobileMb: Int
+    var onToggleEnabled: (Bool) -> Void
+    var onSelectWifiMb: (Int) -> Void
+    var onSelectMobileMb: (Int) -> Void
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 8),
+        GridItem(.flexible(), spacing: 8),
+        GridItem(.flexible(), spacing: 8),
+    ]
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 16) {
+                LgGroupedSection {
+                    LgGroupedRow(
+                        title: "启用播放器最大缓存",
+                        subtitle: "开启后按网络类型预缓存视频，退出播放后自动清除",
+                        trailing: .toggle(isOn: Binding(
+                            get: { enabled },
+                            set: { onToggleEnabled($0) }
+                        )),
+                        showDivider: false
+                    )
+                }
+
+                if enabled {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Wi-Fi 网络最大缓存")
+                            .lgTextStyle(LgType.caption1.withWeight(.medium))
+                            .foregroundColor(LgColors.label2)
+                        LazyVGrid(columns: columns, spacing: 8) {
+                            ForEach(SessionStore.allowedPlayerMaxCacheMb, id: \.self) { mb in
+                                cacheOptionChip(mb: mb, selected: mb == wifiMb) {
+                                    onSelectWifiMb(mb)
+                                }
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("移动网络最大缓存")
+                            .lgTextStyle(LgType.caption1.withWeight(.medium))
+                            .foregroundColor(LgColors.label2)
+                        LazyVGrid(columns: columns, spacing: 8) {
+                            ForEach(SessionStore.allowedPlayerMaxCacheMb, id: \.self) { mb in
+                                cacheOptionChip(mb: mb, selected: mb == mobileMb) {
+                                    onSelectMobileMb(mb)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Text("缓存仅在当前播放期间有效，退出播放页后将自动彻底删除，不会长期占用手机存储。")
+                    .lgTextStyle(LgType.caption2)
+                    .foregroundColor(LgColors.label3)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+        }
+    }
+
+    private func cacheOptionChip(mb: Int, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(SessionStore.formatPlayerCacheMb(mb))
+                .lgTextStyle(LgType.subhead.withWeight(selected ? .semibold : .regular), tabularNums: true)
+                .foregroundColor(selected ? LgColors.tint : LgColors.label)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .background(selected ? LgColors.tint.opacity(0.22) : Color.white.opacity(0.06))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(selected ? LgColors.tint.opacity(0.65) : Color.white.opacity(0.14), lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
     }
 }
