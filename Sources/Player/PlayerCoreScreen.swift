@@ -151,20 +151,18 @@ struct PlayerCoreScreen: View {
                             .lgTextStyle(LgType.caption1, tabularNums: true)
                             .foregroundColor(.white)
 
-                        Slider(
-                            value: Binding(
-                                get: { draggingProgress ?? controller.positionSeconds },
-                                set: { draggingProgress = $0 }
-                            ),
-                            in: 0...max(controller.durationSeconds, 1),
-                            onEditingChanged: { editing in
-                                if !editing, let target = draggingProgress {
-                                    draggingProgress = nil
-                                    controller.seek(toSeconds: target)
-                                }
+                        // P1：全宽可点可拖的高热区进度条（点击轨道任意位置或拖动均立刻触发 seek，解决真机原生 UISlider 点不动/难按中圆点的问题）
+                        PlayerSeekBar(
+                            value: draggingProgress ?? controller.positionSeconds,
+                            duration: max(controller.durationSeconds, 1),
+                            onChanged: { newVal in
+                                draggingProgress = newVal
+                            },
+                            onEnded: { target in
+                                draggingProgress = nil
+                                controller.seek(toSeconds: target)
                             }
                         )
-                        .tint(.white)
                         .accessibilityIdentifier("player_seek_slider")
 
                         Text(TimeTicks.formatSeconds(Int64(controller.durationSeconds)))
@@ -381,5 +379,58 @@ private struct ThreeFingerTapOverlay: UIViewRepresentable {
         @objc func handleTap() {
             onThreeFingerTap()
         }
+    }
+}
+
+/// P1：高热区可点可拖播放器进度条（44pt 垂直热区，支持点击轨道任意位置直接跳转及拖动松手跳转）。
+private struct PlayerSeekBar: View {
+    let value: Double
+    let duration: Double
+    var onChanged: (Double) -> Void
+    var onEnded: (Double) -> Void
+
+    @State private var isDragging: Bool = false
+
+    private var fraction: CGFloat {
+        guard duration > 0 else { return 0 }
+        return CGFloat(min(max(value / duration, 0), 1))
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = max(geo.size.width, 1)
+            let thumbX = w * fraction
+            ZStack(alignment: .leading) {
+                Capsule(style: .continuous)
+                    .fill(Color.white.opacity(0.28))
+                    .frame(height: isDragging ? 6 : 4)
+
+                Capsule(style: .continuous)
+                    .fill(Color.white)
+                    .frame(width: max(0, thumbX), height: isDragging ? 6 : 4)
+
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: isDragging ? 18 : 14, height: isDragging ? 18 : 14)
+                    .shadow(color: Color.black.opacity(0.35), radius: 3, x: 0, y: 1)
+                    .offset(x: min(max(thumbX - (isDragging ? 9 : 7), 0), max(w - (isDragging ? 18 : 14), 0)))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { g in
+                        isDragging = true
+                        let pct = min(max(Double(g.location.x / w), 0), 1)
+                        onChanged(pct * duration)
+                    }
+                    .onEnded { g in
+                        isDragging = false
+                        let pct = min(max(Double(g.location.x / w), 0), 1)
+                        onEnded(pct * duration)
+                    }
+            )
+        }
+        .frame(height: 44)
     }
 }

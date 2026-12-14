@@ -727,77 +727,90 @@ final class E2ESmokeTests: XCTestCase {
                 ? E2EThresholds.manualHighBitrateStartupMaxSec
                 : E2EThresholds.autoPlayStartupMaxSec
 
-            // M1-P2：只对 93715 第 1 部在播放完成后做拖动（seek）测试，跳到片长 50% 处，读数以 App 侧 SEEKTRACE 为准
+            // P1（Claude 授权）：对 93715 第 1 部测两次拖动：50% 和 90%，两次都要求 advancedAfter >= 3
             if seqIdx == 0 && itemId == "93715" {
                 let dur = latestSnap.dur
-                let posBeforeSeek = latestSnap.pos
-                let thumbDx = dur > 0 ? max(0.02, min(0.95, posBeforeSeek / dur)) : 0.05
-                // 若续播起点已在片长 50% 附近导致拖动距离过短，改拖到 25% 处以确保真正触发拖动事件
-                let targetDx: CGFloat = abs(thumbDx - 0.5) < 0.12 ? 0.25 : 0.5
-                let targetSec = dur > 0 ? (dur * Double(targetDx)) : 0.0
-                var seekMs = -1
-                var advancedAfter = 0.0
+                let seekTargets: [(pct: Int, dx: CGFloat)] = [(50, 0.50), (90, 0.90)]
+                let pdiagPlayer = element(in: app, id: "lg_e2e_player_pdiag_probe")
+                let pdiagMain = element(in: app, id: "lg_e2e_pdiag_probe")
 
-                let seekSlider = element(in: app, id: "player_seek_slider")
-                if !seekSlider.exists {
-                    app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-                    _ = seekSlider.waitForExistence(timeout: 3)
+                func currentSeekTraceLines() -> [String] {
+                    var raw = ""
+                    if pdiagPlayer.exists {
+                        raw = (pdiagPlayer.value as? String) ?? ""
+                    }
+                    if raw.isEmpty && pdiagMain.exists {
+                        raw = (pdiagMain.value as? String) ?? ""
+                    }
+                    return raw.split(separator: "\n").map(String.init).filter { $0.contains("[E2E] SEEKTRACE ") }
                 }
 
-                if dur > 20.0 && seekSlider.exists {
-                    let dragStart = seekSlider.coordinate(withNormalizedOffset: CGVector(dx: thumbDx, dy: 0.5))
-                    let dragEnd = seekSlider.coordinate(withNormalizedOffset: CGVector(dx: targetDx, dy: 0.5))
-                    dragStart.press(forDuration: 0.1, thenDragTo: dragEnd)
+                for seekTarget in seekTargets {
+                    let existingCount = currentSeekTraceLines().count
+                    let targetSec = dur > 0 ? (dur * Double(seekTarget.dx)) : 0.0
+                    var seekMs = -1
+                    var advancedAfter = 0.0
 
-                    // 等待 App 侧 SEEKTRACE 落盘（包含 firstAdvance 和 firstAdvance 后 5 秒的 advancedAfter）
-                    let pdiagPlayer = element(in: app, id: "lg_e2e_player_pdiag_probe")
-                    let pdiagMain = element(in: app, id: "lg_e2e_pdiag_probe")
-                    let seekDeadline = Date().addingTimeInterval(20.0)
-                    while Date() < seekDeadline {
-                        var raw = ""
-                        if pdiagPlayer.exists {
-                            raw = (pdiagPlayer.value as? String) ?? ""
+                    let seekSlider = element(in: app, id: "player_seek_slider")
+                    if !seekSlider.exists {
+                        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                        _ = seekSlider.waitForExistence(timeout: 3)
+                    }
+
+                    if dur > 20.0 && seekSlider.exists {
+                        let curSnap = readPlayerProbe(app) ?? latestSnap
+                        let thumbDx = CGFloat(max(0.02, min(0.95, curSnap.pos / dur)))
+                        if abs(thumbDx - seekTarget.dx) >= 0.06 {
+                            let dragStart = seekSlider.coordinate(withNormalizedOffset: CGVector(dx: thumbDx, dy: 0.5))
+                            let dragEnd = seekSlider.coordinate(withNormalizedOffset: CGVector(dx: seekTarget.dx, dy: 0.5))
+                            dragStart.press(forDuration: 0.1, thenDragTo: dragEnd)
+                        } else {
+                            // 距离较近时直接点击目标位置（PlayerSeekBar 支持点击轨道任意位置跳转）
+                            seekSlider.coordinate(withNormalizedOffset: CGVector(dx: seekTarget.dx, dy: 0.5)).tap()
                         }
-                        if raw.isEmpty && pdiagMain.exists {
-                            raw = (pdiagMain.value as? String) ?? ""
-                        }
-                        if let traceLine = raw.split(separator: "\n").reversed().first(where: { $0.contains("[E2E] SEEKTRACE ") }) {
-                            var parsedFirstAdv = -1
-                            var parsedAdvAfter = -1.0
-                            for token in traceLine.split(separator: " ") {
-                                let kv = token.split(separator: "=", maxSplits: 1)
-                                guard kv.count == 2 else { continue }
-                                if kv[0] == "firstAdvance" {
-                                    parsedFirstAdv = Int(kv[1]) ?? -1
-                                } else if kv[0] == "advancedAfter" {
-                                    parsedAdvAfter = Double(kv[1]) ?? -1.0
+
+                        // 等待 App 侧新增的 SEEKTRACE 落盘（包含 firstAdvance 和 firstAdvance 后 5 秒的 advancedAfter）
+                        let seekDeadline = Date().addingTimeInterval(20.0)
+                        while Date() < seekDeadline {
+                            let traces = currentSeekTraceLines()
+                            if traces.count > existingCount, let traceLine = traces.last {
+                                var parsedFirstAdv = -1
+                                var parsedAdvAfter = -1.0
+                                for token in traceLine.split(separator: " ") {
+                                    let kv = token.split(separator: "=", maxSplits: 1)
+                                    guard kv.count == 2 else { continue }
+                                    if kv[0] == "firstAdvance" {
+                                        parsedFirstAdv = Int(kv[1]) ?? -1
+                                    } else if kv[0] == "advancedAfter" {
+                                        parsedAdvAfter = Double(kv[1]) ?? -1.0
+                                    }
+                                }
+                                if parsedFirstAdv >= 0 && parsedAdvAfter >= 0 {
+                                    seekMs = parsedFirstAdv
+                                    advancedAfter = parsedAdvAfter
+                                    break
                                 }
                             }
-                            if parsedFirstAdv >= 0 && parsedAdvAfter >= 0 {
-                                seekMs = parsedFirstAdv
-                                advancedAfter = parsedAdvAfter
-                                break
-                            }
+                            usleep(300_000)
                         }
-                        usleep(300_000)
                     }
-                }
 
-                NSLog("[E2E] SEEK id=%@ target=%.1f seekMs=%d advancedAfter=%.2f", itemId, targetSec, seekMs, advancedAfter)
-                let prevContinue = continueAfterFailure
-                continueAfterFailure = true
-                XCTAssertGreaterThanOrEqual(seekMs, 0, "[E2E] SEEK 未在超时内收到完整 SEEKTRACE：target=\(targetSec)")
-                XCTAssertLessThanOrEqual(
-                    seekMs,
-                    E2EThresholds.seekMaxMs,
-                    "[E2E] SEEK 耗时超标：seekMs=\(seekMs) > \(E2EThresholds.seekMaxMs)"
-                )
-                XCTAssertGreaterThanOrEqual(
-                    advancedAfter,
-                    E2EThresholds.seekMinAdvanceAfterSec,
-                    "[E2E] SEEK 跳转后 5 秒推进不足：advancedAfter=\(advancedAfter) < \(E2EThresholds.seekMinAdvanceAfterSec)"
-                )
-                continueAfterFailure = prevContinue
+                    NSLog("[E2E] SEEK id=%@ pct=%d target=%.1f seekMs=%d advancedAfter=%.2f", itemId, seekTarget.pct, targetSec, seekMs, advancedAfter)
+                    let prevContinue = continueAfterFailure
+                    continueAfterFailure = true
+                    XCTAssertGreaterThanOrEqual(seekMs, 0, "[E2E] SEEK(\(seekTarget.pct)%) 未在超时内收到完整 SEEKTRACE：target=\(targetSec)")
+                    XCTAssertLessThanOrEqual(
+                        seekMs,
+                        E2EThresholds.seekMaxMs,
+                        "[E2E] SEEK(\(seekTarget.pct)%) 耗时超标：seekMs=\(seekMs) > \(E2EThresholds.seekMaxMs)"
+                    )
+                    XCTAssertGreaterThanOrEqual(
+                        advancedAfter,
+                        E2EThresholds.seekMinAdvanceAfterSec,
+                        "[E2E] SEEK(\(seekTarget.pct)%) 跳转后 5 秒推进不足：advancedAfter=\(advancedAfter) < \(E2EThresholds.seekMinAdvanceAfterSec)"
+                    )
+                    continueAfterFailure = prevContinue
+                }
             }
 
             // 先退出播放页返回详情，拿到完整 PSTAGE 和 activeMpvAfterExit，再统一按 E2EThresholds 判定

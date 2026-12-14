@@ -96,6 +96,9 @@ final class MpvPlayerController: ObservableObject {
     private var isTranscoding: Bool = false
     private var baseTranscodingUrl: String? = nil
     private var transcodeStartOffsetSec: Double = 0
+    private var forceDirectForCurrentItem: Bool = false
+    private var lastDirectResolvedURL: String? = nil
+    private var didFallbackDirectOnce: Bool = false
 
     private var startupBeginTime: TimeInterval = 0
     private var firstFrameReported: Bool = false
@@ -252,6 +255,27 @@ final class MpvPlayerController: ObservableObject {
         reportProgressIfAllowed(isEvent: true)
     }
 
+    /// P1 兜底：本地中转在同一部片连续出现 2 次 3 秒超时时，立刻切回直连 URL 续播。
+    private func fallbackToDirectPlayback() {
+        guard !isShuttingDown, !didFallbackDirectOnce, let handle = mpv, let rawDirect = lastDirectResolvedURL else {
+            return
+        }
+        didFallbackDirectOnce = true
+        forceDirectForCurrentItem = true
+        LocalStreamProxy.shared.abortActiveUpstreams()
+        let directURL = PlaybackPrewarmer.shared.redirectCache.get(key: rawDirect)?.finalURL.absoluteString ?? rawDirect
+        let authHeader = sessionStore.currentAuthHeader()
+        let resumeSec = max(0, positionSeconds)
+        E2ETraceBuffer.recordPlayerDiag("[E2E] PROXY fallback=direct item=\(itemId)")
+        mpvCommandQueue.async {
+            Self.assertNotMainThread("fallbackToDirectPlayback")
+            MpvHeaderPropertyHelper.setSingleHttpHeader(handle, headerLine: "X-Emby-Authorization: \(authHeader)")
+            let startStr = resumeSec > 0 ? String(format: "%.3f", resumeSec) : "none"
+            Self.setStringAsyncOnQueue(handle: handle, name: "start", value: startStr)
+            Self.executeCommandAsyncOnQueue(handle: handle, args: ["loadfile", directURL, "replace"])
+        }
+    }
+
     /// 问题 A & B：shutdown 绝不在主线程调任何同步 mpv_，只做三件事：
     /// 1. 用缓存的最后位置在后台上报 Stopped（只要上报过 Playing）；
     /// 2. 置空 handle；
@@ -392,7 +416,8 @@ final class MpvPlayerController: ObservableObject {
             recentMpvErrors.removeAll()
 
             let authHeader = sessionStore.currentAuthHeader()
-            let useLocalProxy = !resolved.isTranscoding && sessionStore.isLocalProxyEnabled
+            lastDirectResolvedURL = resolved.url
+            let useLocalProxy = !resolved.isTranscoding && sessionStore.isLocalProxyEnabled && !forceDirectForCurrentItem
             var usingProxy = false
             var effectivePlayURL: String? = nil
             if useLocalProxy, let upstreamURL = URL(string: resolved.url) {
@@ -427,6 +452,11 @@ final class MpvPlayerController: ObservableObject {
                                 startTimeTicks: 0
                             )
                             return URL(string: res.url)
+                        },
+                        onFallbackDirect: { [weak self] in
+                            Task { @MainActor in
+                                self?.fallbackToDirectPlayback()
+                            }
                         }
                     ) {
                         usingProxy = true
