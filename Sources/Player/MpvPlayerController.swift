@@ -175,8 +175,9 @@ final class MpvPlayerController: ObservableObject {
         self.aspectMode = VideoAspectMode.fromId(sessionStore.videoAspectModeId)
         self.tapBeginTime = ProcessInfo.processInfo.systemUptime
 
+        // 仅在真正进入后台时暂停播放（不用 willResignActive，避免下拉状态栏/控制中心/通知中心时误暂停）
         backgroundObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.willResignActiveNotification,
+            forName: UIApplication.didEnterBackgroundNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
@@ -212,6 +213,7 @@ final class MpvPlayerController: ObservableObject {
         stagePresentDoneMs = elapsedMsSinceStartup()
         PlaybackErrorReporter.shared.resetForNewPlayback()
         configureAudioSession()
+        updateIdleTimer()
 
         // 主线程仅取 CAMetalLayer 指针与轻量配置，mpv_create + 40+ 参数 + mpv_initialize 全在后台队列执行
         let wid = Int64(Int(bitPattern: Unmanaged.passUnretained(layer).toOpaque()))
@@ -260,9 +262,14 @@ final class MpvPlayerController: ObservableObject {
         setPaused(!isPaused)
     }
 
+    private func updateIdleTimer() {
+        UIApplication.shared.isIdleTimerDisabled = (!isShuttingDown && !isPaused)
+    }
+
     func setPaused(_ paused: Bool) {
         guard let handle = mpv, !isShuttingDown else { return }
         isPaused = paused
+        updateIdleTimer()
         setMpvFlagAsync(handle: handle, name: "pause", value: paused)
         reportProgressIfAllowed(isEvent: true)
     }
@@ -545,6 +552,7 @@ final class MpvPlayerController: ObservableObject {
     func shutdown() {
         guard !isShuttingDown else { return }
         isShuttingDown = true
+        UIApplication.shared.isIdleTimerDisabled = false
         LocalStreamProxy.shared.abortActiveUpstreams()
         ShortTermRangeCache.shared.pruneExpired()
         ResumeByteCache.shared.enforceCaps()
@@ -1278,6 +1286,7 @@ final class MpvPlayerController: ObservableObject {
         case "pause":
             if let v = flagVal {
                 isPaused = v
+                updateIdleTimer()
             }
         case "paused-for-cache":
             if let v = flagVal {
