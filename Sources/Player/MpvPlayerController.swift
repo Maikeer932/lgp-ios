@@ -32,6 +32,7 @@ final class MpvPlayerController: ObservableObject {
     @Published var startupElapsedSeconds: Double = 0
     @Published var activeSubtitleId: String = "no"
     @Published var isChineseSubtitleSelected: Bool = false
+    @Published var aspectMode: VideoAspectMode = .fit
     @Published var errorMessage: String? = nil
     @Published var e2eDiagDump: String = ""
 
@@ -171,6 +172,7 @@ final class MpvPlayerController: ObservableObject {
         self.isJoiningWatchRoom = isJoiningWatchRoom
         self.e2ePlaySeq = e2ePlaySeq
         self.activeRenderPreset = PlayerRenderPreset.effectiveForNewSession
+        self.aspectMode = VideoAspectMode.fromId(sessionStore.videoAspectModeId)
         self.tapBeginTime = ProcessInfo.processInfo.systemUptime
 
         backgroundObserver = NotificationCenter.default.addObserver(
@@ -305,9 +307,48 @@ final class MpvPlayerController: ObservableObject {
     func selectSubtitleTrack(id: Int?) {
         guard let handle = mpv, !isShuttingDown else { return }
         let val = id.map(String.init) ?? "no"
+        activeSubtitleId = val
+        if id == nil {
+            isChineseSubtitleSelected = false
+            subtitleTracks = subtitleTracks.map { t in
+                TrackOption(id: t.id, title: t.title, language: t.language, codec: t.codec, isDefault: t.isDefault, isExternal: t.isExternal, isSelected: false)
+            }
+            E2ETraceBuffer.recordPlayerDiag("[E2E] SUBOFF id=\(itemId) sid=no")
+        } else if let targetId = id {
+            subtitleTracks = subtitleTracks.map { t in
+                TrackOption(id: t.id, title: t.title, language: t.language, codec: t.codec, isDefault: t.isDefault, isExternal: t.isExternal, isSelected: t.id == targetId)
+            }
+        }
         setMpvStringAsync(handle: handle, name: "sid", value: val)
         reloadTrackListAsync(handle: handle)
         reportProgressIfAllowed(isEvent: true)
+    }
+
+    /// S5：应用画面比例档位到 libmpv 并记住选择（下次播放自动沿用）。
+    func applyAspectMode(_ mode: VideoAspectMode, persist: Bool = true) {
+        aspectMode = mode
+        if persist {
+            sessionStore.videoAspectModeId = mode.rawValue
+        }
+        guard let handle = mpv, !isShuttingDown else { return }
+        let props = mode.mpvProperties
+        mpvCommandQueue.async {
+            Self.assertNotMainThread("apply_aspect_mode")
+            Self.setStringAsyncOnQueue(handle: handle, name: "keepaspect", value: props.keepaspect)
+            Self.setStringAsyncOnQueue(handle: handle, name: "panscan", value: props.panscan)
+            Self.setStringAsyncOnQueue(handle: handle, name: "video-aspect-override", value: props.aspectOverride)
+            Self.setStringAsyncOnQueue(handle: handle, name: "video-unscaled", value: props.unscaled)
+        }
+    }
+
+    /// S5：切换到下一档画面比例并持久化，同时记录 [E2E] ASPECT 日志。
+    @discardableResult
+    func cycleAspectMode() -> VideoAspectMode {
+        let prev = aspectMode
+        let next = prev.next()
+        applyAspectMode(next, persist: true)
+        E2ETraceBuffer.recordPlayerDiag("[E2E] ASPECT id=\(itemId) from=\(prev.rawValue) to=\(next.rawValue) label=\(next.label)")
+        return next
     }
 
     func selectAudioTrack(id: Int) {
@@ -747,12 +788,17 @@ final class MpvPlayerController: ObservableObject {
                 let mpvStartSec = resolved.isTranscoding ? 0 : startSec
                 let playSeq = e2ePlaySeq
                 let shouldSetMpvAuthHeader = !usingProxy
+                let aspectProps = aspectMode.mpvProperties
                 if stageLoadfileSentMs < 0 {
                     stageLoadfileSentMs = elapsedMsSinceStartup()
                 }
                 mpvCommandQueue.async {
                     Self.assertNotMainThread("startPlayback_configure")
                     Self.setStringAsyncOnQueue(handle: handle, name: "demuxer-readahead-secs", value: initialReadahead)
+                    Self.setStringAsyncOnQueue(handle: handle, name: "keepaspect", value: aspectProps.keepaspect)
+                    Self.setStringAsyncOnQueue(handle: handle, name: "panscan", value: aspectProps.panscan)
+                    Self.setStringAsyncOnQueue(handle: handle, name: "video-aspect-override", value: aspectProps.aspectOverride)
+                    Self.setStringAsyncOnQueue(handle: handle, name: "video-unscaled", value: aspectProps.unscaled)
                     if shouldSetMpvAuthHeader {
                         // 不走中转时用 MPV_FORMAT_NODE_ARRAY 原样设置单条 HTTP 头，避免 Device="iPhone17,1" 逗号被拆分
                         MpvHeaderPropertyHelper.setSingleHttpHeader(handle, headerLine: "X-Emby-Authorization: \(authHeader)")

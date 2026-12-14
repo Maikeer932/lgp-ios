@@ -22,6 +22,8 @@ struct PlayerCoreScreen: View {
     @State private var levelHudText: String? = nil
     @State private var doubleTapToastText: String? = nil
     @State private var doubleTapToastTask: Task<Void, Never>? = nil
+    @State private var aspectToastText: String? = nil
+    @State private var aspectToastTask: Task<Void, Never>? = nil
     @State private var initialScreenBrightness: CGFloat? = nil
 
     init(
@@ -165,6 +167,24 @@ struct PlayerCoreScreen: View {
                 .allowsHitTesting(false)
             }
 
+            // S5：画面比例切换中心淡出提示胶囊（1 秒自动淡出，照安卓 PlayerAspectToastPill）
+            if let aspectLabel = aspectToastText {
+                Text(aspectLabel)
+                    .lgTextStyle(LgType.subhead.withWeight(.semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 9)
+                    .background(Color.black.opacity(0.72))
+                    .clipShape(Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75)
+                    )
+                    .padding(.bottom, 84)
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+            }
+
             // R2：锁屏时单击显示的解锁按钮
             if isScreenLocked && showUnlockButton {
                 HStack {
@@ -249,19 +269,29 @@ struct PlayerCoreScreen: View {
                             }
                         }
                         .accessibilityIdentifier("player_lock_button")
-                        if !controller.subtitleTracks.isEmpty {
-                            LgLiquidGlassIconButton(
-                                systemName: "captions.bubble",
-                                size: 40,
-                                iconSize: 18,
-                                iconTint: .white,
-                                darkScrim: true,
-                                useMaterial: false
-                            ) {
-                                showTrackSheet = true
-                            }
-                            .accessibilityIdentifier("player_tracks_button")
+                        LgLiquidGlassIconButton(
+                            systemName: "captions.bubble",
+                            size: 40,
+                            iconSize: 18,
+                            iconTint: .white,
+                            darkScrim: true,
+                            useMaterial: false
+                        ) {
+                            showTrackSheet = true
                         }
+                        .accessibilityIdentifier("player_tracks_button")
+                        LgLiquidGlassIconButton(
+                            systemName: "aspectratio",
+                            size: 40,
+                            iconSize: 18,
+                            iconTint: .white,
+                            darkScrim: true,
+                            useMaterial: false
+                        ) {
+                            let next = controller.cycleAspectMode()
+                            showAspectToast("画面比例：\(next.label)")
+                        }
+                        .accessibilityIdentifier("player_aspect_button")
                     }
                     .padding(.horizontal, 20)
                     .padding(.top, 16)
@@ -310,7 +340,7 @@ struct PlayerCoreScreen: View {
                 .transition(.opacity)
             }
 
-            // 问题 F：只保留字幕切换弹层（去掉音轨区）
+            // S5：字幕切换弹层（第一项固定为「关闭字幕」，当前选中项打勾）
             LgBottomSheet(
                 isPresented: $showTrackSheet,
                 title: "字幕",
@@ -319,30 +349,43 @@ struct PlayerCoreScreen: View {
             ) {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 14) {
-                        if !controller.subtitleTracks.isEmpty {
-                            LgGroupedSection {
+                        LgGroupedSection {
+                            let isSubOff = (controller.activeSubtitleId == "no" || controller.activeSubtitleId.isEmpty)
+                            LgGroupedRow(
+                                title: "关闭字幕",
+                                leadingSystemImage: isSubOff ? "checkmark.circle.fill" : "nosign",
+                                leadingIconTint: isSubOff ? LgColors.tint : nil,
+                                titleColor: isSubOff ? LgColors.tint : nil,
+                                trailing: isSubOff ? .value(text: "✓", color: LgColors.tint) : .none,
+                                showDivider: !controller.subtitleTracks.isEmpty,
+                                onClick: {
+                                    controller.selectSubtitleTrack(id: nil)
+                                    showTrackSheet = false
+                                }
+                            )
+                            .accessibilityIdentifier("player_subtitle_off_button")
+                            ForEach(Array(controller.subtitleTracks.enumerated()), id: \.element.id) { idx, track in
+                                let isSelected = track.isSelected || controller.activeSubtitleId == String(track.id)
                                 LgGroupedRow(
-                                    title: "关闭字幕",
-                                    leadingSystemImage: controller.activeSubtitleId == "no" ? "checkmark.circle.fill" : "nosign",
-                                    showDivider: true,
+                                    title: track.displayLabel(),
+                                    leadingSystemImage: isSelected ? "checkmark.circle.fill" : "captions.bubble",
+                                    leadingIconTint: isSelected ? LgColors.tint : nil,
+                                    titleColor: isSelected ? LgColors.tint : nil,
+                                    trailing: isSelected ? .value(text: "✓", color: LgColors.tint) : .none,
+                                    showDivider: idx < controller.subtitleTracks.count - 1,
                                     onClick: {
-                                        controller.selectSubtitleTrack(id: nil)
+                                        controller.selectSubtitleTrack(id: track.id)
                                         showTrackSheet = false
                                     }
                                 )
-                                ForEach(Array(controller.subtitleTracks.enumerated()), id: \.element.id) { idx, track in
-                                    LgGroupedRow(
-                                        title: track.displayLabel(),
-                                        leadingSystemImage: track.isSelected ? "checkmark.circle.fill" : "captions.bubble",
-                                        showDivider: idx < controller.subtitleTracks.count - 1,
-                                        onClick: {
-                                            controller.selectSubtitleTrack(id: track.id)
-                                            showTrackSheet = false
-                                        }
-                                    )
-                                }
                             }
-                            .padding(.horizontal, 16)
+                        }
+                        .padding(.horizontal, 16)
+                        if controller.subtitleTracks.isEmpty {
+                            Text("当前影片暂无可用字幕")
+                                .lgTextStyle(LgType.footnote)
+                                .foregroundColor(LgColors.label2)
+                                .padding(.horizontal, 20)
                         }
                     }
                     .padding(.vertical, 8)
@@ -418,7 +461,7 @@ struct PlayerCoreScreen: View {
                 let hwClean = controller.hwdecCurrent
                     .replacingOccurrences(of: ";", with: " ")
                 let probe = String(
-                    format: "state=%@;pos=%.2f;dur=%.2f;restart=%d;startup=%.2f;sid=%@;cnSub=%d;dlMB=%.2f;hwdec=%@;err=%@",
+                    format: "state=%@;pos=%.2f;dur=%.2f;restart=%d;startup=%.2f;sid=%@;cnSub=%d;dlMB=%.2f;hwdec=%@;aspect=%@;err=%@",
                     controller.probeStateString,
                     controller.positionSeconds,
                     controller.durationSeconds,
@@ -428,6 +471,7 @@ struct PlayerCoreScreen: View {
                     controller.isChineseSubtitleSelected ? 1 : 0,
                     controller.downloadedMB,
                     hwClean,
+                    controller.aspectMode.rawValue,
                     errClean
                 )
                 Text(probe)
@@ -461,7 +505,24 @@ struct PlayerCoreScreen: View {
         .onDisappear {
             restoreInitialBrightnessIfNeeded()
             doubleTapToastTask?.cancel()
+            aspectToastTask?.cancel()
             controller.shutdown()
+        }
+    }
+
+    private func showAspectToast(_ text: String) {
+        aspectToastTask?.cancel()
+        withAnimation(LgMotion.fadeFast) {
+            aspectToastText = text
+        }
+        aspectToastTask = Task {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(LgMotion.fadeFast) {
+                    aspectToastText = nil
+                }
+            }
         }
     }
 
@@ -489,6 +550,7 @@ struct PlayerCoreScreen: View {
         let lastPos = controller.positionSeconds
         restoreInitialBrightnessIfNeeded()
         doubleTapToastTask?.cancel()
+        aspectToastTask?.cancel()
         controller.shutdown()
         onBack(lastPos)
     }

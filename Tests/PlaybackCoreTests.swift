@@ -173,4 +173,20 @@ final class PlaybackCoreTests: XCTestCase {
         XCTAssertEqual(session.updateLongPressDrag(dxFromAnchor: 60), 3.0, accuracy: 0.001)
         XCTAssertEqual(session.endLongPress(), 1.25, accuracy: 0.001)
     }
+
+    func testVideoAspectModeCycleAndMpvProperties() {
+        XCTAssertEqual(VideoAspectMode.allCases.map(\.label), ["适应屏幕", "填满屏幕", "拉伸铺满", "16:9", "4:3", "原始大小"])
+        XCTAssertEqual(VideoAspectMode.fit.next(), .fill)
+        XCTAssertEqual(VideoAspectMode.fill.next(), .stretch)
+        XCTAssertEqual(VideoAspectMode.stretch.next(), .ratio16_9)
+        XCTAssertEqual(VideoAspectMode.ratio16_9.next(), .ratio4_3)
+        XCTAssertEqual(VideoAspectMode.ratio4_3.next(), .original)
+        XCTAssertEqual(VideoAspectMode.original.next(), .fit)
+        XCTAssertEqual(VideoAspectMode.fromId("16_9"), .ratio16_9)
+        XCTAssertEqual(VideoAspectMode.fromId("unknown"), .fit)
+        XCTAssertEqual(VideoAspectMode.fill.mpvProperties.panscan, "1.0")
+        XCTAssertEqual(VideoAspectMode.stretch.mpvProperties.keepaspect, "no")
+        XCTAssertEqual(VideoAspectMode.ratio16_9.mpvProperties.aspectOverride, "16:9")
+        XCTAssertEqual(VideoAspectMode.original.mpvProperties.unscaled, "yes")
+    }
 }

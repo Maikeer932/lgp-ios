@@ -112,6 +112,7 @@ final class E2ESmokeTests: XCTestCase {
         let cnSub: Int
         let dlMB: Double
         let hwdec: String
+        let aspect: String
         let err: String
     }
 
@@ -247,6 +248,7 @@ final class E2ESmokeTests: XCTestCase {
         var cnSub = 0
         var dlMB = 0.0
         var hwdec = "no"
+        var aspect = "fit"
         var err = ""
         for part in raw.split(separator: ";") {
             let kv = part.split(separator: "=", maxSplits: 1)
@@ -261,11 +263,12 @@ final class E2ESmokeTests: XCTestCase {
             case "cnSub": cnSub = Int(kv[1]) ?? 0
             case "dlMB": dlMB = Double(kv[1]) ?? 0.0
             case "hwdec": hwdec = String(kv[1])
+            case "aspect": aspect = String(kv[1])
             case "err": err = String(kv[1])
             default: break
             }
         }
-        return PlayerProbeSnapshot(state: state, pos: pos, dur: dur, restart: restart, startup: startup, sid: sid, cnSub: cnSub, dlMB: dlMB, hwdec: hwdec, err: err)
+        return PlayerProbeSnapshot(state: state, pos: pos, dur: dur, restart: restart, startup: startup, sid: sid, cnSub: cnSub, dlMB: dlMB, hwdec: hwdec, aspect: aspect, err: err)
     }
 
     private func launchAndLogin(openDetailItemId: String? = nil) -> XCUIApplication? {
@@ -864,6 +867,42 @@ final class E2ESmokeTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(deltaDT, 8.0, "[E2E] GESTURE 双击右侧前进不足：delta=\(deltaDT) < 8.0")
                 XCTAssertGreaterThan(deltaDrag, 0.0, "[E2E] GESTURE 向右横向拖动未向前进：delta=\(deltaDrag)")
                 continueAfterFailure = prevContinue
+
+                // S5（Claude 授权）：验证画面比例按钮切换与「关闭字幕」
+                let aspectBtn = element(in: app, id: "player_aspect_button")
+                if !aspectBtn.exists {
+                    app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                    _ = aspectBtn.waitForExistence(timeout: 3)
+                }
+                let aspectBefore = readPlayerProbe(app)?.aspect ?? "unknown"
+                if aspectBtn.exists {
+                    aspectBtn.tap()
+                    usleep(400_000)
+                }
+                let aspectAfter = readPlayerProbe(app)?.aspect ?? "unknown"
+                NSLog("[E2E] ASPECT id=%@ before=%@ after=%@", itemId, aspectBefore, aspectAfter)
+
+                let tracksBtn = element(in: app, id: "player_tracks_button")
+                if !tracksBtn.exists {
+                    app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                    _ = tracksBtn.waitForExistence(timeout: 3)
+                }
+                if tracksBtn.exists {
+                    tracksBtn.tap()
+                    let subOffBtn = element(in: app, id: "player_subtitle_off_button")
+                    if subOffBtn.waitForExistence(timeout: 4) {
+                        subOffBtn.tap()
+                        usleep(400_000)
+                    }
+                }
+                let sidAfterOff = readPlayerProbe(app)?.sid ?? "unknown"
+                NSLog("[E2E] SUBOFF id=%@ sid=%@", itemId, sidAfterOff)
+
+                let prevContinueS5 = continueAfterFailure
+                continueAfterFailure = true
+                XCTAssertNotEqual(aspectAfter, aspectBefore, "[E2E] ASPECT 点击画面比例按钮后未切换：before=\(aspectBefore) after=\(aspectAfter)")
+                XCTAssertEqual(sidAfterOff, "no", "[E2E] SUBOFF 点击关闭字幕后 sid 未变为 no：sid=\(sidAfterOff)")
+                continueAfterFailure = prevContinueS5
             }
 
             // 先退出播放页返回详情，拿到完整 PSTAGE 和 activeMpvAfterExit，再统一按 E2EThresholds 判定
