@@ -69,11 +69,11 @@ struct SettingsScreenContent: View {
                                 .lgTextStyle(LgType.displayMedium)
                                 .foregroundColor(LgColors.label)
 
-                            // 当前服务器与线路
+                            // 当前服务器与线路（不暴露原始服务器/线路域名）
                             LgGroupedSection(header: "当前服务器") {
                                 LgGroupedRow(
                                     title: serverName,
-                                    subtitle: activeUrl,
+                                    subtitle: isConnected ? "点击管理或切换服务器" : "未连接 · 点击管理服务器",
                                     leadingSystemImage: "server.rack",
                                     trailing: .chevron(value: username, showOnlineDot: isConnected),
                                     showDivider: routes.count > 1,
@@ -83,7 +83,6 @@ struct SettingsScreenContent: View {
                                     ForEach(Array(routes.enumerated()), id: \.element.id) { idx, route in
                                         LgGroupedRow(
                                             title: route.title,
-                                            subtitle: route.url,
                                             leadingSystemImage: route.isSelected ? "checkmark.circle.fill" : "circle",
                                             trailing: route.isSelected ? .value(text: "当前", color: LgColors.success) : .none,
                                             showDivider: idx < routes.count - 1,
