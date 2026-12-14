@@ -477,11 +477,9 @@ struct LiveSeriesScreen: View {
             )
 
             if let idx = photoViewerIndex, !stillsList.isEmpty {
-                DetailPhotoViewer(
-                    stills: stillsList,
-                    initialIndex: idx,
-                    onDismiss: { photoViewerIndex = nil }
-                )
+                DetailPhotoViewer(stills: stillsList, initialIndex: idx) {
+                    photoViewerIndex = nil
+                }
                 .transition(.opacity)
                 .zIndex(50)
             }
