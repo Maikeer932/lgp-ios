@@ -2,15 +2,39 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
-/// 基于 CAMetalLayer 的 libmpv 渲染宿主视图（iOS 16+ / MPVKit 1.0.0）。
-final class MpvMetalLayerView: UIView {
-    override class var layerClass: AnyClass {
-        CAMetalLayer.self
+/// 对齐 MPVKit 官方 MetalLayer.swift：
+/// 1. 拦截 MoltenVK 偶发把 drawableSize 置为 1×1 导致的闪烁；
+/// 2. 确保 wantsExtendedDynamicRangeContent 在主线程更新。
+final class LgMetalLayer: CAMetalLayer {
+    override var drawableSize: CGSize {
+        get { super.drawableSize }
+        set {
+            if Int(newValue.width) > 1 && Int(newValue.height) > 1 {
+                super.drawableSize = newValue
+            }
+        }
     }
 
-    var metalLayer: CAMetalLayer {
-        layer as! CAMetalLayer
+    override var wantsExtendedDynamicRangeContent: Bool {
+        get { super.wantsExtendedDynamicRangeContent }
+        set {
+            if Thread.isMainThread {
+                super.wantsExtendedDynamicRangeContent = newValue
+            } else {
+                DispatchQueue.main.sync {
+                    super.wantsExtendedDynamicRangeContent = newValue
+                }
+            }
+        }
     }
+}
+
+/// 基于子图层 LgMetalLayer 的 libmpv 渲染宿主视图（1:1 对齐 MPVKit 官方 MPVMetalViewController）：
+/// 由 UIView.layer.addSublayer(metalLayer) 承载，在 layoutSubviews 中无隐式动画地同步 metalLayer.frame = bounds，
+/// 把 drawableSize 交由 MoltenVK 随 bounds 自动更新并触发 VK_ERROR_OUT_OF_DATE_KHR，
+/// 彻底解决横竖屏切换后 mpv 画面停留在旧横屏尺寸/偏移的问题。
+final class MpvMetalLayerView: UIView {
+    let metalLayer = LgMetalLayer()
 
     var renderPreset: PlayerRenderPreset = .preset8
     var lockDrawableAfterFirstFrame: Bool = false
@@ -31,51 +55,51 @@ final class MpvMetalLayerView: UIView {
     private func commonInit() {
         backgroundColor = .black
         isOpaque = true
-        let scale = UIScreen.main.scale
+        let scale = UIScreen.main.nativeScale
         contentScaleFactor = scale
         metalLayer.contentsScale = scale
         metalLayer.framebufferOnly = true
         metalLayer.isOpaque = true
+        metalLayer.backgroundColor = UIColor.black.cgColor
+        metalLayer.frame = bounds
+        layer.addSublayer(metalLayer)
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         layoutCount += 1
-        let scale = window?.screen.scale ?? UIScreen.main.scale
-        let nativeScale = window?.screen.nativeScale ?? UIScreen.main.nativeScale
+        let scale = window?.screen.nativeScale ?? UIScreen.main.nativeScale
+        let logicalScale = window?.screen.scale ?? UIScreen.main.scale
         contentScaleFactor = scale
-        metalLayer.contentsScale = scale
 
-        switch renderPreset {
-        case .preset7:
-            // 预设 7：不再手动设置 drawableSize，交给 MoltenVK 自己处理
-            break
-        case .preset8, .preset10, .preset11:
-            // 预设 8/10/11：首帧后锁定微小抖动，但横竖屏切换或大尺寸变化（>40pt）时允许更新 drawableSize 以自适应画面
-            let rw = max(1, Int(bounds.width.rounded()))
-            let rh = max(1, Int(bounds.height.rounded()))
-            let orientationFlipped = lastRoundedBounds.map { ($0.w > $0.h) != (rw > rh) } ?? false
-            let majorSizeChanged = lastRoundedBounds.map { abs($0.w - rw) > 40 || abs($0.h - rh) > 40 } ?? true
-            if !lockDrawableAfterFirstFrame || orientationFlipped || majorSizeChanged {
-                if lastRoundedBounds?.w != rw || lastRoundedBounds?.h != rh {
-                    lastRoundedBounds = (rw, rh)
-                    let drawable = CGSize(width: CGFloat(rw) * scale, height: CGFloat(rh) * scale)
-                    if metalLayer.drawableSize != drawable {
-                        metalLayer.drawableSize = drawable
-                    }
+        let rw = max(1, Int(bounds.width.rounded()))
+        let rh = max(1, Int(bounds.height.rounded()))
+        let sizeChanged = (lastRoundedBounds?.w != rw || lastRoundedBounds?.h != rh)
+        let orientationFlipped = lastRoundedBounds.map { ($0.w > $0.h) != (rw > rh) } ?? false
+
+        if sizeChanged {
+            lastRoundedBounds = (rw, rh)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            metalLayer.contentsScale = scale
+            metalLayer.frame = bounds
+            CATransaction.commit()
+
+            if orientationFlipped {
+                // 旋转动画结束后再兜底同步一次最终 frame，让 MoltenVK 以最终竖屏/横屏尺寸重建 swapchain
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    guard let self else { return }
+                    let finalScale = self.window?.screen.nativeScale ?? UIScreen.main.nativeScale
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    self.metalLayer.contentsScale = finalScale
+                    self.metalLayer.frame = self.bounds
+                    CATransaction.commit()
                 }
-            }
-        default:
-            let drawable = CGSize(
-                width: max(1, bounds.width * scale),
-                height: max(1, bounds.height * scale)
-            )
-            if metalLayer.drawableSize != drawable {
-                metalLayer.drawableSize = drawable
             }
         }
 
-        onLayoutStats?(layoutCount, bounds.size, metalLayer.drawableSize, scale, nativeScale)
+        onLayoutStats?(layoutCount, bounds.size, metalLayer.drawableSize, logicalScale, scale)
     }
 }
 
