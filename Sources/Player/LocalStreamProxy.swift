@@ -24,6 +24,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         let refreshCallback: (@Sendable () async -> URL?)?
         let onFallbackDirect: (@Sendable () -> Void)?
         let onFirstByte: (@Sendable () -> Void)?
+        let onRangeFirstByte: (@Sendable (_ reqStart: Int64, _ isNewUpstream: Bool) -> Void)?
     }
 
     enum ProxyProbeResult: String {
@@ -343,7 +344,8 @@ final class LocalStreamProxy: @unchecked Sendable {
         preferredPort: UInt16? = nil,
         refreshCallback: (@Sendable () async -> URL?)? = nil,
         onFallbackDirect: (@Sendable () -> Void)? = nil,
-        onFirstByte: (@Sendable () -> Void)? = nil
+        onFirstByte: (@Sendable () -> Void)? = nil,
+        onRangeFirstByte: (@Sendable (_ reqStart: Int64, _ isNewUpstream: Bool) -> Void)? = nil
     ) async -> URL? {
         let port: UInt16
         if let preferredPort, preferredPort > 0 {
@@ -363,7 +365,8 @@ final class LocalStreamProxy: @unchecked Sendable {
             knownTotalLength: (knownTotalLength ?? 0) > 0 ? knownTotalLength : nil,
             refreshCallback: refreshCallback,
             onFallbackDirect: onFallbackDirect,
-            onFirstByte: onFirstByte
+            onFirstByte: onFirstByte,
+            onRangeFirstByte: onRangeFirstByte
         )
         lock.lock()
         consecutiveTimeoutsByItem[itemId] = 0
@@ -423,6 +426,52 @@ final class LocalStreamProxy: @unchecked Sendable {
 
         for t in tasksToCancel { t.cancel() }
         for h in headsToCancel { h.cancel() }
+    }
+
+    /// S4：用户拖动进度条时，立刻取消该影片的旧上游连接与挂起任务（不删 session、不停 listener），确保新位置请求零排队直发上游。
+    func cancelSessionUpstreamsForSeek(itemId: String) {
+        lock.lock()
+        let matchingSessionIds = sessions.values.filter { $0.itemId == itemId }.map(\.sessionId)
+        var relaysToCancel: [UpstreamChunkRelay] = []
+        var tasksToCancel: [URLSessionTask] = []
+        var prefetchesToCancel: [Task<Void, Never>] = []
+        for sid in matchingSessionIds {
+            if let rMap = sessionActiveRelays.removeValue(forKey: sid) {
+                relaysToCancel.append(contentsOf: rMap.values)
+            }
+            if let tMap = sessionActiveTasks.removeValue(forKey: sid) {
+                for (k, t) in tMap {
+                    activeUpstreamTasks.removeValue(forKey: k)
+                    tasksToCancel.append(t)
+                }
+            }
+            if let pf = sessionPrefetchTasks.removeValue(forKey: sid) {
+                prefetchesToCancel.append(pf)
+            }
+        }
+        lock.unlock()
+
+        for r in relaysToCancel { r.cancelActiveTask() }
+        for t in tasksToCancel { t.cancel() }
+        for pf in prefetchesToCancel { pf.cancel() }
+    }
+
+    /// S4：新 Range 请求到达时，立刻清理同会话下处于回压挂起状态的旧连接，防止占住连接数上限。
+    private func cancelSuspendedRelays(forSession sessionId: String) {
+        lock.lock()
+        var toCancel: [UpstreamChunkRelay] = []
+        if var rMap = sessionActiveRelays[sessionId] {
+            for (key, relay) in rMap where relay.isCurrentlySuspended {
+                toCancel.append(relay)
+                rMap.removeValue(forKey: key)
+            }
+            sessionActiveRelays[sessionId] = rMap
+        }
+        lock.unlock()
+
+        for r in toCancel {
+            r.cancelActiveTask()
+        }
     }
 
     /// S3：查询指定影片在点播放瞬间的预热状态（done / inflight / none）与已启动耗时（ms）。
@@ -532,11 +581,12 @@ final class LocalStreamProxy: @unchecked Sendable {
         PlaybackErrorReporter.shared.recordOpenTrace(line)
     }
 
-    private func recordFirstByteSuccess(session: SessionConfig) {
+    private func recordFirstByteSuccess(session: SessionConfig, reqStart: Int64 = 0, isNewUpstream: Bool = false) {
         lock.lock()
         consecutiveTimeoutsByItem[session.itemId] = 0
         lock.unlock()
         session.onFirstByte?()
+        session.onRangeFirstByte?(reqStart, isNewUpstream)
     }
 
     /// P1 兜底：记录一次 3 秒首字节超时；同一部片连续 2 次超时触发直连回退。
@@ -925,7 +975,8 @@ final class LocalStreamProxy: @unchecked Sendable {
     }
 
     private func handleGet(session: SessionConfig, rangeHeader: String?, on conn: NWConnection) async {
-        // P2：不因新 GET 到达而取消同会话旧流（mpv 缓存层会并行开多连接）；仅在客户端断连或退出播放器时取消上游任务
+        // S4：新 Range 到达时立刻清理同会话下处于回压挂起的旧上游连接，绝不让旧连接占住连接池
+        cancelSuspendedRelays(forSession: session.sessionId)
         let reqStartTime = ProcessInfo.processInfo.systemUptime
         let sessShort = String(session.sessionId.prefix(6))
         let parsedRange = Self.parseByteRange(rangeHeader)
@@ -1476,7 +1527,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                     }
                     if firstByteMs < 0 {
                         firstByteMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - reqStartTime) * 1000.0).rounded()))
-                        recordFirstByteSuccess(session: session)
+                        recordFirstByteSuccess(session: session, reqStart: reqStart, isNewUpstream: true)
                     }
                     sentBytes += Int64(chunk.count)
                     cacheBuf.append(chunk)

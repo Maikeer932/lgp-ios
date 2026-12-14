@@ -104,6 +104,16 @@ final class MpvPlayerController: ObservableObject {
     private var lastProxyPortSnapshot: UInt16 = 0
     private var lastProxyProbeResult: String = "none"
     private var lastProxyProbeMs: Int = -1
+    private struct PendingSeekTiming {
+        let fromPct: Int
+        let toPct: Int
+        let seekStartUptime: TimeInterval
+        var firstByteMs: Int = -1
+        var newUpstream: Bool = false
+        let usingProxy: Bool
+    }
+
+    private var pendingSeekTiming: PendingSeekTiming? = nil
     private var lastPrewarmState: String = "none"
     private var lastPrewarmAgeMs: Int = -1
     private var lastLoadUrlSanitized: String = "-"
@@ -256,6 +266,7 @@ final class MpvPlayerController: ObservableObject {
     }
 
     func seek(toSeconds targetSec: Double) {
+        let prevPos = max(0, latestRawPositionSeconds > 0 ? latestRawPositionSeconds : positionSeconds)
         let clamped = max(0, durationSeconds > 0 ? min(targetSec, durationSeconds) : targetSec)
         positionSeconds = clamped
         latestRawPositionSeconds = clamped
@@ -272,6 +283,18 @@ final class MpvPlayerController: ObservableObject {
             }
         } else {
             guard let handle = mpv, !isShuttingDown else { return }
+            let dur = max(durationSeconds, 1.0)
+            let fromPct = min(100, max(0, Int(((prevPos / dur) * 100.0).rounded())))
+            let toPct = min(100, max(0, Int(((clamped / dur) * 100.0).rounded())))
+            pendingSeekTiming = PendingSeekTiming(
+                fromPct: fromPct,
+                toPct: toPct,
+                seekStartUptime: ProcessInfo.processInfo.systemUptime,
+                usingProxy: isUsingProxyForCurrentLoad
+            )
+            if isUsingProxyForCurrentLoad {
+                LocalStreamProxy.shared.cancelSessionUpstreamsForSeek(itemId: itemId)
+            }
             let targetStr = String(format: "%.3f", clamped)
             E2ETraceBuffer.beginSeekTrace(itemId: itemId, cmd: "seek,\(targetStr),absolute+keyframes")
             executeMpvCommandAsync(handle: handle, args: ["seek", targetStr, "absolute+keyframes"])
@@ -364,6 +387,38 @@ final class MpvPlayerController: ObservableObject {
         stackLines.append(contentsOf: snap.openTraces.suffix(6))
         PlaybackErrorReporter.shared.uploadTestTimingAsync(
             exceptionClass: "IOSStartupTiming",
+            activity: "player",
+            appVersion: sessionStore.appVersion,
+            versionCode: Int(sessionStore.appBuildCode) ?? 0,
+            deviceModel: deviceStr,
+            message: msg,
+            stackLines: stackLines,
+            galleryToken: sessionStore.getGallerySession()?.accessToken,
+            appBuildCode: sessionStore.appBuildCode
+        )
+    }
+
+    private func markSeekFirstByteReceived(isNewUpstream: Bool) {
+        guard !isShuttingDown, var pending = pendingSeekTiming, pending.firstByteMs < 0 else { return }
+        pending.firstByteMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - pending.seekStartUptime) * 1000.0).rounded()))
+        pending.newUpstream = isNewUpstream
+        pendingSeekTiming = pending
+    }
+
+    /// S4：拖动进度条完成后上报真机 SEEK 耗时（测试期开关与 IOSStartupTiming 一致）。
+    private func reportSeekTimingIfNeeded() {
+        guard let pending = pendingSeekTiming else { return }
+        pendingSeekTiming = nil
+        let seekToFrameMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - pending.seekStartUptime) * 1000.0).rounded()))
+        let msg = "item=\(itemId) fromPct=\(pending.fromPct) toPct=\(pending.toPct) seekToFirstByte=\(pending.firstByteMs) seekToFrame=\(seekToFrameMs) proxy=\(pending.usingProxy ? 1 : 0) newUpstream=\(pending.newUpstream ? 1 : 0)"
+        E2ETraceBuffer.recordPlayerDiag("[E2E] SEEKTIMING \(msg)")
+        guard LgDiagnosticsSwitches.enableTestTimingReports else { return }
+        let deviceStr = "\(SessionStore.resolveHardwareModelIdentifier()) (iOS \(UIDevice.current.systemVersion))"
+        let snap = PlaybackErrorReporter.shared.snapshotLines()
+        var stackLines: [String] = [buildProxySummaryLine()]
+        stackLines.append(contentsOf: snap.proxyReqs.suffix(6))
+        PlaybackErrorReporter.shared.uploadTestTimingAsync(
+            exceptionClass: "IOSSeekTiming",
             activity: "player",
             appVersion: sessionStore.appVersion,
             versionCode: Int(sessionStore.appBuildCode) ?? 0,
@@ -650,6 +705,11 @@ final class MpvPlayerController: ObservableObject {
                         onFirstByte: { [weak self] in
                             Task { @MainActor in
                                 self?.markFirstByteReceived()
+                            }
+                        },
+                        onRangeFirstByte: { [weak self] _, isNewUpstream in
+                            Task { @MainActor in
+                                self?.markSeekFirstByteReceived(isNewUpstream: isNewUpstream)
                             }
                         }
                     ) {
@@ -1192,6 +1252,10 @@ final class MpvPlayerController: ObservableObject {
             usedResumeZeroReadahead = false
             let steady = PlaybackReadaheadPolicy.steadyStateReadaheadSecs(maxCacheEnabled: false)
             setMpvStringAsync(handle: handle, name: "demuxer-readahead-secs", value: steady)
+        }
+
+        if firstFrameReported {
+            reportSeekTimingIfNeeded()
         }
 
         if !firstFrameReported {
