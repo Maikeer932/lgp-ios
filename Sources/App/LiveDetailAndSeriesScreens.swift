@@ -254,6 +254,7 @@ struct LiveDetailScreen: View {
             }
         }
         .onAppear {
+            LgOrientationManager.ensurePortraitIfNeeded(source: "detail_appear")
             if !didLogBodyBuild {
                 didLogBodyBuild = true
                 let bodyBuildMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - bodyBuildStart) * 1000.0).rounded()))
@@ -264,6 +265,14 @@ struct LiveDetailScreen: View {
                 env.completeDetailPushTimingReport(itemId: vm.itemId, bodyBuildMs: bodyBuildMs, detailHeroKey: detailKey)
             }
             E2ETraceBuffer.record("detail.appear(\(vm.itemId))")
+        }
+        .onChange(of: env.presentedPlayback == nil) { isDismissed in
+            if isDismissed {
+                LgOrientationManager.ensurePortraitIfNeeded(source: "detail_after_dismiss")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    LgOrientationManager.ensurePortraitIfNeeded(source: "detail_after_dismiss_150ms")
+                }
+            }
         }
         .onDisappear {
             E2ETraceBuffer.record("detail.disappear(\(vm.itemId))")
@@ -514,8 +523,17 @@ struct LiveSeriesScreen: View {
             }
         }
         .onAppear {
+            LgOrientationManager.ensurePortraitIfNeeded(source: "series_appear")
             let detailKey = LgImageCache.shared.cacheKeyPrefix(for: posterURL)
             env.completeDetailPushTimingReport(itemId: vm.seriesId, bodyBuildMs: 0, detailHeroKey: detailKey)
+        }
+        .onChange(of: env.presentedPlayback == nil) { isDismissed in
+            if isDismissed {
+                LgOrientationManager.ensurePortraitIfNeeded(source: "series_after_dismiss")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    LgOrientationManager.ensurePortraitIfNeeded(source: "series_after_dismiss_150ms")
+                }
+            }
         }
         .task(id: vm.seriesId) {
             pushTransitionSettled = false

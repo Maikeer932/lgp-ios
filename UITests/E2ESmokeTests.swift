@@ -920,6 +920,10 @@ final class E2ESmokeTests: XCTestCase {
             }
             _ = playBtn.waitForExistence(timeout: 10)
             let playerCloseMs = Int(Date().timeIntervalSince(playerCloseStart) * 1000.0)
+            let exitFrame = app.frame
+            let exitOrient = exitFrame.height >= exitFrame.width ? "portrait" : "landscape"
+            NSLog("[E2E] ORIENT after_exit=%@ round=%d w=%.0f h=%.0f", exitOrient, seqIdx + 1, exitFrame.width, exitFrame.height)
+            XCTAssertEqual(exitOrient, "portrait", "[E2E] 退出播放器第 \(seqIdx + 1) 次后屏幕方向非竖屏：\(exitOrient)")
             if seqIdx == 0 {
                 NSLog("[E2E] NAV detailOpenMs=%d playerOpenMs=%d playerCloseMs=%d", Self.measuredDetailOpenMs, playerOpenMs, playerCloseMs)
                 if playBtn.exists {
@@ -1111,6 +1115,34 @@ final class E2ESmokeTests: XCTestCase {
                     totalBeforeNext,
                     "[E2E] 退出播放页后切下一部未在 \(E2EThresholds.nextRequestWindowSec) 秒内发出新请求（主线程可能阻塞）：before=\(totalBeforeNext) after=\(diagAfterSwitch.total)"
                 )
+            }
+        }
+        // S6：凑足连续 5 次横屏播放→退出，校验每次退出后均为竖屏
+        if itemIds.count < 5 {
+            let extraPlayBtn = element(in: app, id: "detail_play_button")
+            if extraPlayBtn.waitForExistence(timeout: 5) {
+                if extraPlayBtn.isHittable {
+                    extraPlayBtn.tap()
+                } else {
+                    extraPlayBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                }
+                let extraProbe = element(in: app, id: "lg_e2e_player_probe")
+                _ = extraProbe.waitForExistence(timeout: 12)
+                sleep(2)
+                let extraBack = element(in: app, id: "player_back_button")
+                if !extraBack.exists {
+                    app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                    _ = extraBack.waitForExistence(timeout: 3)
+                }
+                if extraBack.exists {
+                    extraBack.tap()
+                }
+                _ = extraPlayBtn.waitForExistence(timeout: 10)
+                sleep(1)
+                let f5 = app.frame
+                let ori5 = f5.height >= f5.width ? "portrait" : "landscape"
+                NSLog("[E2E] ORIENT after_exit=%@ round=5 w=%.0f h=%.0f", ori5, f5.width, f5.height)
+                XCTAssertEqual(ori5, "portrait", "[E2E] 退出播放器第 5 次后屏幕方向非竖屏：\(ori5)")
             }
         }
         dumpTraceAndHitches(app, tag: "after_playback_loop")

@@ -5,6 +5,45 @@ import UIKit
 /// 全局方向锁管理器（主界面永远锁定竖屏，仅在独立全屏播放器弹出期间允许横屏）。
 final class LgOrientationManager {
     static var allowedOrientations: UIInterfaceOrientationMask = .portrait
+
+    @MainActor
+    static func currentOrientationLabel() -> String {
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        if let ori = scene?.interfaceOrientation {
+            if ori.isPortrait { return "portrait" }
+            if ori.isLandscape { return "landscape" }
+        }
+        if let bounds = scene?.windows.first(where: { $0.isKeyWindow })?.bounds ?? scene?.windows.first?.bounds {
+            return bounds.height >= bounds.width ? "portrait" : "landscape"
+        }
+        return "unknown"
+    }
+
+    @MainActor
+    static func isCurrentlyPortrait() -> Bool {
+        currentOrientationLabel() == "portrait"
+    }
+
+    /// S6：详情页/dismiss 后兜底复检，若允许竖屏但当前仍非竖屏，再次请求几何旋转到竖屏。
+    @MainActor
+    static func ensurePortraitIfNeeded(source: String) {
+        guard allowedOrientations == .portrait else { return }
+        guard !isCurrentlyPortrait() else { return }
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        E2ETraceBuffer.record("orient.ensurePortrait(\(source))")
+        if #available(iOS 16.0, *) {
+            scene?.windows.first(where: { $0.isKeyWindow })?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            scene?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { err in
+                E2ETraceBuffer.record("orient.err(\(source),\(err.localizedDescription.prefix(32)))")
+            }
+        }
+    }
 }
 
 /// AppDelegate 适配器：按 `LgOrientationManager.allowedOrientations` 严格控制方向，
@@ -20,6 +59,9 @@ final class LgAppDelegate: NSObject, UIApplicationDelegate {
 
 /// 独立横屏全屏播放器托管控制器（1:1 对齐安卓独立 PlayerActivity sensorLandscape）。
 final class LandscapePlayerHostingController<Content: View>: UIHostingController<Content> {
+    /// S6：退出播放器期间切换为 true，配合先切竖屏再 dismiss，避免系统拒绝竖屏几何更新。
+    var isExitingToPortrait: Bool = false
+
     override init(rootView: Content) {
         super.init(rootView: rootView)
         modalPresentationStyle = .overFullScreen
@@ -32,7 +74,7 @@ final class LandscapePlayerHostingController<Content: View>: UIHostingController
     }
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
-        .landscape
+        isExitingToPortrait ? .portrait : .landscape
     }
 
     override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation {
@@ -282,26 +324,50 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
             isDismissing = true
             isPresenting = false
             LgOrientationManager.allowedOrientations = .portrait
+            if let playerVC = vc as? LandscapePlayerHostingController<PlayerCoreScreen> {
+                playerVC.isExitingToPortrait = true
+            }
             let presenter = vc.presentingViewController ?? anchor
-            vc.dismiss(animated: true) { [weak self] in
+
+            // S6：退出时先请求竖屏，等待方向真的变成竖屏（或 600ms 超时）后再 dismiss
+            self.requestWindowOrientation(.portrait, on: vc)
+            Task { @MainActor [weak self, weak vc, weak presenter] in
+                let deadline = ProcessInfo.processInfo.systemUptime + 0.60
+                while !LgOrientationManager.isCurrentlyPortrait() && ProcessInfo.processInfo.systemUptime < deadline {
+                    try? await Task.sleep(nanoseconds: 30_000_000)
+                }
                 guard let self else { return }
-                E2ETraceBuffer.record("dismissCallback")
-                self.requestWindowOrientation(.portrait, on: presenter)
-                // 等待一帧确认竖屏几何更新后再释放关闭状态
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                let finalizeDismiss: () -> Void = { [weak self, weak presenter] in
                     guard let self else { return }
-                    presenter.view.setNeedsLayout()
-                    presenter.view.layoutIfNeeded()
-                    self.isDismissing = false
-                    self.presentedVC = nil
-                    self.presentedRequestId = nil
-                    self.presentedPlaySeq = 0
-                    E2ETraceBuffer.markPlayerStage(seq: closingSeq, stage: .dismissDone)
-                    E2ETraceBuffer.record("dismissFinished(pend=\(self.pendingRequest != nil ? 1 : 0))")
-                    if let next = self.pendingRequest {
-                        self.pendingRequest = nil
-                        self.present(request: next, from: self.anchorVC ?? anchor)
+                    E2ETraceBuffer.record("dismissCallback")
+                    if let presenter {
+                        self.requestWindowOrientation(.portrait, on: presenter)
                     }
+                    LgOrientationManager.ensurePortraitIfNeeded(source: "dismissCallback")
+                    // 等待一帧确认竖屏几何更新后再释放关闭状态
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self, weak presenter] in
+                        guard let self else { return }
+                        LgOrientationManager.ensurePortraitIfNeeded(source: "dismissSettled")
+                        presenter?.view.setNeedsLayout()
+                        presenter?.view.layoutIfNeeded()
+                        self.isDismissing = false
+                        self.presentedVC = nil
+                        self.presentedRequestId = nil
+                        self.presentedPlaySeq = 0
+                        E2ETraceBuffer.markPlayerStage(seq: closingSeq, stage: .dismissDone)
+                        E2ETraceBuffer.record("dismissFinished(pend=\(self.pendingRequest != nil ? 1 : 0))")
+                        if let next = self.pendingRequest {
+                            self.pendingRequest = nil
+                            self.present(request: next, from: self.anchorVC ?? anchor)
+                        }
+                    }
+                }
+                if let vc, vc.presentingViewController != nil {
+                    vc.dismiss(animated: true) {
+                        finalizeDismiss()
+                    }
+                } else {
+                    finalizeDismiss()
                 }
             }
         }
