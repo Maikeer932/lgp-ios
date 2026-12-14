@@ -188,7 +188,7 @@ final class LocalStreamProxyTests: XCTestCase {
         defer { proxy.abortActiveUpstreams() }
 
         let proxyURL = try XCTUnwrap(
-            proxy.registerSession(
+            await proxy.registerSession(
                 itemId: "proxy_item_1",
                 upstreamURL: URL(string: "https://example.invalid/video.mp4")!,
                 headers: [:],
@@ -247,7 +247,7 @@ final class LocalStreamProxyTests: XCTestCase {
         defer { proxy.abortActiveUpstreams() }
 
         let proxyURL = try XCTUnwrap(
-            proxy.registerSession(
+            await proxy.registerSession(
                 itemId: "splice_item",
                 upstreamURL: upstream.url,
                 headers: [:],
@@ -296,7 +296,7 @@ final class LocalStreamProxyTests: XCTestCase {
         defer { proxy.abortActiveUpstreams() }
 
         let proxyURL = try XCTUnwrap(
-            proxy.registerSession(
+            await proxy.registerSession(
                 itemId: "unknown_total_item",
                 upstreamURL: upstream.url,
                 headers: [:],
@@ -341,7 +341,7 @@ final class LocalStreamProxyTests: XCTestCase {
         defer { proxy.abortActiveUpstreams() }
 
         let proxyURL = try XCTUnwrap(
-            proxy.registerSession(
+            await proxy.registerSession(
                 itemId: "norange_item",
                 upstreamURL: upstream.url,
                 headers: [:],

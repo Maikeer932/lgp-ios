@@ -28,6 +28,7 @@ final class LocalStreamProxy: @unchecked Sendable {
     private let authToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
     private var listener: NWListener?
     private var listenPort: UInt16 = 0
+    private var listeningTask: Task<UInt16, Never>?
     private var sessions: [String: SessionConfig] = [:]
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private var activeUpstreamTasks: [ObjectIdentifier: URLSessionTask] = [:]
@@ -55,74 +56,93 @@ final class LocalStreamProxy: @unchecked Sendable {
         }
     }
 
-    /// 确保 127.0.0.1 随机端口监听就绪（后台切回若端口被系统收回则自动重建）。
+    /// 异步确保 127.0.0.1 随机端口监听就绪（绝不在主线程使用 semaphore 阻塞；后台切回若端口被系统收回则自动重建）。
     @discardableResult
-    func ensureListening() -> UInt16 {
+    func ensureListening() async -> UInt16 {
         lock.lock()
         if let existing = listener, existing.state == .ready, listenPort > 0 {
             let port = listenPort
             lock.unlock()
             return port
         }
+        if let inFlight = listeningTask {
+            lock.unlock()
+            return await inFlight.value
+        }
         listener?.cancel()
         listener = nil
         listenPort = 0
-        lock.unlock()
 
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+        let task = Task<UInt16, Never> { [weak self] in
+            guard let self else { return 0 }
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
 
-        guard let newListener = try? NWListener(using: params) else {
-            return 0
-        }
-
-        let readySem = DispatchSemaphore(value: 0)
-        var resolvedPort: UInt16 = 0
-        var signaled = false
-        let sigLock = NSLock()
-
-        newListener.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .ready:
-                if let p = newListener.port?.rawValue {
-                    resolvedPort = p
-                    self?.lock.lock()
-                    self?.listenPort = p
-                    self?.lock.unlock()
-                }
-                sigLock.lock()
-                if !signaled { signaled = true; readySem.signal() }
-                sigLock.unlock()
-            case .failed, .cancelled:
-                self?.lock.lock()
-                if self?.listener === newListener {
-                    self?.listener = nil
-                    self?.listenPort = 0
-                }
-                self?.lock.unlock()
-                sigLock.lock()
-                if !signaled { signaled = true; readySem.signal() }
-                sigLock.unlock()
-            default:
-                break
+            guard let newListener = try? NWListener(using: params) else {
+                self.lock.lock()
+                self.listeningTask = nil
+                self.lock.unlock()
+                return 0
             }
+
+            let resolvedPort: UInt16 = await withCheckedContinuation { cont in
+                let resumeLock = NSLock()
+                var resumed = false
+                let resumeOnce: (UInt16) -> Void = { port in
+                    resumeLock.lock()
+                    let shouldResume = !resumed
+                    resumed = true
+                    resumeLock.unlock()
+                    if shouldResume {
+                        cont.resume(returning: port)
+                    }
+                }
+
+                newListener.stateUpdateHandler = { [weak self] state in
+                    switch state {
+                    case .ready:
+                        let p = newListener.port?.rawValue ?? 0
+                        self?.lock.lock()
+                        self?.listenPort = p
+                        self?.lock.unlock()
+                        resumeOnce(p)
+                    case .failed, .cancelled:
+                        self?.lock.lock()
+                        if self?.listener === newListener {
+                            self?.listener = nil
+                            self?.listenPort = 0
+                        }
+                        self?.lock.unlock()
+                        resumeOnce(0)
+                    default:
+                        break
+                    }
+                }
+
+                newListener.newConnectionHandler = { [weak self] conn in
+                    self?.handleConnection(conn)
+                }
+
+                self.lock.lock()
+                self.listener = newListener
+                self.lock.unlock()
+                newListener.start(queue: self.queue)
+
+                self.queue.asyncAfter(deadline: .now() + 2.0) {
+                    resumeOnce(0)
+                }
+            }
+
+            self.lock.lock()
+            let finalPort = self.listenPort > 0 ? self.listenPort : resolvedPort
+            self.listeningTask = nil
+            self.lock.unlock()
+            return finalPort
         }
-
-        newListener.newConnectionHandler = { [weak self] conn in
-            self?.handleConnection(conn)
-        }
-
-        lock.lock()
-        listener = newListener
+        listeningTask = task
         lock.unlock()
-        newListener.start(queue: queue)
-        _ = readySem.wait(timeout: .now() + 2.0)
-
-        lock.lock()
-        let finalPort = listenPort > 0 ? listenPort : resolvedPort
-        lock.unlock()
-        return finalPort
+        return await task.value
     }
 
     /// 查询当前 listener 状态与端口（用于每次 loadfile 前自检与 [E2E] PROXY 日志）。
@@ -146,11 +166,13 @@ final class LocalStreamProxy: @unchecked Sendable {
         return (stateStr, curPort)
     }
 
-    /// App 回到前台时自检 listener：若非 ready 则自动重建。
+    /// App 回到前台时异步自检 listener：若非 ready 则在后台自动重建（不阻塞主线程）。
     func ensureListeningOnForeground() {
         let status = listenerStatus()
         if status.state != "ready" || status.port == 0 {
-            _ = ensureListening()
+            Task.detached(priority: .utility) { [weak self] in
+                _ = await self?.ensureListening()
+            }
         }
     }
 
@@ -161,8 +183,8 @@ final class LocalStreamProxy: @unchecked Sendable {
         headers: [String: String],
         isGallery: Bool,
         refreshCallback: (@Sendable () async -> URL?)? = nil
-    ) -> URL? {
-        let port = ensureListening()
+    ) async -> URL? {
+        let port = await ensureListening()
         guard port > 0 else { return nil }
         let sessionId = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         let cfg = SessionConfig(
@@ -232,12 +254,13 @@ final class LocalStreamProxy: @unchecked Sendable {
                 lastModified: lastModified
             )
             // mkv 的 Cues 已在头部，绝不预读尾部；仅 mp4 且头部 1MB 未包含 moov atom 时才预读尾部 2MB
+            var tailBytes = 0
             if isMp4,
                tailStart > headSize,
                !Task.isCancelled,
                let headData,
                !Self.mp4HeadContainsMoov(headData) {
-                _ = await self.fetchAndCacheRange(
+                let tailData = await self.fetchAndCacheRange(
                     cacheKey: itemId,
                     url: finalURL,
                     headers: headers,
@@ -247,7 +270,9 @@ final class LocalStreamProxy: @unchecked Sendable {
                     etag: etag,
                     lastModified: lastModified
                 )
+                tailBytes = tailData?.count ?? 0
             }
+            E2ETraceBuffer.recordPlayerDiag("[E2E] OPENTRACE proxy prewarm head=\(headData?.count ?? 0) tail=\(tailBytes) mp4=\(isMp4 ? 1 : 0)")
         }
         prewarmTasks[itemId] = task
         lock.unlock()
@@ -527,7 +552,8 @@ final class LocalStreamProxy: @unchecked Sendable {
                 chunkToCollect = readFromAnyCache(cacheKey: session.cacheKey, offset: cursor, maxLength: nextMax)
             }
             let totalCachedBytes = Int(cursor - reqStart)
-            E2ETraceBuffer.recordPlayerDiag("[E2E] OPENTRACE proxy hit=1 start=\(reqStart) len=\(totalCachedBytes)")
+            let zone: String = reqStart == 0 ? "head" : ((total - reqStart) <= 4 * 1024 * 1024 ? "tail" : "mid")
+            E2ETraceBuffer.recordPlayerDiag("[E2E] OPENTRACE proxy hit=1 start=\(reqStart) len=\(totalCachedBytes) zone=\(zone)")
 
             // 问题 B：需要上游续传时，在发缓存的同时并发向上游发起续传连接（并行预连，不阻塞首字节下发）
             let tailStart = cursor
@@ -636,7 +662,8 @@ final class LocalStreamProxy: @unchecked Sendable {
         }
 
         // 缓存未命中：直接走上游
-        E2ETraceBuffer.recordPlayerDiag("[E2E] OPENTRACE proxy hit=0 start=\(reqStart) len=0")
+        let missZone: String = reqStart == 0 ? "head" : ((total - reqStart) <= 4 * 1024 * 1024 ? "tail" : "mid")
+        E2ETraceBuffer.recordPlayerDiag("[E2E] OPENTRACE proxy hit=0 start=\(reqStart) len=0 zone=\(missZone)")
         await streamFromUpstream(
             session: session,
             reqStart: reqStart,

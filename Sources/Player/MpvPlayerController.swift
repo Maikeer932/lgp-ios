@@ -394,54 +394,57 @@ final class MpvPlayerController: ObservableObject {
             let authHeader = sessionStore.currentAuthHeader()
             let useLocalProxy = !resolved.isTranscoding && sessionStore.isLocalProxyEnabled
             var usingProxy = false
-            let effectivePlayURL: String = {
-                if useLocalProxy, let upstreamURL = URL(string: resolved.url) {
-                    _ = LocalStreamProxy.shared.ensureListening()
-                    let status = LocalStreamProxy.shared.listenerStatus()
-                    E2ETraceBuffer.recordPlayerDiag("[E2E] PROXY state=\(status.state) port=\(status.port)")
-                    if status.state == "ready", status.port > 0 {
-                        let capturedApiClient = apiClient
-                        let capturedUserId = active.userId
-                        let capturedItemId = itemId
-                        let capturedBaseUrl = active.activeUrl
-                        let capturedToken = active.accessToken
-                        if let proxyURL = LocalStreamProxy.shared.registerSession(
-                            itemId: itemId,
-                            upstreamURL: upstreamURL,
-                            headers: ["X-Emby-Authorization": authHeader],
-                            isGallery: active.isGallery,
-                            refreshCallback: {
-                                guard let refreshed = try? await capturedApiClient.getPlaybackInfo(
-                                    userId: capturedUserId,
-                                    itemId: capturedItemId,
-                                    reason: .retry403
-                                ), let src = refreshed.mediaSources.first else {
-                                    return nil
-                                }
-                                let res = PlaybackStreamResolver.resolve(
-                                    baseUrl: capturedBaseUrl,
-                                    itemId: capturedItemId,
-                                    mediaSource: src,
-                                    playSessionId: refreshed.playSessionId,
-                                    token: capturedToken,
-                                    startTimeTicks: 0
-                                )
-                                return URL(string: res.url)
+            var effectivePlayURL: String? = nil
+            if useLocalProxy, let upstreamURL = URL(string: resolved.url) {
+                _ = await LocalStreamProxy.shared.ensureListening()
+                let status = LocalStreamProxy.shared.listenerStatus()
+                E2ETraceBuffer.recordPlayerDiag("[E2E] PROXY state=\(status.state) port=\(status.port)")
+                if status.state == "ready", status.port > 0 {
+                    let capturedApiClient = apiClient
+                    let capturedUserId = active.userId
+                    let capturedItemId = itemId
+                    let capturedBaseUrl = active.activeUrl
+                    let capturedToken = active.accessToken
+                    if let proxyURL = await LocalStreamProxy.shared.registerSession(
+                        itemId: itemId,
+                        upstreamURL: upstreamURL,
+                        headers: ["X-Emby-Authorization": authHeader],
+                        isGallery: active.isGallery,
+                        refreshCallback: {
+                            guard let refreshed = try? await capturedApiClient.getPlaybackInfo(
+                                userId: capturedUserId,
+                                itemId: capturedItemId,
+                                reason: .retry403
+                            ), let src = refreshed.mediaSources.first else {
+                                return nil
                             }
-                        ) {
-                            usingProxy = true
-                            return proxyURL.absoluteString
+                            let res = PlaybackStreamResolver.resolve(
+                                baseUrl: capturedBaseUrl,
+                                itemId: capturedItemId,
+                                mediaSource: src,
+                                playSessionId: refreshed.playSessionId,
+                                token: capturedToken,
+                                startTimeTicks: 0
+                            )
+                            return URL(string: res.url)
                         }
+                    ) {
+                        usingProxy = true
+                        effectivePlayURL = proxyURL.absoluteString
                     }
-                } else {
-                    E2ETraceBuffer.recordPlayerDiag("[E2E] PROXY state=bypass port=0")
                 }
-                if !resolved.isTranscoding,
-                   let cached = PlaybackPrewarmer.shared.redirectCache.get(key: resolved.url) {
-                    return cached.finalURL.absoluteString
-                }
-                return resolved.url
-            }()
+            } else {
+                E2ETraceBuffer.recordPlayerDiag("[E2E] PROXY state=bypass port=0")
+            }
+            let finalPlayURL: String
+            if let urlStr = effectivePlayURL {
+                finalPlayURL = urlStr
+            } else if !resolved.isTranscoding,
+                      let cached = PlaybackPrewarmer.shared.redirectCache.get(key: resolved.url) {
+                finalPlayURL = cached.finalURL.absoluteString
+            } else {
+                finalPlayURL = resolved.url
+            }
 
             if let handle = mpv {
                 let mpvStartSec = resolved.isTranscoding ? 0 : startSec
@@ -456,7 +459,7 @@ final class MpvPlayerController: ObservableObject {
                     }
                     let startStr = mpvStartSec > 0 ? String(format: "%.3f", mpvStartSec) : "none"
                     Self.setStringAsyncOnQueue(handle: handle, name: "start", value: startStr)
-                    Self.executeCommandAsyncOnQueue(handle: handle, args: ["loadfile", effectivePlayURL, "replace"])
+                    Self.executeCommandAsyncOnQueue(handle: handle, args: ["loadfile", finalPlayURL, "replace"])
                     E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .loadfileSent)
                 }
             }

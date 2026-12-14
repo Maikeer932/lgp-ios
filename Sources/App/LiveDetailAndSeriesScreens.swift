@@ -10,8 +10,10 @@ struct LiveDetailScreen: View {
 
     @State private var photoViewerIndex: Int? = nil
     @State private var pushTransitionSettled: Bool = false
+    @State private var didLogBodyBuild: Bool = false
 
     var body: some View {
+        let bodyBuildStart = ProcessInfo.processInfo.systemUptime
         let item = vm.item
         let preview = vm.preview
 
@@ -253,6 +255,13 @@ struct LiveDetailScreen: View {
             }
         }
         .onAppear {
+            if !didLogBodyBuild {
+                didLogBodyBuild = true
+                let bodyBuildMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - bodyBuildStart) * 1000.0).rounded()))
+                let line = "[E2E] DETAILPUSH id=\(vm.itemId) bodyBuildMs=\(bodyBuildMs)"
+                E2ETraceBuffer.recordPlayerDiag(line)
+                NSLog("%@", line)
+            }
             E2ETraceBuffer.record("detail.appear(\(vm.itemId))")
         }
         .onDisappear {

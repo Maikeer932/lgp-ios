@@ -230,7 +230,7 @@ final class AppEnvironment: ObservableObject {
         }
 
         guard let heroURL = detailHeroURL(for: item) else {
-            let line = "[E2E] DETAILPUSH id=\(item.id) heroReady=0 waitMs=0"
+            let line = "[E2E] DETAILPUSH id=\(item.id) heroReady=0 waitMs=0 heroDecodeMs=0"
             E2ETraceBuffer.recordPlayerDiag(line)
             NSLog("%@", line)
             navPath.append(targetRoute)
@@ -239,7 +239,7 @@ final class AppEnvironment: ObservableObject {
 
         // 海报已在内存：立刻 push（0ms 等待）
         if LgImageCache.shared.cachedImage(for: heroURL) != nil {
-            let line = "[E2E] DETAILPUSH id=\(item.id) heroReady=1 waitMs=0"
+            let line = "[E2E] DETAILPUSH id=\(item.id) heroReady=1 waitMs=0 heroDecodeMs=0"
             E2ETraceBuffer.recordPlayerDiag(line)
             NSLog("%@", line)
             navPath.append(targetRoute)
@@ -254,6 +254,7 @@ final class AppEnvironment: ObservableObject {
         let itemId = item.id
         pendingNavTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            let decodeStart = ProcessInfo.processInfo.systemUptime
             let ready: Bool = await withTaskGroup(of: Bool.self) { group in
                 group.addTask {
                     let img = await LgImageCache.shared.loadImage(from: heroURL)
@@ -268,8 +269,10 @@ final class AppEnvironment: ObservableObject {
                 return first || (LgImageCache.shared.cachedImage(for: heroURL) != nil)
             }
             guard !Task.isCancelled else { return }
-            let waitMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - startUptime) * 1000.0).rounded()))
-            let line = "[E2E] DETAILPUSH id=\(itemId) heroReady=\(ready ? 1 : 0) waitMs=\(waitMs)"
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            let waitMs = max(0, Int(((nowUptime - startUptime) * 1000.0).rounded()))
+            let heroDecodeMs = ready ? max(0, Int(((nowUptime - decodeStart) * 1000.0).rounded())) : -1
+            let line = "[E2E] DETAILPUSH id=\(itemId) heroReady=\(ready ? 1 : 0) waitMs=\(waitMs) heroDecodeMs=\(heroDecodeMs)"
             E2ETraceBuffer.recordPlayerDiag(line)
             NSLog("%@", line)
             self.pendingNavItemId = nil
