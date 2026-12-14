@@ -1432,12 +1432,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         lastModified: String?,
         on conn: NWConnection
     ) async -> Int64 {
-        var writeCursor = startOffset
         var totalSent: Int64 = 0
-        var cacheBuf = Data()
-        cacheBuf.reserveCapacity(1_048_576)
-        var cacheStart = startOffset
-
         do {
             while let chunk = try await relay.nextChunk() {
                 if chunk.isEmpty { continue }
@@ -1447,27 +1442,9 @@ final class LocalStreamProxy: @unchecked Sendable {
                     return totalSent
                 }
                 totalSent += Int64(chunk.count)
-                cacheBuf.append(chunk)
-                writeCursor += Int64(chunk.count)
-
-                if cacheBuf.count >= 1_048_576 {
-                    let flushData = cacheBuf
-                    let flushOffset = cacheStart
-                    rangeCache.write(cacheKey: session.cacheKey, offset: flushOffset, data: flushData, totalLength: totalLength, etag: etag, lastModified: lastModified)
-                    extraCacheWrite?(session.cacheKey, flushOffset, flushData, totalLength, etag, lastModified)
-                    cacheStart = writeCursor
-                    cacheBuf.removeAll(keepingCapacity: true)
-                }
-            }
-            if !cacheBuf.isEmpty {
-                rangeCache.write(cacheKey: session.cacheKey, offset: cacheStart, data: cacheBuf, totalLength: totalLength, etag: etag, lastModified: lastModified)
-                extraCacheWrite?(session.cacheKey, cacheStart, cacheBuf, totalLength, etag, lastModified)
             }
         } catch {
-            if !cacheBuf.isEmpty {
-                rangeCache.write(cacheKey: session.cacheKey, offset: cacheStart, data: cacheBuf, totalLength: totalLength, etag: etag, lastModified: lastModified)
-                extraCacheWrite?(session.cacheKey, cacheStart, cacheBuf, totalLength, etag, lastModified)
-            }
+            // 上游异常或取消时直接结束转发
         }
         return totalSent
     }
@@ -1628,13 +1605,9 @@ final class LocalStreamProxy: @unchecked Sendable {
                     }
                 }
 
-                // 零逐字节拷贝：直接把 CFNetwork Data 分片流式转发给 mpv，并按 1MB 批量落盘到短期缓存与续播缓存
-                var writeCursor = reqStart
+                // 零盘写透传热循环：直接把合并后的大块 Data 流式转发给 mpv（不再在热循环里同步双重写盘）
                 var sentBytes: Int64 = 0
                 var firstByteMs = -1
-                var cacheBuf = Data()
-                cacheBuf.reserveCapacity(1_048_576)
-                var cacheStart = reqStart
 
                 forChunkLoop: while let chunk = try await relay.nextChunk() {
                     if chunk.isEmpty { continue }
@@ -1650,23 +1623,8 @@ final class LocalStreamProxy: @unchecked Sendable {
                         recordFirstByteSuccess(session: session, reqStart: reqStart, isNewUpstream: true)
                     }
                     sentBytes += Int64(chunk.count)
-                    cacheBuf.append(chunk)
-                    writeCursor += Int64(chunk.count)
-
-                    if cacheBuf.count >= 1_048_576 {
-                        let flushData = cacheBuf
-                        let flushOffset = cacheStart
-                        rangeCache.write(cacheKey: session.cacheKey, offset: flushOffset, data: flushData, totalLength: totalLen, etag: etag, lastModified: lastMod)
-                        extraCacheWrite?(session.cacheKey, flushOffset, flushData, totalLen, etag, lastMod)
-                        cacheStart = writeCursor
-                        cacheBuf.removeAll(keepingCapacity: true)
-                    }
                 }
 
-                if !cacheBuf.isEmpty {
-                    rangeCache.write(cacheKey: session.cacheKey, offset: cacheStart, data: cacheBuf, totalLength: totalLen, etag: etag, lastModified: lastMod)
-                    extraCacheWrite?(session.cacheKey, cacheStart, cacheBuf, totalLen, etag, lastMod)
-                }
                 emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=upstream upStatus=\(http.statusCode) sentBytes=\(sentBytes) firstByteMs=\(firstByteMs) queuedMs=\(queuedMs) suspendedTasks=\(suspendedSnap)")
                 closeConnection(conn)
                 return
@@ -1728,12 +1686,14 @@ final class LocalStreamProxy: @unchecked Sendable {
 private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private static let highWaterBytes = 6 * 1024 * 1024
     private static let lowWaterBytes = 2 * 1024 * 1024
+    private static let maxCoalesceBytes = 512 * 1024
 
     private let lock = NSLock()
     private let onBytesRead: (@Sendable (Int64) -> Void)?
     private var responseContinuation: CheckedContinuation<(HTTPURLResponse, URLSessionDataTask), Error>?
     private var waitingConsumer: CheckedContinuation<Data?, Error>?
     private var bufferQueue: [Data] = []
+    private var queueHead: Int = 0
     private var bufferedBytes: Int = 0
     private var isSuspended: Bool = false
     private var suspendTimeoutItem: DispatchWorkItem? = nil
@@ -1759,6 +1719,7 @@ private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unche
         cancelled = true
         completed = true
         bufferQueue.removeAll()
+        queueHead = 0
         bufferedBytes = 0
         let wasSuspended = isSuspended
         isSuspended = false
@@ -1816,9 +1777,43 @@ private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unche
     func nextChunk() async throws -> Data? {
         return try await withCheckedThrowingContinuation { cont in
             lock.lock()
-            if !bufferQueue.isEmpty {
-                let chunk = bufferQueue.removeFirst()
-                bufferedBytes = max(0, bufferedBytes - chunk.count)
+            if queueHead < bufferQueue.count {
+                // O(1) 队列出队 + 最多合并 512KB 大块，减少 10-30x Swift async 与 NWConnection.send 往返开销
+                let first = bufferQueue[queueHead]
+                queueHead += 1
+                var drainedBytes = first.count
+                var result: Data
+                if queueHead < bufferQueue.count && drainedBytes < Self.maxCoalesceBytes {
+                    var extraCount = 0
+                    var scan = queueHead
+                    var targetTotal = drainedBytes
+                    while scan < bufferQueue.count && (targetTotal + bufferQueue[scan].count) <= Self.maxCoalesceBytes {
+                        targetTotal += bufferQueue[scan].count
+                        extraCount += 1
+                        scan += 1
+                    }
+                    if extraCount > 0 {
+                        result = Data(capacity: targetTotal)
+                        result.append(first)
+                        for _ in 0..<extraCount {
+                            result.append(bufferQueue[queueHead])
+                            queueHead += 1
+                        }
+                        drainedBytes = targetTotal
+                    } else {
+                        result = first
+                    }
+                } else {
+                    result = first
+                }
+                if queueHead >= bufferQueue.count {
+                    bufferQueue.removeAll(keepingCapacity: true)
+                    queueHead = 0
+                } else if queueHead >= 64 {
+                    bufferQueue.removeFirst(queueHead)
+                    queueHead = 0
+                }
+                bufferedBytes = max(0, bufferedBytes - drainedBytes)
                 var taskToResume: URLSessionDataTask? = nil
                 var timeoutToCancel: DispatchWorkItem? = nil
                 if isSuspended && bufferedBytes <= Self.lowWaterBytes && !cancelled && !completed {
@@ -1830,7 +1825,7 @@ private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unche
                 lock.unlock()
                 timeoutToCancel?.cancel()
                 taskToResume?.resume()
-                cont.resume(returning: chunk)
+                cont.resume(returning: result)
                 return
             }
             if cancelled {

@@ -38,6 +38,7 @@ struct SettingsScreenContent: View {
     let routes: [SettingsRouteRowUi]
     let diskCacheMB: Double
     var playerMaxCacheText: String = "已禁用"
+    var localProxyEnabled: Bool = true
     var showDiagnostics: Bool = false
     var totalApiCount: Int = 0
     var imageNetworkCount: Int = 0
@@ -49,6 +50,7 @@ struct SettingsScreenContent: View {
     var onSelectRoute: (Int) -> Void = { _ in }
     var onRefreshDiagnostics: () -> Void = {}
     var onClickPlayerMaxCache: () -> Void = {}
+    var onToggleLocalProxy: () -> Void = {}
     var onClearDiskCache: () -> Void = {}
     var onLogout: () -> Void = {}
 
@@ -123,6 +125,17 @@ struct SettingsScreenContent: View {
                             // 存储与账号
                             LgGroupedSection(header: "缓存与账号") {
                                 LgGroupedRow(
+                                    title: "本地流媒体中转",
+                                    subtitle: localProxyEnabled ? "已开启（支持详情页预热与瞬时起播）" : "已关闭（mpv 直连源站，适合对比测速）",
+                                    leadingSystemImage: "arrow.triangle.branch",
+                                    trailing: .value(
+                                        text: localProxyEnabled ? "开启" : "直连",
+                                        color: localProxyEnabled ? LgColors.label : LgColors.label2
+                                    ),
+                                    onClick: onToggleLocalProxy
+                                )
+                                .accessibilityIdentifier("settings_local_proxy_row")
+                                LgGroupedRow(
                                     title: "最大缓存",
                                     subtitle: "按 Wi-Fi / 移动网络预缓存，退出播放自动清除",
                                     leadingSystemImage: "internaldrive",
@@ -173,6 +186,7 @@ struct SettingsPlaceholderScreen: View {
     @State private var maxCacheEnabled: Bool = false
     @State private var maxCacheWifiMb: Int = SessionStore.defaultPlayerMaxCacheWifiMb
     @State private var maxCacheMobileMb: Int = SessionStore.defaultPlayerMaxCacheMobileMb
+    @State private var localProxyEnabled: Bool = true
 
     private var isE2EMode: Bool {
         CommandLine.arguments.contains("-e2e-reset")
@@ -183,6 +197,7 @@ struct SettingsPlaceholderScreen: View {
         maxCacheEnabled = env.sessionStore.isPlayerMaxCacheEnabled
         maxCacheWifiMb = env.sessionStore.playerMaxCacheWifiMb
         maxCacheMobileMb = env.sessionStore.playerMaxCacheMobileMb
+        localProxyEnabled = env.sessionStore.isLocalProxyEnabled
     }
 
     private var playerMaxCacheSummary: String {
@@ -219,6 +234,7 @@ struct SettingsPlaceholderScreen: View {
                 routes: routes,
                 diskCacheMB: Double(LgImageCache.shared.currentDiskUsageBytes()) / (1024 * 1024),
                 playerMaxCacheText: playerMaxCacheSummary,
+                localProxyEnabled: localProxyEnabled,
                 showDiagnostics: isE2EMode,
                 totalApiCount: snapshot.totalApiCount,
                 imageNetworkCount: snapshot.imageNetworkCount,
@@ -241,6 +257,12 @@ struct SettingsPlaceholderScreen: View {
                 onClickPlayerMaxCache: {
                     reloadMaxCacheState()
                     showMaxCacheSheet = true
+                },
+                onToggleLocalProxy: {
+                    let next = !env.sessionStore.isLocalProxyEnabled
+                    env.sessionStore.isLocalProxyEnabled = next
+                    localProxyEnabled = next
+                    env.bannerState.show(next ? "已开启本地中转（支持预热秒播）" : "已切为直连模式（下次播放生效）", tone: .success)
                 },
                 onClearDiskCache: {
                     LgImageCache.shared.clearAll()
