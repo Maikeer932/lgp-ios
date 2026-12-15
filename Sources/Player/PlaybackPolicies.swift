@@ -12,10 +12,10 @@ enum ResumeOffsetPolicy {
     }
 }
 
-/// 续播预读策略：续播起播 demuxer-readahead-secs=0，首次 playback-restart 后恢复 25s（避免高码率 4K 狂灌 250MB 拥塞代理隧道导致拖拽旧流拖尾）。
+/// 续播预读策略：续播起播 demuxer-readahead-secs=0，首次 playback-restart 后恢复 90s（最大缓存开启时恢复 600s，配合 12MB/s 平滑整形防冲断 Wi-Fi）。
 enum PlaybackReadaheadPolicy {
-    static let normalReadaheadSecs = "25"
-    static let maxCacheReadaheadSecs = "60"
+    static let normalReadaheadSecs = "90"
+    static let maxCacheReadaheadSecs = "600"
     static let resumeInitialReadaheadSecs = "0"
 
     static func initialReadaheadSecs(startPositionSec: Double) -> String {

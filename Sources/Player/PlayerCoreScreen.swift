@@ -355,7 +355,6 @@ struct PlayerCoreScreen: View {
                             duration: max(controller.durationSeconds, 1),
                             onChanged: { newVal in
                                 draggingProgress = newVal
-                                controller.scheduleSeekPrefetch(targetSeconds: newVal)
                             },
                             onEnded: { target in
                                 draggingProgress = nil

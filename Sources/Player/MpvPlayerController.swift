@@ -151,18 +151,6 @@ final class MpvPlayerController: ObservableObject {
     private let progressPolicy = ProgressReportPolicy()
     private var progressTimerTask: Task<Void, Never>?
     private var transcodeSeekTask: Task<Void, Never>?
-    private var seekPrefetchTask: Task<Void, Never>?
-    private var activeDirectStreamURL: URL?
-    private var activeMediaTotalBytes: Int64 = 0
-    private var lastSeekPrefetchOffset: Int64 = -1
-    private static let seekPrefetchSession: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 1.5
-        cfg.timeoutIntervalForResource = 2.0
-        cfg.httpMaximumConnectionsPerHost = 2
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: cfg)
-    }()
     private var subtitleDownloadTask: Task<Void, Never>?
     private var proxyFirstByteWatchdogTask: Task<Void, Never>?
     private var noFirstFrameWatchdogTask: Task<Void, Never>?
@@ -287,41 +275,7 @@ final class MpvPlayerController: ObservableObject {
         reportProgressIfAllowed(isEvent: true)
     }
 
-    /// 手指拖动进度条停顿 120ms 时，通知流光服务端提前把目标位置 4MB 拉进内存缓存（返回 204，零手机下行流量）。
-    func scheduleSeekPrefetch(targetSeconds: Double) {
-        guard !isShuttingDown, !isTranscoding else { return }
-        guard let url = activeDirectStreamURL,
-              url.path.contains("/gdrive-batch/"),
-              durationSeconds > 5.0,
-              activeMediaTotalBytes > 16 * 1024 * 1024 else { return }
-        let clamped = max(0.0, min(targetSeconds, durationSeconds))
-        let ratio = clamped / durationSeconds
-        let estOffset = Int64(ratio * Double(activeMediaTotalBytes))
-        // 往回退 512 KiB 并按 64 KiB 对齐，提高 MKV 关键帧实际字节偏移的命中率
-        let backOffset = max(Int64(0), estOffset - 512 * 1024)
-        let alignedStart = (backOffset / 65536) * 65536
-        if lastSeekPrefetchOffset >= 0 && abs(alignedStart - lastSeekPrefetchOffset) < 2 * 1024 * 1024 {
-            return
-        }
-        let prefetchEnd = min(activeMediaTotalBytes - 1, alignedStart + 4 * 1024 * 1024 - 1)
-        guard prefetchEnd > alignedStart else { return }
-
-        seekPrefetchTask?.cancel()
-        seekPrefetchTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            guard !Task.isCancelled, let self, !self.isShuttingDown else { return }
-            self.lastSeekPrefetchOffset = alignedStart
-            var req = URLRequest(url: url)
-            req.httpMethod = "GET"
-            req.setValue("1", forHTTPHeaderField: "X-LG-Prefetch")
-            req.setValue("bytes=\(alignedStart)-\(prefetchEnd)", forHTTPHeaderField: "Range")
-            _ = try? await Self.seekPrefetchSession.data(for: req)
-        }
-    }
-
     func seek(toSeconds targetSec: Double) {
-        seekPrefetchTask?.cancel()
-        seekPrefetchTask = nil
         let prevPos = max(0, latestRawPositionSeconds > 0 ? latestRawPositionSeconds : positionSeconds)
         let clamped = max(0, durationSeconds > 0 ? min(targetSec, durationSeconds) : targetSec)
         positionSeconds = clamped
@@ -627,11 +581,6 @@ final class MpvPlayerController: ObservableObject {
 
         progressTimerTask?.cancel()
         transcodeSeekTask?.cancel()
-        seekPrefetchTask?.cancel()
-        seekPrefetchTask = nil
-        activeDirectStreamURL = nil
-        activeMediaTotalBytes = 0
-        lastSeekPrefetchOffset = -1
         subtitleDownloadTask?.cancel()
         proxyFirstByteWatchdogTask?.cancel()
         proxyFirstByteWatchdogTask = nil
@@ -847,15 +796,6 @@ final class MpvPlayerController: ObservableObject {
             } else {
                 finalPlayURL = resolved.url
             }
-            if !resolved.isTranscoding {
-                let directStr = PlaybackPrewarmer.shared.redirectCache.get(key: resolved.url)?.finalURL.absoluteString ?? finalPlayURL
-                activeDirectStreamURL = URL(string: directStr)
-                activeMediaTotalBytes = source.size ?? PlaybackPrewarmer.shared.redirectCache.get(key: resolved.url)?.totalLength ?? 0
-            } else {
-                activeDirectStreamURL = nil
-                activeMediaTotalBytes = 0
-            }
-            lastSeekPrefetchOffset = -1
             isUsingProxyForCurrentLoad = usingProxy
             lastLoadUrlSanitized = PlaybackErrorReporter.sanitizeURL(finalPlayURL)
             if usingProxy {
@@ -1012,18 +952,16 @@ final class MpvPlayerController: ObservableObject {
                 mpv_set_option_string(handle, "demuxer-readahead-secs", PlaybackReadaheadPolicy.maxCacheReadaheadSecs)
             } else {
                 mpv_set_option_string(handle, "cache-on-disk", "no")
-                mpv_set_option_string(handle, "demuxer-max-bytes", "48MiB")
-                mpv_set_option_string(handle, "demuxer-max-back-bytes", "16MiB")
+                mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
+                mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
                 mpv_set_option_string(handle, "demuxer-readahead-secs", PlaybackReadaheadPolicy.normalReadaheadSecs)
             }
             mpv_set_option_string(handle, "cache-pause-initial", "no")
-            mpv_set_option_string(handle, "cache-pause-wait", "0.2")
+            mpv_set_option_string(handle, "cache-pause-wait", "0.35")
             mpv_set_option_string(handle, "demuxer-seekable-cache", "yes")
             mpv_set_option_string(handle, "hr-seek", "no")
             mpv_set_option_string(handle, "demuxer-lavf-probesize", "524288")
             mpv_set_option_string(handle, "demuxer-lavf-analyzeduration", "0.5")
-            // 关键：FFmpeg HTTP 协议层读取的是 stream-lavf-o（而非仅 demuxer-lavf-o），必须同时设置才能真正启用 HTTP Keep-Alive
-            mpv_set_option_string(handle, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,http_persistent=1,multiple_requests=1")
             mpv_set_option_string(handle, "demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,http_persistent=1,multiple_requests=1")
 
             mpv_set_option_string(handle, "network-timeout", "20")
