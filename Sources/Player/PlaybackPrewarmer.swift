@@ -86,31 +86,53 @@ final class PlaybackPrewarmer: @unchecked Sendable {
     }()
 
     private init() {
-        onDirectStreamPrewarmed = { itemId, streamURL, redirectCacheKey, headers, totalLength, etag, lastModified, resumeTicks, runTimeTicks, container in
-            LocalStreamProxy.shared.prewarmHeadAndTail(
-                itemId: itemId,
-                streamURL: streamURL,
-                redirectCacheKey: redirectCacheKey,
-                headers: headers,
-                totalLength: totalLength,
-                etag: etag,
-                lastModified: lastModified,
-                container: container,
-                isResume: resumeTicks > 0
-            )
-            if let totalLength, totalLength > 0 {
-                ResumeByteCache.shared.prewarmResumeRange(
-                    itemId: itemId,
-                    finalURL: streamURL,
+        // 极速直连模式：进详情页仅做零流量的 PlaybackInfo 预取 + 302 最终直链 HEAD 预解析，
+        // 彻底取消 3 路 6MB 并发预读，避免进详情页直接点播放时预热任务与正片争抢带宽。
+        onDirectStreamPrewarmed = { [weak self] _, streamURL, redirectCacheKey, headers, knownTotal, _, _, _, _, _ in
+            guard let self else { return }
+            Task.detached(priority: .utility) { [weak self] in
+                await self?.resolveFinalRedirectHeadOnly(
+                    streamURL: streamURL,
+                    redirectCacheKey: redirectCacheKey,
                     headers: headers,
-                    totalLength: totalLength,
-                    etag: etag,
-                    lastModified: lastModified,
-                    resumeTicks: resumeTicks,
-                    runTimeTicks: runTimeTicks
+                    knownTotalLength: knownTotal
                 )
             }
         }
+    }
+
+    /// 零字节 body 的 302 最终直链预解析：起播时直接连最终直链，省去 1 次 302 RTT 且绝不占下载带宽。
+    private func resolveFinalRedirectHeadOnly(
+        streamURL: URL,
+        redirectCacheKey: String,
+        headers: [String: String],
+        knownTotalLength: Int64?
+    ) async {
+        if redirectCache.get(key: redirectCacheKey) != nil { return }
+        var req = URLRequest(url: streamURL)
+        req.httpMethod = "HEAD"
+        req.timeoutInterval = 5.0
+        req.assumesHTTP3Capable = false
+        for (k, v) in headers {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        guard let (_, resp) = try? await probeSession.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let finalURL = http.url else {
+            return
+        }
+        let parsedTotal = Self.parseTotalLength(from: http) ?? knownTotalLength
+        redirectCache.put(
+            key: redirectCacheKey,
+            entry: PrewarmedRedirectEntry(
+                finalURL: finalURL,
+                totalLength: parsedTotal,
+                etag: http.value(forHTTPHeaderField: "ETag"),
+                lastModified: http.value(forHTTPHeaderField: "Last-Modified"),
+                cachedAt: Date()
+            )
+        )
     }
 
     /// S3：查询该影片详情页预热开始至今的毫秒数（无记录返回 -1）。

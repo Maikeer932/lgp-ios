@@ -957,10 +957,12 @@ final class MpvPlayerController: ObservableObject {
                 mpv_set_option_string(handle, "demuxer-readahead-secs", PlaybackReadaheadPolicy.normalReadaheadSecs)
             }
             mpv_set_option_string(handle, "cache-pause-initial", "no")
-            mpv_set_option_string(handle, "cache-pause-wait", "0.5")
+            mpv_set_option_string(handle, "cache-pause-wait", "0.35")
+            mpv_set_option_string(handle, "demuxer-seekable-cache", "yes")
             mpv_set_option_string(handle, "hr-seek", "no")
-            mpv_set_option_string(handle, "demuxer-lavf-probesize", "2097152")
-            mpv_set_option_string(handle, "demuxer-lavf-analyzeduration", "1.5")
+            mpv_set_option_string(handle, "demuxer-lavf-probesize", "524288")
+            mpv_set_option_string(handle, "demuxer-lavf-analyzeduration", "0.5")
+            mpv_set_option_string(handle, "demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,http_persistent=1,multiple_requests=1")
 
             mpv_set_option_string(handle, "network-timeout", "20")
             mpv_set_option_string(handle, "tls-verify", "yes")
