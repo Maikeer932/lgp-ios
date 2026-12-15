@@ -7,8 +7,8 @@ options:
 
 packages:
   MPVKit:
-    url: https://github.com/mpvkit/MPVKit.git
-    exactVersion: "1.0.0"
+    url: https://github.com/edde746/MPVKit.git
+    exactVersion: "1.0.26"
 
 targets:
   LiuguangPlayer:

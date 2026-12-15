@@ -69,9 +69,6 @@ struct PlayerCoreScreen: View {
                         nativeScale: nativeScale
                     )
                 },
-                onOrientationLayoutSettled: {
-                    controller.reconfigureVideoOutputAfterOrientationChange()
-                },
                 onLayerReady: { layer in
                     controller.attachLayerAndStart(layer)
                 }
