@@ -369,6 +369,23 @@ final class MpvPlayerController: ObservableObject {
         return next
     }
 
+    /// 旋转动画彻底落定且 metalLayer.drawableSize 已更新后，
+    /// 在专用后台 mpvCommandQueue **同步**执行 `vid=no` -> `vid=auto`，
+    /// 确保旧 MoltenVK VO 真正完成 uninit 后，再按最新竖屏/横屏 drawableSize 重新 init + reconfig（音频与播放进度零中断）。
+    func reconfigureVideoOutputAfterOrientationChange() {
+        guard let handle = mpv, !isShuttingDown else { return }
+        let props = aspectMode.mpvProperties
+        mpvCommandQueue.async {
+            Self.assertNotMainThread("reconfigure_vo_orientation_sync")
+            _ = mpv_set_property_string(handle, "vid", "no")
+            _ = mpv_set_property_string(handle, "vid", "auto")
+            _ = mpv_set_property_string(handle, "keepaspect", props.keepaspect)
+            _ = mpv_set_property_string(handle, "panscan", props.panscan)
+            _ = mpv_set_property_string(handle, "video-aspect-override", props.aspectOverride)
+            _ = mpv_set_property_string(handle, "video-unscaled", props.unscaled)
+        }
+    }
+
     func selectAudioTrack(id: Int) {
         guard let handle = mpv, !isShuttingDown else { return }
         setMpvStringAsync(handle: handle, name: "aid", value: String(id))

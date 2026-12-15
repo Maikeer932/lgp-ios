@@ -29,34 +29,23 @@ final class LgMetalLayer: CAMetalLayer {
     }
 }
 
-/// 基于子图层 LgMetalLayer 的 libmpv 渲染宿主视图（严格对齐 MPVKit Issue #3 官方解法）：
-/// - 起播后绝不手动改写 metalLayer.drawableSize（避免与 MoltenVK/mpv 内部 dwidth/dheight 撕裂导致切回变形或错位）；
-/// - 统一使用 contentsGravity = .resizeAspect 保持严格等比居中；
-/// - 当原生竖屏视频（videoHeight > videoWidth）从横屏切到竖屏时，通过纯几何等比缩放把中央竖屏画面无损放大贴合竖屏全宽，
-///   切回横屏立即复原 CATransform3DIdentity，保证横屏片与竖屏片来回切换 100% 不变形、不错位、零闪烁。
+/// 基于子图层 LgMetalLayer 的 libmpv 渲染宿主视图：
+/// 根据 MPVKit `context_moltenvk.m` 源码，moltenvk_control 返回 VO_NOTIMPL，
+/// 仅在 VO init/reconfig 时读取 `layer.drawableSize`。
+/// 因此在方向翻转动画彻底落定（0.35s）后，先无动画精确同步 `frame` 与 `drawableSize`，
+/// 再回调 controller 在 mpvCommandQueue 同步执行 `vid=no -> vid=auto` 强制销毁并重建 VO，
+/// 使横屏片与竖屏片在任意方向切换后均按真实新分辨率 1:1 重新计算画幅，彻底杜绝变形与错位。
 final class MpvMetalLayerView: UIView {
     let metalLayer = LgMetalLayer()
 
     var renderPreset: PlayerRenderPreset = .preset8
     var lockDrawableAfterFirstFrame: Bool = false
-    var videoWidth: Int = 0 {
-        didSet {
-            if videoWidth != oldValue {
-                applyLayerGeometry()
-            }
-        }
-    }
-    var videoHeight: Int = 0 {
-        didSet {
-            if videoHeight != oldValue {
-                applyLayerGeometry()
-            }
-        }
-    }
-
     private(set) var layoutCount: Int = 0
-    private var initialCanvasSize: CGSize? = nil
+    private var lastSettledOrientation: Bool? = nil // true = landscape, false = portrait
+    private var lastRoundedBounds: (w: Int, h: Int)? = nil
+    private var settleWorkItem: DispatchWorkItem? = nil
     var onLayoutStats: ((Int, CGSize, CGSize, CGFloat, CGFloat) -> Void)?
+    var onOrientationLayoutSettled: (() -> Void)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -75,8 +64,6 @@ final class MpvMetalLayerView: UIView {
         let scale = UIScreen.main.nativeScale
         contentScaleFactor = scale
         metalLayer.contentsScale = scale
-        metalLayer.contentsGravity = .resizeAspect
-        metalLayer.masksToBounds = true
         metalLayer.framebufferOnly = true
         metalLayer.isOpaque = true
         metalLayer.backgroundColor = UIColor.black.cgColor
@@ -84,49 +71,20 @@ final class MpvMetalLayerView: UIView {
         layer.addSublayer(metalLayer)
     }
 
-    private func applyLayerGeometry() {
-        let bw = bounds.width
-        let bh = bounds.height
-        guard bw > 1, bh > 1 else { return }
-
-        if initialCanvasSize == nil {
-            initialCanvasSize = bounds.size
-        }
-
+    private func syncLayerFrameAndDrawable() {
+        let rw = max(1, Int(bounds.width.rounded()))
+        let rh = max(1, Int(bounds.height.rounded()))
+        guard rw > 1, rh > 1 else { return }
         let scale = window?.screen.nativeScale ?? UIScreen.main.nativeScale
         contentScaleFactor = scale
-
-        // 计算是否需要为「横屏起播的原生竖屏视频在竖屏模式下」做无损居中放大，消去横屏画布两侧黑边
-        var extraScale: CGFloat = 1.0
-        if let initSize = initialCanvasSize,
-           initSize.width > initSize.height, // 起播时为横屏画布
-           bh > bw,                           // 当前已切到竖屏
-           videoWidth > 0, videoHeight > 0,
-           videoHeight > videoWidth {         // 原生竖屏视频
-            let videoAspect = CGFloat(videoWidth) / CGFloat(videoHeight)
-            // 横屏画布中，竖屏视频的实际渲染尺寸（高度占满 initSize.height）
-            let renderedWInCanvas = min(initSize.width, initSize.height * videoAspect)
-            let renderedHInCanvas = renderedWInCanvas / videoAspect
-            // .resizeAspect 把 initSize 等比缩放到当前竖屏 bounds 后的基础缩放比
-            let baseFitScale = min(bw / initSize.width, bh / initSize.height)
-            let displayedW = renderedWInCanvas * baseFitScale
-            let displayedH = renderedHInCanvas * baseFitScale
-            if displayedW > 1, displayedH > 1 {
-                let targetScale = min(bw / displayedW, bh / displayedH)
-                if targetScale.isFinite && targetScale > 1.02 && targetScale <= 3.5 {
-                    extraScale = targetScale
-                }
-            }
-        }
+        let targetDrawable = CGSize(width: CGFloat(rw) * scale, height: CGFloat(rh) * scale)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         metalLayer.contentsScale = scale
-        metalLayer.contentsGravity = .resizeAspect
-        metalLayer.transform = CATransform3DIdentity
         metalLayer.frame = bounds
-        if extraScale > 1.01 {
-            metalLayer.transform = CATransform3DMakeScale(extraScale, extraScale, 1.0)
+        if metalLayer.drawableSize != targetDrawable {
+            metalLayer.drawableSize = targetDrawable
         }
         CATransaction.commit()
     }
@@ -136,7 +94,37 @@ final class MpvMetalLayerView: UIView {
         layoutCount += 1
         let scale = window?.screen.nativeScale ?? UIScreen.main.nativeScale
         let logicalScale = window?.screen.scale ?? UIScreen.main.scale
-        applyLayerGeometry()
+
+        let rw = max(1, Int(bounds.width.rounded()))
+        let rh = max(1, Int(bounds.height.rounded()))
+        guard rw > 1, rh > 1 else { return }
+
+        let sizeChanged = (lastRoundedBounds?.w != rw || lastRoundedBounds?.h != rh)
+        let isNowLandscape = rw > rh
+
+        if sizeChanged {
+            lastRoundedBounds = (rw, rh)
+            syncLayerFrameAndDrawable()
+
+            if let prevLandscape = lastSettledOrientation, prevLandscape != isNowLandscape {
+                // 等待 iOS 旋转动画彻底结束后再最终同步 drawableSize 并触发同步 VO 重建
+                settleWorkItem?.cancel()
+                let item = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    let finalW = max(1, Int(self.bounds.width.rounded()))
+                    let finalH = max(1, Int(self.bounds.height.rounded()))
+                    guard finalW > 1, finalH > 1 else { return }
+                    self.lastSettledOrientation = (finalW > finalH)
+                    self.syncLayerFrameAndDrawable()
+                    self.onOrientationLayoutSettled?()
+                }
+                settleWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
+            } else if lastSettledOrientation == nil {
+                lastSettledOrientation = isNowLandscape
+            }
+        }
+
         onLayoutStats?(layoutCount, bounds.size, metalLayer.drawableSize, logicalScale, scale)
     }
 }
@@ -144,18 +132,16 @@ final class MpvMetalLayerView: UIView {
 struct MpvVideoViewRepresentable: UIViewRepresentable {
     var renderPreset: PlayerRenderPreset = .preset8
     var lockDrawableAfterFirstFrame: Bool = false
-    var videoWidth: Int = 0
-    var videoHeight: Int = 0
     var onLayoutStats: ((Int, CGSize, CGSize, CGFloat, CGFloat) -> Void)? = nil
+    var onOrientationLayoutSettled: (() -> Void)? = nil
     let onLayerReady: (CAMetalLayer) -> Void
 
     func makeUIView(context: Context) -> MpvMetalLayerView {
         let view = MpvMetalLayerView(frame: .zero)
         view.renderPreset = renderPreset
         view.lockDrawableAfterFirstFrame = lockDrawableAfterFirstFrame
-        view.videoWidth = videoWidth
-        view.videoHeight = videoHeight
         view.onLayoutStats = onLayoutStats
+        view.onOrientationLayoutSettled = onOrientationLayoutSettled
         DispatchQueue.main.async {
             onLayerReady(view.metalLayer)
         }
@@ -165,8 +151,7 @@ struct MpvVideoViewRepresentable: UIViewRepresentable {
     func updateUIView(_ uiView: MpvMetalLayerView, context: Context) {
         uiView.renderPreset = renderPreset
         uiView.lockDrawableAfterFirstFrame = lockDrawableAfterFirstFrame
-        uiView.videoWidth = videoWidth
-        uiView.videoHeight = videoHeight
         uiView.onLayoutStats = onLayoutStats
+        uiView.onOrientationLayoutSettled = onOrientationLayoutSettled
     }
 }

@@ -60,8 +60,6 @@ struct PlayerCoreScreen: View {
             MpvVideoViewRepresentable(
                 renderPreset: controller.activeRenderPreset,
                 lockDrawableAfterFirstFrame: controller.playbackRestarted,
-                videoWidth: controller.videoWidth,
-                videoHeight: controller.videoHeight,
                 onLayoutStats: { count, bounds, drawable, scale, nativeScale in
                     controller.updateLayoutStats(
                         count: count,
@@ -70,6 +68,9 @@ struct PlayerCoreScreen: View {
                         scale: scale,
                         nativeScale: nativeScale
                     )
+                },
+                onOrientationLayoutSettled: {
+                    controller.reconfigureVideoOutputAfterOrientationChange()
                 },
                 onLayerReady: { layer in
                     controller.attachLayerAndStart(layer)
