@@ -105,17 +105,6 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Generate Xcode project
-        run: xcodegen generate
-
-      - name: Read app version
-        run: |
-          set -euo pipefail
-          APP_VERSION=$(sed -nE 's/^[[:space:]]*MARKETING_VERSION:[[:space:]]*"([^"]+)".*/\1/p' project.yml | head -n 1)
-          test -n "$APP_VERSION"
-          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
-          echo "App version: $APP_VERSION"
-
       - name: Cache SwiftPM packages and DerivedData
         uses: actions/cache@v4
         with:
@@ -126,6 +115,38 @@ jobs:
           key: ${{ runner.os }}-ios-spm-dd-${{ hashFiles('project.yml', '**/Package.resolved') }}
           restore-keys: |
             ${{ runner.os }}-ios-spm-dd-
+
+      - name: Auto-increment minor version from CI run number
+        run: |
+          set -euo pipefail
+          NEW_VER="0.5.${GITHUB_RUN_NUMBER}"
+          NEW_BUILD="${GITHUB_RUN_NUMBER}"
+          python3 - "$NEW_VER" "$NEW_BUILD" <<'PY'
+          import re, sys
+          ver, build = sys.argv[1], sys.argv[2]
+          path = "project.yml"
+          with open(path, "r", encoding="utf-8") as f:
+              text = f.read()
+          text, n1 = re.subn(r'(CFBundleShortVersionString:\s*")[^"]+(")', rf'\g<1>{ver}\2', text)
+          text, n2 = re.subn(r'(MARKETING_VERSION:\s*")[^"]+(")', rf'\g<1>{ver}\2', text)
+          text, n3 = re.subn(r'(CFBundleVersion:\s*")[^"]+(")', rf'\g<1>{build}\2', text)
+          text, n4 = re.subn(r'(CURRENT_PROJECT_VERSION:\s*")[^"]+(")', rf'\g<1>{build}\2', text)
+          assert n1 >= 1 and n2 >= 1 and n3 >= 1 and n4 >= 1, (n1, n2, n3, n4)
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(text)
+          print(f"Patched project.yml -> version={ver}, build={build}")
+          PY
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Read app version
+        run: |
+          set -euo pipefail
+          APP_VERSION=$(sed -nE 's/^[[:space:]]*MARKETING_VERSION:[[:space:]]*"([^"]+)".*/\1/p' project.yml | head -n 1)
+          test -n "$APP_VERSION"
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+          echo "App version: $APP_VERSION"
 
       - name: Fast compile check (build-for-testing without booting Simulator)
         if: steps.shot_check.outputs.fast_ipa != 'true'

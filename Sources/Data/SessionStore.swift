@@ -342,8 +342,8 @@ final class SessionStore: ObservableObject, @unchecked Sendable {
     }
 
     var isLocalProxyEnabled: Bool {
-        get { defaults.object(forKey: "lg_local_proxy_enabled_v2") == nil ? false : defaults.bool(forKey: "lg_local_proxy_enabled_v2") }
-        set { defaults.set(newValue, forKey: "lg_local_proxy_enabled_v2") }
+        get { defaults.object(forKey: "lg_local_proxy_enabled_v3") == nil ? true : defaults.bool(forKey: "lg_local_proxy_enabled_v3") }
+        set { defaults.set(newValue, forKey: "lg_local_proxy_enabled_v3") }
     }
 
     var isDiagnosticsEnabled: Bool {

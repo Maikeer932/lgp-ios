@@ -135,6 +135,7 @@ final class MpvPlayerController: ObservableObject {
     private var firstFrameReported: Bool = false
     private var didReportPlaying: Bool = false
     private var usedResumeZeroReadahead: Bool = false
+    private var usedSeekZeroReadahead: Bool = false
     private var alreadyRetried403: Bool = false
     private var lastUpstreamStatusCode: Int? = nil
     private var lastMpvErrorCode: Int32 = 0
@@ -309,6 +310,10 @@ final class MpvPlayerController: ObservableObject {
                 bufferEndSeconds = clamped
             }
             E2ETraceBuffer.beginSeekTrace(itemId: itemId, cmd: "seek,\(targetStr),absolute+keyframes")
+            // 拖拽零预读冲刺：seek 瞬间先将预读压到 0，100% 带宽/CPU 优先解码目标关键帧，
+            // 待 playback-restart 出帧后再恢复稳态预读，避免拖拽时边解边拉大段预读冲垮 Wi-Fi 并拖慢出帧。
+            usedSeekZeroReadahead = true
+            setMpvStringAsync(handle: handle, name: "demuxer-readahead-secs", value: PlaybackReadaheadPolicy.resumeInitialReadaheadSecs)
             executeMpvCommandAsync(handle: handle, args: ["seek", targetStr, "absolute+keyframes"])
             // 先发 seek 指令再掐断同片旧上游拉流，防止 ffmpeg 在收到 seek 前误把旧连接断开当成网络错误重连旧偏移
             if isUsingProxyForCurrentLoad && abs(clamped - prevPos) >= 15.0 {
@@ -432,9 +437,9 @@ final class MpvPlayerController: ObservableObject {
         "PSTAGE item=\(itemId) tap=0 presentDone=\(stagePresentDoneMs) mpvCreated=\(stageMpvCreatedMs) loadfileSent=\(stageLoadfileSentMs) firstByte=\(stageFirstByteMs) fileLoaded=\(stageFileLoadedMs) firstFrame=\(stageFirstFrameMs)"
     }
 
-    /// R1：测试期真机起播首帧耗时上报（仅 0.5.x 测试期间通过 LgDiagnosticsSwitches.enableTestTimingReports 开启）。
+    /// R1：测试期真机起播首帧耗时上报（仅当开启诊断开关时发送，避免正常播放触发 429）。
     private func reportStartupTimingIfEnabled() {
-        guard LgDiagnosticsSwitches.enableTestTimingReports else { return }
+        guard LgDiagnosticsSwitches.enableTestTimingReports && sessionStore.isDiagnosticsEnabled else { return }
         let deviceStr = "\(SessionStore.resolveHardwareModelIdentifier()) (iOS \(UIDevice.current.systemVersion))"
         let proxyFlag = isUsingProxyForCurrentLoad ? 1 : 0
         let fallbackFlag = didFallbackDirectOnce ? 1 : 0
@@ -471,7 +476,7 @@ final class MpvPlayerController: ObservableObject {
         let seekToFrameMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - pending.seekStartUptime) * 1000.0).rounded()))
         let msg = "item=\(itemId) fromPct=\(pending.fromPct) toPct=\(pending.toPct) seekToFirstByte=\(pending.firstByteMs) seekToFrame=\(seekToFrameMs) proxy=\(pending.usingProxy ? 1 : 0) newUpstream=\(pending.newUpstream ? 1 : 0)"
         E2ETraceBuffer.recordPlayerDiag("[E2E] SEEKTIMING \(msg)")
-        guard LgDiagnosticsSwitches.enableTestTimingReports else { return }
+        guard LgDiagnosticsSwitches.enableTestTimingReports && sessionStore.isDiagnosticsEnabled else { return }
         let deviceStr = "\(SessionStore.resolveHardwareModelIdentifier()) (iOS \(UIDevice.current.systemVersion))"
         let snap = PlaybackErrorReporter.shared.snapshotLines()
         var stackLines: [String] = [buildProxySummaryLine()]
@@ -940,8 +945,8 @@ final class MpvPlayerController: ObservableObject {
             mpv_set_option_string(handle, "framedrop", "vo")
             mpv_set_option_string(handle, "vd-lavc-dr", "yes")
 
-            // 缓存参数：恢复 197b646 丝滑配置（不手设 stream-buffer-size，cache-pause-wait=0.5 防鬼畜抖动），
-            // 保留普通模式 90s / 最大缓存 600s 预读让进度条缓冲段清晰可见
+            // 缓存参数：普通模式 48MiB/24MiB + 30s 预读，最大缓存模式 90s 预读，
+            // 保持丝滑解码同时避免数百 MB 瞬时突刺冲垮手机 Wi-Fi 队列
             mpv_set_option_string(handle, "cache", "yes")
             if maxCacheEnabled && activeMaxCacheMb > 0, let cacheDir = Self.prepareFreshMpvDiskCacheDir() {
                 let backMb = min(max(activeMaxCacheMb / 4, 32), 512)
@@ -952,8 +957,8 @@ final class MpvPlayerController: ObservableObject {
                 mpv_set_option_string(handle, "demuxer-readahead-secs", PlaybackReadaheadPolicy.maxCacheReadaheadSecs)
             } else {
                 mpv_set_option_string(handle, "cache-on-disk", "no")
-                mpv_set_option_string(handle, "demuxer-max-bytes", "64MiB")
-                mpv_set_option_string(handle, "demuxer-max-back-bytes", "32MiB")
+                mpv_set_option_string(handle, "demuxer-max-bytes", "48MiB")
+                mpv_set_option_string(handle, "demuxer-max-back-bytes", "24MiB")
                 mpv_set_option_string(handle, "demuxer-readahead-secs", PlaybackReadaheadPolicy.normalReadaheadSecs)
             }
             mpv_set_option_string(handle, "cache-pause-initial", "no")
@@ -1373,8 +1378,9 @@ final class MpvPlayerController: ObservableObject {
         isBuffering = false
 
         if let handle = mpv {
-            if usedResumeZeroReadahead {
+            if usedResumeZeroReadahead || usedSeekZeroReadahead {
                 usedResumeZeroReadahead = false
+                usedSeekZeroReadahead = false
                 let steady = PlaybackReadaheadPolicy.steadyStateReadaheadSecs(maxCacheEnabled: sessionStore.isPlayerMaxCacheEnabled)
                 setMpvStringAsync(handle: handle, name: "demuxer-readahead-secs", value: steady)
             } else if !firstFrameReported && sessionStore.isPlayerMaxCacheEnabled {

@@ -181,7 +181,7 @@ final class AppEnvironment: ObservableObject {
 
     /// R3/S2：详情页/剧集页 onAppear 后汇总并上报一次真机 DETAILPUSH 全链路耗时与 heroKey 对比（仅测试期开关开启时发送）。
     func completeDetailPushTimingReport(itemId: String, bodyBuildMs: Int, detailHeroKey: String = "none") {
-        guard LgDiagnosticsSwitches.enableTestTimingReports else { return }
+        guard LgDiagnosticsSwitches.enableTestTimingReports && sessionStore.isDiagnosticsEnabled else { return }
         guard let pending = pendingDetailPushTiming, pending.itemId == itemId else { return }
         pendingDetailPushTiming = nil
         let now = ProcessInfo.processInfo.systemUptime

@@ -666,7 +666,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         }
     }
 
-    /// R1/S3：并行预读头部（从头播 4MB / 续播 1MB）与尾部索引（mp4 尾部 2MB / mkv 尾部 1MB Cues），头部使用流式 InFlightHeadPrewarm 供点播无缝接管。
+    /// 单流 1.5MB 头部预热（不并发拉取尾部索引，避免与正片抢占带宽；头部走 InFlightHeadPrewarm 供点播无缝接管）。
     func prewarmHeadAndTail(
         itemId: String,
         streamURL: URL,
@@ -678,7 +678,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         container: String? = nil,
         isResume: Bool = false
     ) {
-        let baseHeadBytes: Int64 = isResume ? (1 * 1024 * 1024) : (4 * 1024 * 1024)
+        let baseHeadBytes: Int64 = 1536 * 1024
         let headTarget: Int64
         if let totalLength, totalLength > 0 {
             headTarget = min(baseHeadBytes, totalLength)
@@ -686,7 +686,7 @@ final class LocalStreamProxy: @unchecked Sendable {
             headTarget = baseHeadBytes
         }
         let isMp4 = Self.isMp4Container(container: container, url: streamURL)
-        let shouldTail = Self.shouldPrewarmTail(container: container, url: streamURL)
+        let shouldTail = false
         let tailMaxBytes: Int64 = isMp4 ? (2 * 1024 * 1024) : (1 * 1024 * 1024)
         let cacheKeyForRedirect = redirectCacheKey ?? streamURL.absoluteString
         let effectiveURL = PlaybackPrewarmer.shared.redirectCache.get(key: cacheKeyForRedirect)?.finalURL ?? streamURL

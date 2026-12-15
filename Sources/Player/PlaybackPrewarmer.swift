@@ -86,18 +86,20 @@ final class PlaybackPrewarmer: @unchecked Sendable {
     }()
 
     private init() {
-        // 极速直连模式：进详情页仅做零流量的 PlaybackInfo 预取 + 302 最终直链 HEAD 预解析，
-        // 彻底取消 3 路 6MB 并发预读，避免进详情页直接点播放时预热任务与正片争抢带宽。
-        onDirectStreamPrewarmed = { [weak self] _, streamURL, redirectCacheKey, headers, knownTotal, _, _, _, _, _ in
-            guard let self else { return }
-            Task.detached(priority: .utility) { [weak self] in
-                await self?.resolveFinalRedirectHeadOnly(
-                    streamURL: streamURL,
-                    redirectCacheKey: redirectCacheKey,
-                    headers: headers,
-                    knownTotalLength: knownTotal
-                )
-            }
+        // 单流 1.5MB 头部预热：进详情页仅通过 LocalStreamProxy 发起 1 条头部预读流（不预读尾部与续播区），
+        // 点播放瞬间由 InFlightHeadPrewarm 无缝接管，恢复 0.1-0.4s 冷起播且绝不与正片争抢带宽。
+        onDirectStreamPrewarmed = { itemId, streamURL, redirectCacheKey, headers, knownTotal, etag, lastModified, resumeTicks, _, container in
+            LocalStreamProxy.shared.prewarmHeadAndTail(
+                itemId: itemId,
+                streamURL: streamURL,
+                redirectCacheKey: redirectCacheKey,
+                headers: headers,
+                totalLength: knownTotal,
+                etag: etag,
+                lastModified: lastModified,
+                container: container,
+                isResume: resumeTicks > 0
+            )
         }
     }
 
