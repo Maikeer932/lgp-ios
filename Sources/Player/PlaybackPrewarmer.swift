@@ -77,19 +77,11 @@ final class PlaybackPrewarmer: @unchecked Sendable {
     private var cachedInfos: [String: CachedInfo] = [:]
     private var prewarmStartUptimeByItem: [String: TimeInterval] = [:]
 
-    private lazy var probeSession: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 6.5
-        cfg.timeoutIntervalForResource = 12.0
-        cfg.httpMaximumConnectionsPerHost = 4
-        return URLSession(configuration: cfg)
-    }()
-
     private init() {
         // 单流 1.5MB 头部预热：进详情页仅通过 LocalStreamProxy 发起 1 条头部预读流（不预读尾部与续播区），
-        // 点播放瞬间由 InFlightHeadPrewarm 无缝接管，恢复 0.1-0.4s 冷起播且绝不与正片争抢带宽。
+        // 点播放瞬间由 InFlightHeadPrewarm 无缝接管，保持 0.1-0.4s 冷起播且绝不与正片争抢带宽。
         onDirectStreamPrewarmed = { itemId, streamURL, redirectCacheKey, headers, knownTotal, etag, lastModified, resumeTicks, _, container in
-            LocalStreamProxy.shared.prewarmHeadAndTail(
+            LocalStreamProxy.shared.prewarmHead(
                 itemId: itemId,
                 streamURL: streamURL,
                 redirectCacheKey: redirectCacheKey,
@@ -101,40 +93,6 @@ final class PlaybackPrewarmer: @unchecked Sendable {
                 isResume: resumeTicks > 0
             )
         }
-    }
-
-    /// 零字节 body 的 302 最终直链预解析：起播时直接连最终直链，省去 1 次 302 RTT 且绝不占下载带宽。
-    private func resolveFinalRedirectHeadOnly(
-        streamURL: URL,
-        redirectCacheKey: String,
-        headers: [String: String],
-        knownTotalLength: Int64?
-    ) async {
-        if redirectCache.get(key: redirectCacheKey) != nil { return }
-        var req = URLRequest(url: streamURL)
-        req.httpMethod = "HEAD"
-        req.timeoutInterval = 5.0
-        req.assumesHTTP3Capable = false
-        for (k, v) in headers {
-            req.setValue(v, forHTTPHeaderField: k)
-        }
-        guard let (_, resp) = try? await probeSession.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
-              let finalURL = http.url else {
-            return
-        }
-        let parsedTotal = Self.parseTotalLength(from: http) ?? knownTotalLength
-        redirectCache.put(
-            key: redirectCacheKey,
-            entry: PrewarmedRedirectEntry(
-                finalURL: finalURL,
-                totalLength: parsedTotal,
-                etag: http.value(forHTTPHeaderField: "ETag"),
-                lastModified: http.value(forHTTPHeaderField: "Last-Modified"),
-                cachedAt: Date()
-            )
-        )
     }
 
     /// S3：查询该影片详情页预热开始至今的毫秒数（无记录返回 -1）。
@@ -228,7 +186,6 @@ final class PlaybackPrewarmer: @unchecked Sendable {
 
     /// 离开详情页时取消该条目的预取。
     func cancelDetailPrewarm(itemId: String) {
-        ResumeByteCache.shared.cancelPrewarm(itemId: itemId)
         lock.lock()
         if activeDetailItemId == itemId {
             activeDetailTask?.cancel()
@@ -240,7 +197,6 @@ final class PlaybackPrewarmer: @unchecked Sendable {
 
     /// 任何一次真正开始播放时，作废其他条目的旧预取缓存。
     func invalidateAllOnPlaybackStart(exceptItemId: String) {
-        ResumeByteCache.shared.cancelPrewarm()
         LocalStreamProxy.shared.cancelPrewarms(exceptItemId: exceptItemId)
         lock.lock()
         if activeDetailItemId != exceptItemId {
@@ -273,34 +229,6 @@ final class PlaybackPrewarmer: @unchecked Sendable {
             return info
         }
         return nil
-    }
-
-    /// 探测 302 最终直链与文件总长度（发 1 字节 Range 请求，兼容所有不支持 HEAD 的上游 CDN/代理）。
-    func probeFinalRedirect(url: URL, headers: [String: String]) async -> PrewarmedRedirectEntry? {
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-        for (k, v) in headers {
-            req.setValue(v, forHTTPHeaderField: k)
-        }
-        do {
-            let (_, resp) = try await probeSession.data(for: req)
-            guard let http = resp as? HTTPURLResponse else { return nil }
-            guard (200...299).contains(http.statusCode) else { return nil }
-            let finalURL = http.url ?? url
-            let totalLength = Self.parseTotalLength(from: http)
-            let etag = http.value(forHTTPHeaderField: "ETag")
-            let lastMod = http.value(forHTTPHeaderField: "Last-Modified")
-            return PrewarmedRedirectEntry(
-                finalURL: finalURL,
-                totalLength: totalLength,
-                etag: etag,
-                lastModified: lastMod,
-                cachedAt: Date()
-            )
-        } catch {
-            return nil
-        }
     }
 
     static func parseTotalLength(from response: HTTPURLResponse) -> Int64? {

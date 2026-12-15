@@ -1,17 +1,13 @@
 import Foundation
 import Network
 
-/// T9 第 2 步：本地 loopback HTTP 中转代理（照安卓 LocalStreamProxy.kt & §6.6）。
-/// - 使用 Network.framework `NWListener` 监听 `127.0.0.1` 随机端口 + 随机路径令牌；
-/// - 复用 URLSession HTTP/2 连接、302 最终直链缓存、ShortTermRangeCache 短期区间缓存与 ResumeByteCache 续播缓存；
-/// - 支持 HEAD 本地直回、GET Range 命中本地缓存零回源、上游 401/403/410 换新 PlaybackInfo 重试、429/5xx 重试、中途断流续传与切集 abortActiveUpstreams。
+/// 本地 loopback HTTP 中转代理：
+/// - 使用 Network.framework `NWListener` 监听 `127.0.0.1` 随机端口 + 随机路径令牌（开启 TCP_NODELAY）；
+/// - 保留详情页 1.5MB 头部预热与 302 最终直链缓存，确保冷起播零等待；
+/// - 大区间 Range 使用 3 个独立 URLSession 连接池做 2MB 滑动窗口并发分片拉取（绕开 Apple HTTP/2 单连接流控窗口限速），峰值内存封顶 ≤ 8MB；
+/// - 支持 HEAD 本地直回、上游 401/403/410 自动换新 PlaybackInfo 重试、429/5xx 重试与拖动/切集毫秒级取消。
 final class LocalStreamProxy: @unchecked Sendable {
     static let shared = LocalStreamProxy()
-
-    /// 供 T9 第 3 步注入 ResumeByteCache 读写钩子。
-    var extraCacheRead: ((_ cacheKey: String, _ offset: Int64, _ maxLength: Int) -> Data?)?
-    var extraCacheTotalLength: ((_ cacheKey: String) -> Int64?)?
-    var extraCacheWrite: ((_ cacheKey: String, _ offset: Int64, _ data: Data, _ totalLength: Int64?, _ etag: String?, _ lastModified: String?) -> Void)?
 
     struct SessionConfig {
         let sessionId: String
@@ -50,11 +46,12 @@ final class LocalStreamProxy: @unchecked Sendable {
     private var sessionActiveRelays: [String: [ObjectIdentifier: UpstreamChunkRelay]] = [:]
     private var sessionActiveRelayOffsets: [String: [ObjectIdentifier: Int64]] = [:]
     private var connActiveRelays: [ObjectIdentifier: UpstreamChunkRelay] = [:]
+    private var sessionActiveStreamers: [String: [ObjectIdentifier: ParallelRangeStreamer]] = [:]
+    private var sessionActiveStreamerOffsets: [String: [ObjectIdentifier: Int64]] = [:]
+    private var connActiveStreamers: [ObjectIdentifier: ParallelRangeStreamer] = [:]
     private var connSessionIds: [ObjectIdentifier: String] = [:]
-    private var sessionPrefetchCancels: [String: () -> Void] = [:]
     private var consecutiveTimeoutsByItem: [String: Int] = [:]
     private var upstreamBytesByItem: [String: Int64] = [:]
-    private var prewarmTasks: [String: Task<Void, Never>] = [:]
     private var inflightHeadPrewarms: [String: InFlightHeadPrewarm] = [:]
     private var prewarmStartedAtByItem: [String: TimeInterval] = [:]
     private var prewarmCompletedAtByItem: [String: TimeInterval] = [:]
@@ -69,17 +66,20 @@ final class LocalStreamProxy: @unchecked Sendable {
         return URLSession(configuration: cfg)
     }()
 
-    init(rangeCache: ShortTermRangeCache = .shared, resumeCache: ResumeByteCache = .shared) {
+    /// 3 路独立 URLSession 连接池：每路各自维护独立 TCP/TLS 连接，绕开 Apple HTTP/2 单连接流控窗口限速。
+    private lazy var workerSessions: [URLSession] = (0..<3).map { _ in
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.multipathServiceType = .none
+        cfg.timeoutIntervalForRequest = 25.0
+        cfg.timeoutIntervalForResource = 60.0
+        cfg.httpMaximumConnectionsPerHost = 2
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg)
+    }
+
+    init(rangeCache: ShortTermRangeCache = .shared) {
         self.rangeCache = rangeCache
-        self.extraCacheRead = { key, offset, maxLen in
-            resumeCache.read(cacheKey: key, offset: offset, maxLength: maxLen)
-        }
-        self.extraCacheTotalLength = { key in
-            resumeCache.totalLength(for: key)
-        }
-        self.extraCacheWrite = { key, offset, data, total, etag, lastMod in
-            resumeCache.write(cacheKey: key, offset: offset, data: data, totalLength: total, etag: etag, lastModified: lastMod)
-        }
     }
 
     /// 异步确保 127.0.0.1 随机端口监听就绪（绝不在主线程使用 semaphore 阻塞）。
@@ -399,35 +399,28 @@ final class LocalStreamProxy: @unchecked Sendable {
         connActiveRelays.removeAll()
         sessionActiveRelays.removeAll()
         sessionActiveRelayOffsets.removeAll()
+        let streamers = Array(connActiveStreamers.values) + sessionActiveStreamers.values.flatMap { Array($0.values) }
+        connActiveStreamers.removeAll()
+        sessionActiveStreamers.removeAll()
+        sessionActiveStreamerOffsets.removeAll()
         let conns = Array(activeConnections.values)
         activeConnections.removeAll()
         sessionActiveConns.removeAll()
         connSessionIds.removeAll()
-        let sPrefetches = Array(sessionPrefetchCancels.values)
-        sessionPrefetchCancels.removeAll()
-        let pTasks = Array(prewarmTasks.values)
-        prewarmTasks.removeAll()
         let heads = Array(inflightHeadPrewarms.values)
         inflightHeadPrewarms.removeAll()
         lock.unlock()
 
-        for sp in sPrefetches { sp() }
         for r in relays { r.cancelActiveTask() }
+        for st in streamers { st.cancel() }
         for t in tasks { t.cancel() }
         for c in conns { c.cancel() }
-        for pt in pTasks { pt.cancel() }
         for h in heads { h.cancel() }
     }
 
     /// S3：开始播放某部片时，取消其他影片的残留预热任务，但保留当前影片正在进行的头部预热以便直接接管。
     func cancelPrewarms(exceptItemId: String) {
         lock.lock()
-        var tasksToCancel: [Task<Void, Never>] = []
-        for (k, v) in prewarmTasks where k != exceptItemId {
-            tasksToCancel.append(v)
-        }
-        prewarmTasks = prewarmTasks.filter { $0.key == exceptItemId }
-
         var headsToCancel: [InFlightHeadPrewarm] = []
         for (k, v) in inflightHeadPrewarms where k != exceptItemId {
             headsToCancel.append(v)
@@ -435,7 +428,6 @@ final class LocalStreamProxy: @unchecked Sendable {
         inflightHeadPrewarms = inflightHeadPrewarms.filter { $0.key == exceptItemId }
         lock.unlock()
 
-        for t in tasksToCancel { t.cancel() }
         for h in headsToCancel { h.cancel() }
     }
 
@@ -444,22 +436,23 @@ final class LocalStreamProxy: @unchecked Sendable {
         lock.lock()
         let matchingSessionIds = sessions.values.filter { $0.itemId == itemId }.map(\.sessionId)
         var relaysToCancel: [UpstreamChunkRelay] = []
+        var streamersToCancel: [ParallelRangeStreamer] = []
         var tasksToCancel: [URLSessionTask] = []
-        var prefetchesToCancel: [() -> Void] = []
         var connsToCancel: [NWConnection] = []
         for sid in matchingSessionIds {
             if let rMap = sessionActiveRelays.removeValue(forKey: sid) {
                 relaysToCancel.append(contentsOf: rMap.values)
             }
             sessionActiveRelayOffsets.removeValue(forKey: sid)
+            if let sMap = sessionActiveStreamers.removeValue(forKey: sid) {
+                streamersToCancel.append(contentsOf: sMap.values)
+            }
+            sessionActiveStreamerOffsets.removeValue(forKey: sid)
             if let tMap = sessionActiveTasks.removeValue(forKey: sid) {
                 for (k, t) in tMap {
                     activeUpstreamTasks.removeValue(forKey: k)
                     tasksToCancel.append(t)
                 }
-            }
-            if let pf = sessionPrefetchCancels.removeValue(forKey: sid) {
-                prefetchesToCancel.append(pf)
             }
             if let cMap = sessionActiveConns.removeValue(forKey: sid) {
                 for (ck, c) in cMap {
@@ -468,26 +461,28 @@ final class LocalStreamProxy: @unchecked Sendable {
                     if let r = connActiveRelays.removeValue(forKey: ck) {
                         relaysToCancel.append(r)
                     }
+                    if let st = connActiveStreamers.removeValue(forKey: ck) {
+                        streamersToCancel.append(st)
+                    }
                     connsToCancel.append(c)
                 }
             }
         }
         let staleHead = inflightHeadPrewarms.removeValue(forKey: itemId)
-        let stalePrewarm = prewarmTasks.removeValue(forKey: itemId)
         lock.unlock()
 
-        for pf in prefetchesToCancel { pf() }
         for r in relaysToCancel { r.cancelActiveTask() }
+        for st in streamersToCancel { st.cancel() }
         for t in tasksToCancel { t.cancel() }
         for c in connsToCancel { c.cancel() }
         staleHead?.cancel()
-        stalePrewarm?.cancel()
     }
 
     /// S4：新 Range 请求到达时，立刻清理同会话下处于回压挂起状态或距离新起点过远的旧上游连接（避免连续拖拽留下多条上游流抢带宽，同时不误杀起播时的头/尾元信息探测）。
     private func cancelDistantOrSuspendedRelays(forSession sessionId: String, newStart: Int64, thresholdBytes: Int64 = 4 * 1024 * 1024) {
         lock.lock()
         var toCancel: [UpstreamChunkRelay] = []
+        var streamersToCancel: [ParallelRangeStreamer] = []
         if var rMap = sessionActiveRelays[sessionId] {
             var oMap = sessionActiveRelayOffsets[sessionId] ?? [:]
             for (key, relay) in rMap {
@@ -502,10 +497,27 @@ final class LocalStreamProxy: @unchecked Sendable {
             sessionActiveRelays[sessionId] = rMap
             sessionActiveRelayOffsets[sessionId] = oMap
         }
+        if var sMap = sessionActiveStreamers[sessionId] {
+            var soMap = sessionActiveStreamerOffsets[sessionId] ?? [:]
+            for (key, streamer) in sMap {
+                let oldStart = soMap[key] ?? 0
+                let isDistant = abs(oldStart - newStart) >= thresholdBytes
+                if isDistant {
+                    streamersToCancel.append(streamer)
+                    sMap.removeValue(forKey: key)
+                    soMap.removeValue(forKey: key)
+                }
+            }
+            sessionActiveStreamers[sessionId] = sMap
+            sessionActiveStreamerOffsets[sessionId] = soMap
+        }
         lock.unlock()
 
         for r in toCancel {
             r.cancelActiveTask()
+        }
+        for st in streamersToCancel {
+            st.cancel()
         }
     }
 
@@ -631,12 +643,40 @@ final class LocalStreamProxy: @unchecked Sendable {
         lock.unlock()
     }
 
+    private func bindStreamer(_ streamer: ParallelRangeStreamer, sessionId: String, conn: NWConnection, startOffset: Int64) {
+        let streamerKey = ObjectIdentifier(streamer)
+        let connKey = ObjectIdentifier(conn)
+        lock.lock()
+        var sMap = sessionActiveStreamers[sessionId] ?? [:]
+        sMap[streamerKey] = streamer
+        sessionActiveStreamers[sessionId] = sMap
+        var oMap = sessionActiveStreamerOffsets[sessionId] ?? [:]
+        oMap[streamerKey] = startOffset
+        sessionActiveStreamerOffsets[sessionId] = oMap
+        connActiveStreamers[connKey] = streamer
+        lock.unlock()
+    }
+
+    private func unbindStreamer(_ streamer: ParallelRangeStreamer, sessionId: String, conn: NWConnection) {
+        let streamerKey = ObjectIdentifier(streamer)
+        let connKey = ObjectIdentifier(conn)
+        lock.lock()
+        sessionActiveStreamers[sessionId]?.removeValue(forKey: streamerKey)
+        sessionActiveStreamerOffsets[sessionId]?.removeValue(forKey: streamerKey)
+        if connActiveStreamers[connKey] === streamer {
+            connActiveStreamers.removeValue(forKey: connKey)
+        }
+        lock.unlock()
+    }
+
     private func cancelRelay(for conn: NWConnection) {
         let connKey = ObjectIdentifier(conn)
         lock.lock()
         let relay = connActiveRelays.removeValue(forKey: connKey)
+        let streamer = connActiveStreamers.removeValue(forKey: connKey)
         lock.unlock()
         relay?.cancelActiveTask()
+        streamer?.cancel()
     }
 
     private func emitProxyReq(_ line: String) {
@@ -668,8 +708,8 @@ final class LocalStreamProxy: @unchecked Sendable {
         }
     }
 
-    /// 单流 1.5MB 头部预热（不并发拉取尾部索引，避免与正片抢占带宽；头部走 InFlightHeadPrewarm 供点播无缝接管）。
-    func prewarmHeadAndTail(
+    /// 单流 1.5MB 头部预热（进详情页提前拉取头部并顺带解析 302 最终直链；点播瞬间无缝接管）。
+    func prewarmHead(
         itemId: String,
         streamURL: URL,
         redirectCacheKey: String? = nil,
@@ -680,6 +720,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         container: String? = nil,
         isResume: Bool = false
     ) {
+        _ = container
         let baseHeadBytes: Int64 = 1536 * 1024
         let headTarget: Int64
         if let totalLength, totalLength > 0 {
@@ -687,38 +728,15 @@ final class LocalStreamProxy: @unchecked Sendable {
         } else {
             headTarget = baseHeadBytes
         }
-        let isMp4 = Self.isMp4Container(container: container, url: streamURL)
-        let shouldTail = false
-        let tailMaxBytes: Int64 = isMp4 ? (2 * 1024 * 1024) : (1 * 1024 * 1024)
         let cacheKeyForRedirect = redirectCacheKey ?? streamURL.absoluteString
         let effectiveURL = PlaybackPrewarmer.shared.redirectCache.get(key: cacheKeyForRedirect)?.finalURL ?? streamURL
 
-        // 如果头部已在缓存中且总长已知，直接标记 done 并检查尾部（mp4 moov / mkv Cues）
         if let totalLength, totalLength > 0,
            let cachedHead = rangeCache.read(cacheKey: itemId, offset: 0, maxLength: Int(headTarget)),
            Int64(cachedHead.count) >= headTarget {
             lock.lock()
             prewarmCompletedAtByItem[itemId] = ProcessInfo.processInfo.systemUptime
             lock.unlock()
-            if shouldTail && totalLength > headTarget {
-                let tailSize = min(tailMaxBytes, totalLength)
-                let tailStart = max(0, totalLength - tailSize)
-                if tailStart > headTarget {
-                    Task.detached(priority: .utility) { [weak self] in
-                        guard let self else { return }
-                        _ = await self.fetchAndCacheRange(
-                            cacheKey: itemId,
-                            url: effectiveURL,
-                            headers: headers,
-                            start: tailStart,
-                            endInclusive: totalLength - 1,
-                            totalLength: totalLength,
-                            etag: etag,
-                            lastModified: lastModified
-                        )
-                    }
-                }
-            }
             return
         }
 
@@ -743,34 +761,11 @@ final class LocalStreamProxy: @unchecked Sendable {
                         etag: resolvedEtag ?? etag,
                         lastModified: resolvedLastMod ?? lastModified
                     )
-                    self.extraCacheWrite?(itemId, 0, data, finalTotal, resolvedEtag ?? etag, resolvedLastMod ?? lastModified)
                     self.lock.lock()
                     self.prewarmCompletedAtByItem[itemId] = ProcessInfo.processInfo.systemUptime
                     self.lock.unlock()
                 }
-                self.emitOpenTrace("[E2E] OPENTRACE proxy prewarm head=\(data.count) mp4=\(isMp4 ? 1 : 0) tail=\(shouldTail ? 1 : 0) resume=\(isResume ? 1 : 0) ok=\(succeeded ? 1 : 0)")
-            },
-            onTotalLengthDiscovered: { [weak self] discoveredTotal, discoveredURL, discoveredEtag, discoveredLastMod in
-                guard let self, shouldTail else { return }
-                // 若最初不知道文件大小，拿到头部 206 Content-Range 后立刻并行补发尾部（mp4 2MB / mkv 1MB）
-                guard (totalLength ?? 0) <= 0, discoveredTotal > headTarget else { return }
-                let tailSize = min(tailMaxBytes, discoveredTotal)
-                let tailStart = max(0, discoveredTotal - tailSize)
-                guard tailStart > headTarget else { return }
-                Task.detached(priority: .utility) { [weak self] in
-                    guard let self else { return }
-                    let tailData = await self.fetchAndCacheRange(
-                        cacheKey: itemId,
-                        url: discoveredURL,
-                        headers: headers,
-                        start: tailStart,
-                        endInclusive: discoveredTotal - 1,
-                        totalLength: discoveredTotal,
-                        etag: discoveredEtag,
-                        lastModified: discoveredLastMod
-                    )
-                    self.emitOpenTrace("[E2E] OPENTRACE proxy prewarm tail=\(tailData?.count ?? 0) mp4=\(isMp4 ? 1 : 0)")
-                }
+                self.emitOpenTrace("[E2E] OPENTRACE proxy prewarm head=\(data.count) resume=\(isResume ? 1 : 0) ok=\(succeeded ? 1 : 0)")
             }
         )
 
@@ -779,134 +774,9 @@ final class LocalStreamProxy: @unchecked Sendable {
         inflightHeadPrewarms[itemId] = headPrewarm
         prewarmStartedAtByItem[itemId] = ProcessInfo.processInfo.systemUptime
         prewarmCompletedAtByItem.removeValue(forKey: itemId)
-        prewarmTasks[itemId]?.cancel()
-        // S3 第 2 条：已知文件大小且为 mp4/mkv 时，头部与尾部索引同时并行发起，不排队
-        if shouldTail, let totalLength, totalLength > headTarget {
-            let tailSize = min(tailMaxBytes, totalLength)
-            let tailStart = max(0, totalLength - tailSize)
-            if tailStart > headTarget {
-                let tailTask = Task.detached(priority: .utility) { [weak self] in
-                    guard let self, !Task.isCancelled else { return }
-                    let tailData = await self.fetchAndCacheRange(
-                        cacheKey: itemId,
-                        url: effectiveURL,
-                        headers: headers,
-                        start: tailStart,
-                        endInclusive: totalLength - 1,
-                        totalLength: totalLength,
-                        etag: etag,
-                        lastModified: lastModified
-                    )
-                    self.emitOpenTrace("[E2E] OPENTRACE proxy prewarm tail=\(tailData?.count ?? 0) mp4=\(isMp4 ? 1 : 0)")
-                }
-                prewarmTasks[itemId] = tailTask
-            }
-        }
         lock.unlock()
 
         headPrewarm.start()
-    }
-
-    static func shouldPrewarmTail(container: String?, url: URL) -> Bool {
-        if isMp4Container(container: container, url: url) { return true }
-        let raw = (container ?? "").lowercased()
-        let parts = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        let ext = url.pathExtension.lowercased()
-        let mkvTypes: Set<String> = ["mkv", "matroska", "webm"]
-        if parts.contains(where: { mkvTypes.contains($0) }) { return true }
-        if !raw.isEmpty { return false }
-        return mkvTypes.contains(ext)
-    }
-
-    static func isMp4Container(container: String?, url: URL) -> Bool {
-        let raw = (container ?? "").lowercased()
-        let parts = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        let ext = url.pathExtension.lowercased()
-        let mp4Types: Set<String> = ["mp4", "m4v", "mov", "qt"]
-        if parts.contains(where: { mp4Types.contains($0) }) { return true }
-        if !raw.isEmpty { return false }
-        return mp4Types.contains(ext)
-    }
-
-    /// 扫描 ISO BMFF 顶层 box，判断头部数据中是否已出现 `moov`（若已出现则无需预读尾部）。
-    static func mp4HeadContainsMoov(_ data: Data) -> Bool {
-        var offset = 0
-        let count = data.count
-        while offset + 8 <= count {
-            let b0 = UInt64(data[offset])
-            let b1 = UInt64(data[offset + 1])
-            let b2 = UInt64(data[offset + 2])
-            let b3 = UInt64(data[offset + 3])
-            var boxSize = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
-            let t0 = data[offset + 4]
-            let t1 = data[offset + 5]
-            let t2 = data[offset + 6]
-            let t3 = data[offset + 7]
-            // 'm'=0x6D, 'o'=0x6F, 'v'=0x76
-            if t0 == 0x6D && t1 == 0x6F && t2 == 0x6F && t3 == 0x76 {
-                return true
-            }
-            // 'm'=0x6D, 'd'=0x64, 'a'=0x61, 't'=0x74：若在 moov 之前遇到巨大的 mdat，说明 moov 在尾部
-            if t0 == 0x6D && t1 == 0x64 && t2 == 0x61 && t3 == 0x74 {
-                if boxSize == 0 || boxSize > UInt64(count - offset) {
-                    return false
-                }
-            }
-            if boxSize == 1 {
-                guard offset + 16 <= count else { return false }
-                var extSize: UInt64 = 0
-                for i in 0..<8 {
-                    extSize = (extSize << 8) | UInt64(data[offset + 8 + i])
-                }
-                boxSize = extSize
-                if boxSize < 16 { return false }
-            } else if boxSize == 0 {
-                return false
-            } else if boxSize < 8 {
-                return false
-            }
-            if boxSize > UInt64(count - offset) {
-                return false
-            }
-            offset += Int(boxSize)
-        }
-        return false
-    }
-
-    @discardableResult
-    private func fetchAndCacheRange(
-        cacheKey: String,
-        url: URL,
-        headers: [String: String],
-        start: Int64,
-        endInclusive: Int64,
-        totalLength: Int64,
-        etag: String?,
-        lastModified: String?
-    ) async -> Data? {
-        guard endInclusive >= start else { return nil }
-        let wantLen = Int(endInclusive - start + 1)
-        if let existing = rangeCache.read(cacheKey: cacheKey, offset: start, maxLength: wantLen),
-           existing.count == wantLen {
-            return existing
-        }
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        req.timeoutInterval = 6.5
-        req.setValue("bytes=\(start)-\(endInclusive)", forHTTPHeaderField: "Range")
-        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-        do {
-            let (data, resp) = try await upstreamSession.data(for: req)
-            guard !Task.isCancelled, let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty else {
-                return nil
-            }
-            rangeCache.write(cacheKey: cacheKey, offset: start, data: data, totalLength: totalLength, etag: etag, lastModified: lastModified)
-            extraCacheWrite?(cacheKey, start, data, totalLength, etag, lastModified)
-            return data
-        } catch {
-            // 预读失败不影响正式播放
-            return nil
-        }
     }
 
     // MARK: - Connection & HTTP Handling
@@ -1056,10 +926,11 @@ final class LocalStreamProxy: @unchecked Sendable {
         }
     }
 
+    private static let parallelRangeMinBytes: Int64 = 2 * 1024 * 1024
+
     private func handleHead(session: SessionConfig, on conn: NWConnection) async {
         let knownTotal = session.knownTotalLength
             ?? rangeCache.totalLength(for: session.cacheKey)
-            ?? extraCacheTotalLength?(session.cacheKey)
             ?? PlaybackPrewarmer.shared.redirectCache.get(key: session.upstreamURL.absoluteString)?.totalLength
             ?? activeHeadPrewarm(for: session.itemId)?.currentTotalLength()
 
@@ -1080,9 +951,6 @@ final class LocalStreamProxy: @unchecked Sendable {
         if let d = rangeCache.read(cacheKey: cacheKey, offset: offset, maxLength: maxLength), !d.isEmpty {
             return d
         }
-        if let d = extraCacheRead?(cacheKey, offset, maxLength), !d.isEmpty {
-            return d
-        }
         return nil
     }
 
@@ -1094,7 +962,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         let reqStart: Int64 = parsedRange?.start ?? 0
         let reqEnd: Int64? = parsedRange?.end
         let rangeLabel = reqEnd.map { "bytes=\(reqStart)-\($0)" } ?? "bytes=\(reqStart)-"
-        // S4：新 Range 到达时清理回压挂起的旧上游连接
+        // 新 Range 到达时清理回压挂起或距离过远的旧上游连接
         cancelDistantOrSuspendedRelays(forSession: session.sessionId, newStart: reqStart)
         // 若 mpv 已跳离文件头（如续播/拖动），立即取消未完成的头部预热，避免与续播/拖动抢连接和带宽
         if reqStart > 4 * 1024 * 1024 {
@@ -1104,7 +972,7 @@ final class LocalStreamProxy: @unchecked Sendable {
             staleHead?.cancel()
         }
 
-        // S3 第 3 条：如果 mpv 请求头部（reqStart == 0）且缓存尚未就绪，但头部预热正在下载中，直接接管这份进行中的下载流，不再另开上游请求
+        // 1) 如果 mpv 请求头部（reqStart == 0）且缓存尚未就绪，但头部预热正在下载中，直接接管这份进行中的下载流，秒开零等待
         if reqStart == 0,
            readFromAnyCache(cacheKey: session.cacheKey, offset: 0, maxLength: 1) == nil,
            let inflight = activeHeadPrewarm(for: session.itemId) {
@@ -1120,35 +988,6 @@ final class LocalStreamProxy: @unchecked Sendable {
                     let targetEnd = min(reqEnd ?? (total - 1), total - 1)
                     if targetEnd >= 0 {
                         let totalToSend = targetEnd + 1
-                        let plannedTailStart = min(inflight.headEndInclusive, targetEnd) + 1
-                        let needsPlannedTail = (plannedTailStart <= targetEnd)
-                        let tailStartTime = ProcessInfo.processInfo.systemUptime
-                        let tailLaunchDeltaMs = max(0, Int(((tailStartTime - reqStartTime) * 1000.0).rounded()))
-                        let tailSuspendedSnap = suspendedRelayCount()
-                        // 并发预连 headEndInclusive+1 后续流，让 inflight 头部播完后 0ms 无缝接上上游
-                        let prefetchTask: Task<(HTTPURLResponse, UpstreamChunkRelay, URLSessionDataTask, URL, Int)?, Never>? = needsPlannedTail
-                            ? Task.detached(priority: .high) { [weak self] in
-                                guard let self else { return nil }
-                                return await self.openUpstreamOnce(
-                                    session: session,
-                                    reqStart: plannedTailStart,
-                                    reqEnd: reqEnd,
-                                    hasRangeHeader: true,
-                                    enqueuedAt: tailStartTime,
-                                    on: conn
-                                )
-                            }
-                            : nil
-                        if let pt = prefetchTask {
-                            let cancelPrefetch: () -> Void = {
-                                pt.cancel()
-                            }
-                            lock.lock()
-                            let oldCancel = sessionPrefetchCancels.updateValue(cancelPrefetch, forKey: session.sessionId)
-                            lock.unlock()
-                            oldCancel?()
-                        }
-
                         let header = "HTTP/1.1 206 Partial Content\r\n"
                             + "Accept-Ranges: bytes\r\n"
                             + "Content-Type: application/octet-stream\r\n"
@@ -1156,10 +995,6 @@ final class LocalStreamProxy: @unchecked Sendable {
                             + "Content-Length: \(totalToSend)\r\n"
                             + "Connection: close\r\n\r\n"
                         guard await sendChunk(Data(header.utf8), on: conn) else {
-                            prefetchTask?.cancel()
-                            if let prefetched = await prefetchTask?.value {
-                                prefetched.1.cancelActiveTask()
-                            }
                             closeConnection(conn)
                             return
                         }
@@ -1171,10 +1006,6 @@ final class LocalStreamProxy: @unchecked Sendable {
                                 break
                             }
                             guard await sendChunk(chunk, on: conn) else {
-                                prefetchTask?.cancel()
-                                if let prefetched = await prefetchTask?.value {
-                                    prefetched.1.cancelActiveTask()
-                                }
                                 emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=inflight_prewarm upStatus=206 sentBytes=\(cursor) firstByteMs=\(firstByteMs)")
                                 closeConnection(conn)
                                 return
@@ -1188,62 +1019,24 @@ final class LocalStreamProxy: @unchecked Sendable {
                         emitOpenTrace("[E2E] OPENTRACE proxy hit=inflight start=0 len=\(cursor) firstByteMs=\(firstByteMs)")
                         emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=inflight_prewarm upStatus=206 sentBytes=\(cursor) firstByteMs=\(firstByteMs)")
                         if cursor > targetEnd {
-                            prefetchTask?.cancel()
-                            if let prefetched = await prefetchTask?.value {
-                                prefetched.1.cancelActiveTask()
-                            }
                             closeConnection(conn)
                             return
                         }
-                        // 若 inflight 完整送达预期头部并已并发预连成功，直接无缝接管该上游流
-                        if cursor == plannedTailStart,
-                           let (http, relay, dataTask, currentUpstream, tailQueuedMs) = await prefetchTask?.value {
-                            if http.statusCode == 206 {
-                                bindRelay(relay, task: dataTask, sessionId: session.sessionId, conn: conn, startOffset: plannedTailStart)
-                                defer {
-                                    unbindRelay(relay, task: dataTask, sessionId: session.sessionId, conn: conn)
-                                    relay.cancelActiveTask()
-                                }
-                                let tailFirstMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - tailStartTime) * 1000.0).rounded()))
-                                let totalLen = PlaybackPrewarmer.parseTotalLength(from: http)
-                                let etag = http.value(forHTTPHeaderField: "ETag")
-                                let lastMod = http.value(forHTTPHeaderField: "Last-Modified")
-                                if let finalURL = http.url {
-                                    PlaybackPrewarmer.shared.redirectCache.put(
-                                        key: currentUpstream.absoluteString,
-                                        entry: PrewarmedRedirectEntry(
-                                            finalURL: finalURL,
-                                            totalLength: totalLen,
-                                            etag: etag,
-                                            lastModified: lastMod,
-                                            cachedAt: Date()
-                                        )
-                                    )
-                                }
-                                let tailLabel = reqEnd.map { "bytes=\(plannedTailStart)-\($0)" } ?? "bytes=\(plannedTailStart)-"
-                                let tailSent = await forwardRelayChunks(
-                                    relay,
-                                    session: session,
-                                    startOffset: plannedTailStart,
-                                    totalLength: totalLen,
-                                    etag: etag,
-                                    lastModified: lastMod,
-                                    on: conn
-                                )
-                                emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(tailLabel) src=upstream upStatus=206 sentBytes=\(tailSent) firstByteMs=\(tailFirstMs) launchDeltaMs=\(tailLaunchDeltaMs) queuedMs=\(tailQueuedMs) suspendedTasks=\(tailSuspendedSnap)")
-                                closeConnection(conn)
-                                return
-                            } else {
-                                relay.cancelActiveTask()
-                            }
+                        let tailLabel = reqEnd.map { "bytes=\(cursor)-\($0)" } ?? "bytes=\(cursor)-"
+                        let remainingBytes = targetEnd - cursor + 1
+                        if remainingBytes > Self.parallelRangeMinBytes {
+                            await streamWithParallelRanges(
+                                session: session,
+                                start: cursor,
+                                endInclusive: targetEnd,
+                                totalLength: total,
+                                sendResponseHeaders: false,
+                                firstChunkSize: 2 * 1024 * 1024,
+                                reqStartTime: ProcessInfo.processInfo.systemUptime,
+                                rangeLabel: tailLabel,
+                                on: conn
+                            )
                         } else {
-                            prefetchTask?.cancel()
-                            if let prefetched = await prefetchTask?.value {
-                                prefetched.1.cancelActiveTask()
-                            }
-                        }
-                        if cursor > 0 {
-                            let tailLabel = reqEnd.map { "bytes=\(cursor)-\($0)" } ?? "bytes=\(cursor)-"
                             await streamFromUpstream(
                                 session: session,
                                 reqStart: cursor,
@@ -1254,19 +1047,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                                 rangeLabel: tailLabel,
                                 on: conn
                             )
-                            return
                         }
-                        // cursor == 0 且已经发了 206 响应头：紧接着走上游续传（不重发响应头）
-                        await streamFromUpstream(
-                            session: session,
-                            reqStart: 0,
-                            reqEnd: reqEnd,
-                            hasRangeHeader: true,
-                            sendResponseHeaders: false,
-                            reqStartTime: reqStartTime,
-                            rangeLabel: rangeLabel,
-                            on: conn
-                        )
                         return
                     }
                 }
@@ -1275,11 +1056,10 @@ final class LocalStreamProxy: @unchecked Sendable {
 
         let knownTotal = session.knownTotalLength
             ?? rangeCache.totalLength(for: session.cacheKey)
-            ?? extraCacheTotalLength?(session.cacheKey)
             ?? PlaybackPrewarmer.shared.redirectCache.get(key: session.upstreamURL.absoluteString)?.totalLength
             ?? activeHeadPrewarm(for: session.itemId)?.currentTotalLength()
 
-        // total 未知时不走缓存，直接走上游（避免返回未知总长 /* 或截断响应导致 ffmpeg 无法拖动）
+        // total 未知时不走缓存与并发分片，直接走单流上游（避免返回未知总长 /* 或截断响应导致 ffmpeg 无法拖动）
         guard let total = knownTotal, total > 0, reqStart < total else {
             emitOpenTrace("[E2E] OPENTRACE proxy hit=0 start=\(reqStart) len=0")
             await streamFromUpstream(
@@ -1302,11 +1082,10 @@ final class LocalStreamProxy: @unchecked Sendable {
         }
         let totalToSend: Int64 = targetEnd - reqStart + 1
 
-        // 探测缓存是否命中起始位置
+        // 2) 探测短期区间缓存是否命中起始位置
         let probeMax = Int(min(totalToSend, Int64(2 * 1024 * 1024)))
         if let firstChunk = readFromAnyCache(cacheKey: session.cacheKey, offset: reqStart, maxLength: probeMax),
            !firstChunk.isEmpty {
-            // 先扫描并收集所有连续命中的缓存分块（最多 4MB），算出上游续传起点 cursor
             var cachedChunks: [Data] = []
             var cursor = reqStart
             var chunkToCollect: Data? = firstChunk
@@ -1326,36 +1105,8 @@ final class LocalStreamProxy: @unchecked Sendable {
             let zone: String = reqStart == 0 ? "head" : ((total - reqStart) <= 4 * 1024 * 1024 ? "tail" : "mid")
             emitOpenTrace("[E2E] OPENTRACE proxy hit=1 start=\(reqStart) len=\(totalCachedBytes) zone=\(zone)")
 
-            // 问题 B/P2：需要上游续传时，在发缓存的同时并发向上游发起续传连接（并行预连，不阻塞首字节下发）
             let tailStart = cursor
             let needsUpstreamTail = (tailStart <= targetEnd)
-            let tailStartTime = ProcessInfo.processInfo.systemUptime
-            let tailLaunchDeltaMs = max(0, Int(((tailStartTime - reqStartTime) * 1000.0).rounded()))
-            let tailSuspendedSnap = suspendedRelayCount()
-            let prefetchTask: Task<(HTTPURLResponse, UpstreamChunkRelay, URLSessionDataTask, URL, Int)?, Never>? = needsUpstreamTail
-                ? Task.detached(priority: .high) { [weak self] in
-                    guard let self else { return nil }
-                    return await self.openUpstreamOnce(
-                        session: session,
-                        reqStart: tailStart,
-                        reqEnd: reqEnd,
-                        hasRangeHeader: true,
-                        enqueuedAt: tailStartTime,
-                        on: conn
-                    )
-                }
-                : nil
-            if let pt = prefetchTask {
-                let cancelPrefetch: () -> Void = {
-                    pt.cancel()
-                }
-                lock.lock()
-                let oldCancel = sessionPrefetchCancels.updateValue(cancelPrefetch, forKey: session.sessionId)
-                lock.unlock()
-                oldCancel?()
-            }
-
-            // 响应头声明完整的剩余区间（206 + 完整 Content-Range + 完整 Content-Length）
             let header = "HTTP/1.1 206 Partial Content\r\n"
                 + "Accept-Ranges: bytes\r\n"
                 + "Content-Type: application/octet-stream\r\n"
@@ -1364,23 +1115,14 @@ final class LocalStreamProxy: @unchecked Sendable {
                 + "Connection: close\r\n\r\n"
 
             guard await sendChunk(Data(header.utf8), on: conn) else {
-                prefetchTask?.cancel()
-                if let prefetched = await prefetchTask?.value {
-                    prefetched.1.cancelActiveTask()
-                }
                 closeConnection(conn)
                 return
             }
 
-            // 立刻把已命中的缓存分块发给 mpv（此时上游连接已在后台并行握手）
             var sentFromCache: Int64 = 0
             var firstByteMs = -1
             for slice in cachedChunks {
                 guard await sendChunk(slice, on: conn) else {
-                    prefetchTask?.cancel()
-                    if let prefetched = await prefetchTask?.value {
-                        prefetched.1.cancelActiveTask()
-                    }
                     emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=cache upStatus=206 sentBytes=\(sentFromCache) firstByteMs=\(firstByteMs)")
                     closeConnection(conn)
                     return
@@ -1392,74 +1134,59 @@ final class LocalStreamProxy: @unchecked Sendable {
                 sentFromCache += Int64(slice.count)
             }
 
-            // 若请求已被缓存完整覆盖（如明确范围 bytes=X-Y 或已发到文件尾），直接结束
             if !needsUpstreamTail {
                 emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=cache upStatus=206 sentBytes=\(sentFromCache) firstByteMs=\(firstByteMs)")
                 closeConnection(conn)
                 return
             }
 
-            // 缓存发完立刻接上已并行建立的上游流；若预连失败则回退标准重试流程
-            let tailRangeLabel = reqEnd.map { "bytes=\(tailStart)-\($0)" } ?? "bytes=\(tailStart)-"
-            if let (http, relay, dataTask, currentUpstream, tailQueuedMs) = await prefetchTask?.value {
-                bindRelay(relay, task: dataTask, sessionId: session.sessionId, conn: conn, startOffset: tailStart)
-                defer {
-                    unbindRelay(relay, task: dataTask, sessionId: session.sessionId, conn: conn)
-                    relay.cancelActiveTask()
-                }
-
-                if http.statusCode == 206 {
-                    let tailFirstMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - tailStartTime) * 1000.0).rounded()))
-                    let totalLen = PlaybackPrewarmer.parseTotalLength(from: http)
-                    let etag = http.value(forHTTPHeaderField: "ETag")
-                    let lastMod = http.value(forHTTPHeaderField: "Last-Modified")
-                    if let finalURL = http.url {
-                        PlaybackPrewarmer.shared.redirectCache.put(
-                            key: currentUpstream.absoluteString,
-                            entry: PrewarmedRedirectEntry(
-                                finalURL: finalURL,
-                                totalLength: totalLen,
-                                etag: etag,
-                                lastModified: lastMod,
-                                cachedAt: Date()
-                            )
-                        )
-                    }
-                    let tailSent = await forwardRelayChunks(
-                        relay,
-                        session: session,
-                        startOffset: tailStart,
-                        totalLength: totalLen,
-                        etag: etag,
-                        lastModified: lastMod,
-                        on: conn
-                    )
-                    emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=cache upStatus=206 sentBytes=\(sentFromCache + tailSent) firstByteMs=\(firstByteMs) queuedMs=0 suspendedTasks=\(tailSuspendedSnap)")
-                    emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(tailRangeLabel) src=upstream upStatus=206 sentBytes=\(tailSent) firstByteMs=\(tailFirstMs) launchDeltaMs=\(tailLaunchDeltaMs) queuedMs=\(tailQueuedMs) suspendedTasks=\(tailSuspendedSnap)")
-                    closeConnection(conn)
-                    return
-                } else {
-                    relay.cancelActiveTask()
-                }
-            }
-
             emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=cache upStatus=206 sentBytes=\(sentFromCache) firstByteMs=\(firstByteMs)")
-            await streamFromUpstream(
+            let tailRangeLabel = reqEnd.map { "bytes=\(tailStart)-\($0)" } ?? "bytes=\(tailStart)-"
+            let remainingBytes = targetEnd - tailStart + 1
+            if remainingBytes > Self.parallelRangeMinBytes {
+                await streamWithParallelRanges(
+                    session: session,
+                    start: tailStart,
+                    endInclusive: targetEnd,
+                    totalLength: total,
+                    sendResponseHeaders: false,
+                    firstChunkSize: 2 * 1024 * 1024,
+                    reqStartTime: ProcessInfo.processInfo.systemUptime,
+                    rangeLabel: tailRangeLabel,
+                    on: conn
+                )
+            } else {
+                await streamFromUpstream(
+                    session: session,
+                    reqStart: tailStart,
+                    reqEnd: reqEnd,
+                    hasRangeHeader: true,
+                    sendResponseHeaders: false,
+                    reqStartTime: ProcessInfo.processInfo.systemUptime,
+                    rangeLabel: tailRangeLabel,
+                    on: conn
+                )
+            }
+            return
+        }
+
+        // 3) 缓存未命中：大区间走 3 路独立连接并发分片（首片 1MB 快出关键帧，后续 2MB 满速），小区间走单流
+        let missZone: String = reqStart == 0 ? "head" : ((total - reqStart) <= 4 * 1024 * 1024 ? "tail" : "mid")
+        emitOpenTrace("[E2E] OPENTRACE proxy hit=0 start=\(reqStart) len=0 zone=\(missZone)")
+        if totalToSend > Self.parallelRangeMinBytes {
+            await streamWithParallelRanges(
                 session: session,
-                reqStart: tailStart,
-                reqEnd: reqEnd,
-                hasRangeHeader: true,
-                sendResponseHeaders: false,
-                reqStartTime: tailStartTime,
-                rangeLabel: tailRangeLabel,
+                start: reqStart,
+                endInclusive: targetEnd,
+                totalLength: total,
+                sendResponseHeaders: true,
+                firstChunkSize: 1 * 1024 * 1024,
+                reqStartTime: reqStartTime,
+                rangeLabel: rangeLabel,
                 on: conn
             )
             return
         }
-
-        // 缓存未命中：直接走上游
-        let missZone: String = reqStart == 0 ? "head" : ((total - reqStart) <= 4 * 1024 * 1024 ? "tail" : "mid")
-        emitOpenTrace("[E2E] OPENTRACE proxy hit=0 start=\(reqStart) len=0 zone=\(missZone)")
         await streamFromUpstream(
             session: session,
             reqStart: reqStart,
@@ -1472,67 +1199,78 @@ final class LocalStreamProxy: @unchecked Sendable {
         )
     }
 
-    /// 单次发起上游 Range 连接（供缓存命中并发预连使用，带硬背压）。
-    private func openUpstreamOnce(
+    /// 3 路独立 URLSession 并发 Range 分片流式转发（绕开 Apple HTTP/2 单连接流控窗口限速）。
+    private func streamWithParallelRanges(
         session: SessionConfig,
-        reqStart: Int64,
-        reqEnd: Int64?,
-        hasRangeHeader: Bool,
-        enqueuedAt: TimeInterval,
+        start: Int64,
+        endInclusive: Int64,
+        totalLength: Int64,
+        sendResponseHeaders: Bool,
+        firstChunkSize: Int64,
+        reqStartTime: TimeInterval,
+        rangeLabel: String,
         on conn: NWConnection
-    ) async -> (HTTPURLResponse, UpstreamChunkRelay, URLSessionDataTask, URL, Int)? {
-        guard !Task.isCancelled, isSessionActive(session.sessionId), isConnectionActive(conn) else { return nil }
-        let currentUpstream = session.upstreamURL
-        let effectiveURL = PlaybackPrewarmer.shared.redirectCache.get(key: currentUpstream.absoluteString)?.finalURL ?? currentUpstream
-        var req = URLRequest(url: effectiveURL)
-        req.httpMethod = "GET"
-        req.timeoutInterval = 60.0
-        req.assumesHTTP3Capable = false
-        if hasRangeHeader {
-            let rangeVal = reqEnd.map { "bytes=\(reqStart)-\($0)" } ?? "bytes=\(reqStart)-"
-            req.setValue(rangeVal, forHTTPHeaderField: "Range")
-        }
-        for (k, v) in session.headers {
-            req.setValue(v, forHTTPHeaderField: k)
-        }
+    ) async {
+        let sessShort = String(session.sessionId.prefix(6))
         let itemId = session.itemId
-        let relay = UpstreamChunkRelay(onBytesRead: { [weak self] n in
-            self?.addUpstreamBytes(n, itemId: itemId)
-        })
-        // 握手前即绑定到 session 与 conn，确保退出/拖拽/断连能立刻掐断正在握手的预连流
-        bindPendingRelay(relay, sessionId: session.sessionId, conn: conn, startOffset: reqStart)
-        let queuedMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - enqueuedAt) * 1000.0).rounded()))
-        do {
-            let (http, dataTask) = try await relay.start(request: req, session: upstreamSession)
-            if Task.isCancelled || relay.isCancelled || !isSessionActive(session.sessionId) || !isConnectionActive(conn) {
-                unbindRelay(relay, task: dataTask, sessionId: session.sessionId, conn: conn)
-                relay.cancelActiveTask()
-                return nil
+        let streamer = ParallelRangeStreamer(
+            workerSessions: workerSessions,
+            session: session,
+            start: start,
+            endInclusive: endInclusive,
+            totalLength: totalLength,
+            firstChunkSize: firstChunkSize,
+            onBytesRead: { [weak self] n in
+                self?.addUpstreamBytes(n, itemId: itemId)
+            },
+            onSessionURLUpdated: { [weak self] newURL in
+                guard let self else { return }
+                self.lock.lock()
+                self.sessions[session.sessionId]?.upstreamURL = newURL
+                self.lock.unlock()
+            },
+            isActive: { [weak self] in
+                guard let self else { return false }
+                return !Task.isCancelled && self.isSessionActive(session.sessionId) && self.isConnectionActive(conn)
             }
-            return (http, relay, dataTask, currentUpstream, queuedMs)
-        } catch {
-            unbindRelay(relay, task: nil, sessionId: session.sessionId, conn: conn)
-            relay.cancelActiveTask()
-            return nil
+        )
+        bindStreamer(streamer, sessionId: session.sessionId, conn: conn, startOffset: start)
+        defer {
+            unbindStreamer(streamer, sessionId: session.sessionId, conn: conn)
+            streamer.cancel()
         }
-    }
 
-    private func forwardRelayChunks(
-        _ relay: UpstreamChunkRelay,
-        session: SessionConfig,
-        startOffset: Int64,
-        totalLength: Int64?,
-        etag: String?,
-        lastModified: String?,
-        on conn: NWConnection
-    ) async -> Int64 {
-        do {
-            let result = try await relay.pipe(to: conn)
-            return result.sentBytes
-        } catch {
-            // 上游异常或取消时直接结束转发
-            return 0
+        let outcome = await streamer.run(
+            sendResponseHeaders: sendResponseHeaders,
+            sendChunk: { [weak self] data in
+                guard let self else { return false }
+                return await self.sendChunk(data, on: conn)
+            },
+            onFirstByte: { [weak self] in
+                self?.recordFirstByteSuccess(session: session, reqStart: start, isNewUpstream: true)
+            }
+        )
+
+        if outcome.fallbackSingleStream && outcome.sentBytes == 0 && isSessionActive(session.sessionId) && isConnectionActive(conn) {
+            await streamFromUpstream(
+                session: session,
+                reqStart: start,
+                reqEnd: endInclusive,
+                hasRangeHeader: true,
+                sendResponseHeaders: sendResponseHeaders,
+                reqStartTime: reqStartTime,
+                rangeLabel: rangeLabel,
+                on: conn
+            )
+            return
         }
+
+        if outcome.timedOut && outcome.sentBytes == 0 && !streamer.isCancelled {
+            recordFirstByteTimeout(session: session)
+        }
+        let firstByteMs = outcome.firstByteUptime.map { max(0, Int((($0 - reqStartTime) * 1000.0).rounded())) } ?? -1
+        emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=parallel3 upStatus=\(outcome.lastStatus) sentBytes=\(outcome.sentBytes) firstByteMs=\(firstByteMs)")
+        closeConnection(conn)
     }
 
     private func streamFromUpstream(
@@ -2239,7 +1977,6 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
     private let headers: [String: String]
     let headEndInclusive: Int64
     private let onCompleted: (_ data: Data, _ totalLength: Int64?, _ etag: String?, _ lastModified: String?, _ succeeded: Bool) -> Void
-    private let onTotalLengthDiscovered: (_ totalLength: Int64, _ finalURL: URL, _ etag: String?, _ lastModified: String?) -> Void
 
     private let lock = NSLock()
     private var buffer = Data()
@@ -2250,7 +1987,6 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
     private var finished = false
     private var failed = false
     private var cancelled = false
-    private var metadataNotified = false
     private var dataWaiters: [CheckedContinuation<Void, Never>] = []
     private var metaWaiters: [CheckedContinuation<Int64?, Never>] = []
     private var session: URLSession?
@@ -2265,8 +2001,7 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
         initialTotalLength: Int64?,
         initialEtag: String?,
         initialLastModified: String?,
-        onCompleted: @escaping (_ data: Data, _ totalLength: Int64?, _ etag: String?, _ lastModified: String?, _ succeeded: Bool) -> Void,
-        onTotalLengthDiscovered: @escaping (_ totalLength: Int64, _ finalURL: URL, _ etag: String?, _ lastModified: String?) -> Void
+        onCompleted: @escaping (_ data: Data, _ totalLength: Int64?, _ etag: String?, _ lastModified: String?, _ succeeded: Bool) -> Void
     ) {
         self.itemId = itemId
         self.streamURL = streamURL
@@ -2277,7 +2012,6 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
         self.etag = initialEtag
         self.lastModified = initialLastModified
         self.onCompleted = onCompleted
-        self.onTotalLengthDiscovered = onTotalLengthDiscovered
         super.init()
     }
 
@@ -2443,7 +2177,6 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
         let respLastMod = http.value(forHTTPHeaderField: "Last-Modified")
 
         lock.lock()
-        let prevTotal = totalLength
         if let parsedTotal, parsedTotal > 0 {
             totalLength = parsedTotal
         }
@@ -2453,8 +2186,6 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
         let effectiveTotal = totalLength
         let effectiveEtag = etag
         let effectiveLastMod = lastModified
-        let shouldNotifyMeta = !metadataNotified && (effectiveTotal ?? 0) > 0
-        if shouldNotifyMeta { metadataNotified = true }
         let mWaiters = metaWaiters
         metaWaiters.removeAll()
         lock.unlock()
@@ -2471,9 +2202,6 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
         )
 
         for w in mWaiters { w.resume(returning: effectiveTotal) }
-        if shouldNotifyMeta, let effectiveTotal, effectiveTotal > 0, (prevTotal ?? 0) <= 0 {
-            onTotalLengthDiscovered(effectiveTotal, resolvedURL, effectiveEtag, effectiveLastMod)
-        }
         completionHandler(.allow)
     }
 
@@ -2518,5 +2246,430 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
             onCompleted(capturedData, capturedTotal, capturedEtag, capturedLastMod, succeeded)
         }
         session.finishTasksAndInvalidate()
+    }
+}
+
+/// 3 路独立 URLSession 并发 Range 分片滑动窗口：
+/// - 每路绑定独立 URLSession（独立 TCP/TLS 连接），绕开 Apple HTTP/2 单连接流控窗口限速；
+/// - 滑动窗口最多 3 个在途分片、4 个槽位（每片 2MB，总内存峰值封顶 ≤ 8MB，防小火箭 VPN 50MB OOM）；
+/// - 302 未缓存时先拉第 0 片解析并缓存最终直链，再全速并发后续分片，避免重复打 Emby 鉴权接口。
+private final class ParallelRangeStreamer: @unchecked Sendable {
+    struct RunOutcome {
+        let sentBytes: Int64
+        let firstByteUptime: TimeInterval?
+        let lastStatus: Int
+        let fallbackSingleStream: Bool
+        let timedOut: Bool
+    }
+
+    private enum ChunkFetchResult {
+        case ok(data: Data, contentType: String?, status: Int)
+        case unsupportedRange(status: Int)
+        case failed(status: Int, timedOut: Bool)
+        case cancelled
+    }
+
+    private static let steadyChunkSize: Int64 = 2 * 1024 * 1024
+    private static let concurrency = 3
+    private static let maxBufferedSlots = 4
+
+    private let workerSessions: [URLSession]
+    private let session: LocalStreamProxy.SessionConfig
+    private let start: Int64
+    private let endInclusive: Int64
+    private let totalLength: Int64
+    private let firstChunkLen: Int64
+    private let totalChunks: Int
+    private let onBytesRead: (@Sendable (Int64) -> Void)?
+    private let onSessionURLUpdated: (@Sendable (URL) -> Void)?
+    private let isActive: @Sendable () -> Bool
+
+    private let lock = NSLock()
+    private var cancelled = false
+    private var currentUpstreamURL: URL
+    private var didRefreshAuth = false
+    private var activeTasks: [ObjectIdentifier: URLSessionDataTask] = [:]
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    init(
+        workerSessions: [URLSession],
+        session: LocalStreamProxy.SessionConfig,
+        start: Int64,
+        endInclusive: Int64,
+        totalLength: Int64,
+        firstChunkSize: Int64,
+        onBytesRead: (@Sendable (Int64) -> Void)?,
+        onSessionURLUpdated: (@Sendable (URL) -> Void)?,
+        isActive: @escaping @Sendable () -> Bool
+    ) {
+        self.workerSessions = workerSessions
+        self.session = session
+        self.start = start
+        self.endInclusive = endInclusive
+        self.totalLength = totalLength
+        let totalRangeBytes = max(0, endInclusive - start + 1)
+        let fLen = min(max(64 * 1024, firstChunkSize), totalRangeBytes)
+        self.firstChunkLen = fLen
+        let afterFirst = max(0, totalRangeBytes - fLen)
+        let extraChunks = afterFirst > 0 ? Int((afterFirst + Self.steadyChunkSize - 1) / Self.steadyChunkSize) : 0
+        self.totalChunks = totalRangeBytes > 0 ? (1 + extraChunks) : 0
+        self.onBytesRead = onBytesRead
+        self.onSessionURLUpdated = onSessionURLUpdated
+        self.isActive = isActive
+        self.currentUpstreamURL = session.upstreamURL
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let tasks = Array(activeTasks.values)
+        activeTasks.removeAll()
+        lock.unlock()
+        for t in tasks {
+            t.cancel()
+        }
+    }
+
+    private func rangeForChunk(_ seq: Int) -> (start: Int64, endInclusive: Int64) {
+        if seq == 0 {
+            return (start, min(endInclusive, start + firstChunkLen - 1))
+        }
+        let s = start + firstChunkLen + Int64(seq - 1) * Self.steadyChunkSize
+        let e = min(endInclusive, s + Self.steadyChunkSize - 1)
+        return (s, e)
+    }
+
+    func run(
+        sendResponseHeaders: Bool,
+        sendChunk: @escaping @Sendable (Data) async -> Bool,
+        onFirstByte: @escaping @Sendable () -> Void
+    ) async -> RunOutcome {
+        guard totalChunks > 0, !isCancelled, isActive() else {
+            return RunOutcome(sentBytes: 0, firstByteUptime: nil, lastStatus: 0, fallbackSingleStream: false, timedOut: false)
+        }
+
+        var sentBytes: Int64 = 0
+        var firstByteUptime: TimeInterval? = nil
+        var headersSent = !sendResponseHeaders
+        var lastStatus = 206
+        var startSeq = 0
+
+        let sendHeadersIfNeeded: (String?) async -> Bool = { contentType in
+            if headersSent { return true }
+            let ct = (contentType?.isEmpty == false) ? contentType! : "application/octet-stream"
+            let totalToSend = self.endInclusive - self.start + 1
+            let header = "HTTP/1.1 206 Partial Content\r\n"
+                + "Accept-Ranges: bytes\r\n"
+                + "Content-Type: \(ct)\r\n"
+                + "Content-Range: bytes \(self.start)-\(self.endInclusive)/\(self.totalLength)\r\n"
+                + "Content-Length: \(totalToSend)\r\n"
+                + "Connection: close\r\n\r\n"
+            let ok = await sendChunk(Data(header.utf8))
+            if ok { headersSent = true }
+            return ok
+        }
+
+        // 若 302 最终直链尚未缓存，先单片拉取第 0 片完成 302 解析并写入 redirectCache，再 3 路全速并发后续分片
+        let initialUpstream: URL = {
+            lock.lock()
+            defer { lock.unlock() }
+            return currentUpstreamURL
+        }()
+        if PlaybackPrewarmer.shared.redirectCache.get(key: initialUpstream.absoluteString) == nil {
+            let firstOutcome = await fetchChunk(seq: 0)
+            switch firstOutcome {
+            case .ok(let data, let contentType, let status):
+                lastStatus = status
+                guard await sendHeadersIfNeeded(contentType) else {
+                    return RunOutcome(sentBytes: sentBytes, firstByteUptime: firstByteUptime, lastStatus: lastStatus, fallbackSingleStream: false, timedOut: false)
+                }
+                guard await sendChunk(data) else {
+                    return RunOutcome(sentBytes: sentBytes, firstByteUptime: firstByteUptime, lastStatus: lastStatus, fallbackSingleStream: false, timedOut: false)
+                }
+                firstByteUptime = ProcessInfo.processInfo.systemUptime
+                onFirstByte()
+                sentBytes += Int64(data.count)
+                startSeq = 1
+            case .unsupportedRange(let status):
+                return RunOutcome(sentBytes: 0, firstByteUptime: nil, lastStatus: status, fallbackSingleStream: true, timedOut: false)
+            case .failed(let status, let timedOut):
+                return RunOutcome(sentBytes: 0, firstByteUptime: nil, lastStatus: status, fallbackSingleStream: false, timedOut: timedOut)
+            case .cancelled:
+                return RunOutcome(sentBytes: 0, firstByteUptime: nil, lastStatus: 0, fallbackSingleStream: false, timedOut: false)
+            }
+        }
+
+        if startSeq >= totalChunks {
+            return RunOutcome(sentBytes: sentBytes, firstByteUptime: firstByteUptime, lastStatus: lastStatus, fallbackSingleStream: false, timedOut: false)
+        }
+
+        var timedOut = false
+        var fallbackSingle = false
+
+        await withTaskGroup(of: (Int, ChunkFetchResult).self) { group in
+            var nextLaunchSeq = startSeq
+            var nextSendSeq = startSeq
+            var inFlight = 0
+            var readyBuffer: [Int: (Data, String?, Int)] = [:]
+
+            func fillWindow() {
+                while !self.isCancelled
+                    && self.isActive()
+                    && inFlight < Self.concurrency
+                    && (nextLaunchSeq - nextSendSeq) < Self.maxBufferedSlots
+                    && nextLaunchSeq < self.totalChunks {
+                    let seq = nextLaunchSeq
+                    nextLaunchSeq += 1
+                    inFlight += 1
+                    group.addTask(priority: .userInitiated) {
+                        let res = await self.fetchChunk(seq: seq)
+                        return (seq, res)
+                    }
+                }
+            }
+
+            fillWindow()
+
+            while let (seq, result) = await group.next() {
+                inFlight -= 1
+                if self.isCancelled || !self.isActive() {
+                    group.cancelAll()
+                    break
+                }
+                switch result {
+                case .ok(let data, let contentType, let status):
+                    readyBuffer[seq] = (data, contentType, status)
+                    var writeOk = true
+                    while let (nextData, nextCT, nextStatus) = readyBuffer.removeValue(forKey: nextSendSeq) {
+                        lastStatus = nextStatus
+                        if !headersSent {
+                            guard await sendHeadersIfNeeded(nextCT) else {
+                                writeOk = false
+                                break
+                            }
+                        }
+                        guard await sendChunk(nextData) else {
+                            writeOk = false
+                            break
+                        }
+                        if firstByteUptime == nil {
+                            firstByteUptime = ProcessInfo.processInfo.systemUptime
+                            onFirstByte()
+                        }
+                        sentBytes += Int64(nextData.count)
+                        nextSendSeq += 1
+                        fillWindow()
+                    }
+                    if !writeOk {
+                        self.cancel()
+                        group.cancelAll()
+                        break
+                    }
+                    fillWindow()
+
+                case .unsupportedRange(let status):
+                    lastStatus = status
+                    if sentBytes == 0 {
+                        fallbackSingle = true
+                    }
+                    self.cancel()
+                    group.cancelAll()
+                    break
+
+                case .failed(let status, let isTimeout):
+                    lastStatus = status
+                    if sentBytes == 0 && isTimeout {
+                        timedOut = true
+                    }
+                    self.cancel()
+                    group.cancelAll()
+                    break
+
+                case .cancelled:
+                    group.cancelAll()
+                    break
+                }
+            }
+        }
+
+        return RunOutcome(
+            sentBytes: sentBytes,
+            firstByteUptime: firstByteUptime,
+            lastStatus: lastStatus,
+            fallbackSingleStream: fallbackSingle,
+            timedOut: timedOut
+        )
+    }
+
+    private func fetchChunk(seq: Int) async -> ChunkFetchResult {
+        let bounds = rangeForChunk(seq)
+        let expectedLen = Int(bounds.endInclusive - bounds.start + 1)
+        let worker = workerSessions[seq % workerSessions.count]
+        let maxAttempts = 2
+        var attempt = 0
+
+        while attempt < maxAttempts {
+            if isCancelled || !isActive() {
+                return .cancelled
+            }
+            attempt += 1
+
+            let upstreamBase: URL = {
+                lock.lock()
+                defer { lock.unlock() }
+                return currentUpstreamURL
+            }()
+            let effectiveURL = PlaybackPrewarmer.shared.redirectCache.get(key: upstreamBase.absoluteString)?.finalURL ?? upstreamBase
+
+            var req = URLRequest(url: effectiveURL)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 20.0
+            req.assumesHTTP3Capable = false
+            req.setValue("bytes=\(bounds.start)-\(bounds.endInclusive)", forHTTPHeaderField: "Range")
+            for (k, v) in session.headers {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
+
+            do {
+                let (data, resp) = try await performDataTask(session: worker, request: req)
+                if isCancelled || !isActive() {
+                    return .cancelled
+                }
+                guard let http = resp as? HTTPURLResponse else {
+                    if attempt < maxAttempts { continue }
+                    return .failed(status: 0, timedOut: false)
+                }
+
+                if [401, 403, 410].contains(http.statusCode) {
+                    PlaybackPrewarmer.shared.redirectCache.invalidate(key: upstreamBase.absoluteString)
+                    let shouldRefresh: Bool = {
+                        lock.lock()
+                        defer { lock.unlock() }
+                        if didRefreshAuth { return false }
+                        didRefreshAuth = true
+                        return true
+                    }()
+                    if shouldRefresh, let refresh = session.refreshCallback, let newURL = await refresh() {
+                        lock.lock()
+                        currentUpstreamURL = newURL
+                        lock.unlock()
+                        onSessionURLUpdated?(newURL)
+                        continue
+                    }
+                    return .failed(status: http.statusCode, timedOut: false)
+                }
+
+                if [429, 502, 503, 504].contains(http.statusCode), attempt < maxAttempts {
+                    let retryAfter = min(1.5, max(0.2, Double(http.value(forHTTPHeaderField: "Retry-After") ?? "0.25") ?? 0.25))
+                    try? await Task.sleep(nanoseconds: UInt64(retryAfter * 1_000_000_000))
+                    continue
+                }
+
+                if http.statusCode == 200 {
+                    return .unsupportedRange(status: 200)
+                }
+
+                guard http.statusCode == 206, data.count == expectedLen else {
+                    if attempt < maxAttempts {
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                        continue
+                    }
+                    return .failed(status: http.statusCode, timedOut: false)
+                }
+
+                if let finalURL = http.url {
+                    let parsedTotal = PlaybackPrewarmer.parseTotalLength(from: http) ?? totalLength
+                    PlaybackPrewarmer.shared.redirectCache.put(
+                        key: upstreamBase.absoluteString,
+                        entry: PrewarmedRedirectEntry(
+                            finalURL: finalURL,
+                            totalLength: parsedTotal,
+                            etag: http.value(forHTTPHeaderField: "ETag"),
+                            lastModified: http.value(forHTTPHeaderField: "Last-Modified"),
+                            cachedAt: Date()
+                        )
+                    )
+                }
+                onBytesRead?(Int64(data.count))
+                return .ok(data: data, contentType: http.value(forHTTPHeaderField: "Content-Type"), status: 206)
+            } catch {
+                if isCancelled || !isActive() || (error as? URLError)?.code == .cancelled {
+                    return .cancelled
+                }
+                let isTimeout = (error as? URLError)?.code == .timedOut
+                if attempt < maxAttempts {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    continue
+                }
+                return .failed(status: 0, timedOut: isTimeout)
+            }
+        }
+        return .failed(status: 0, timedOut: false)
+    }
+
+    private func performDataTask(session: URLSession, request: URLRequest) async throws -> (Data, URLResponse) {
+        final class TaskBox: @unchecked Sendable {
+            let lock = NSLock()
+            var task: URLSessionDataTask?
+            var resumed = false
+        }
+        let box = TaskBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                let finishOnce: (Result<(Data, URLResponse), Error>) -> Void = { result in
+                    box.lock.lock()
+                    let shouldResume = !box.resumed
+                    box.resumed = true
+                    let task = box.task
+                    box.lock.unlock()
+                    guard shouldResume else { return }
+                    if let task {
+                        let key = ObjectIdentifier(task)
+                        self.lock.lock()
+                        self.activeTasks.removeValue(forKey: key)
+                        self.lock.unlock()
+                    }
+                    switch result {
+                    case .success(let pair):
+                        cont.resume(returning: pair)
+                    case .failure(let err):
+                        cont.resume(throwing: err)
+                    }
+                }
+
+                self.lock.lock()
+                if self.cancelled || Task.isCancelled {
+                    self.lock.unlock()
+                    finishOnce(.failure(URLError(.cancelled)))
+                    return
+                }
+                let t = session.dataTask(with: request) { data, resp, err in
+                    if let err {
+                        finishOnce(.failure(err))
+                    } else if let data, let resp {
+                        finishOnce(.success((data, resp)))
+                    } else {
+                        finishOnce(.failure(URLError(.badServerResponse)))
+                    }
+                }
+                box.lock.lock()
+                box.task = t
+                box.lock.unlock()
+                let key = ObjectIdentifier(t)
+                self.activeTasks[key] = t
+                self.lock.unlock()
+                t.resume()
+            }
+        } onCancel: {
+            box.lock.lock()
+            let t = box.task
+            box.lock.unlock()
+            t?.cancel()
+        }
     }
 }

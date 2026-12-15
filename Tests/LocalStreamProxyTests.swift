@@ -144,47 +144,17 @@ final class LocalStreamProxyTests: XCTestCase {
         XCTAssertEqual(cache.currentTotalBytes(), 0)
     }
 
-    func testResumeByteCacheRetentionZonesAndItemCap() {
-        let dir = makeTempDir("resume_cache")
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        let cache = ResumeByteCache(directory: dir)
-        let total: Int64 = 200 * 1024 * 1024 // 200MB
-        let head = Data(repeating: 0x11, count: 4096)
-        let tail = Data(repeating: 0x22, count: 4096)
-        let midOutside = Data(repeating: 0x33, count: 4096)
-
-        cache.write(cacheKey: "m1", offset: 0, data: head, totalLength: total, etag: "e1", lastModified: nil, resumeHintOffset: 100 * 1024 * 1024)
-        cache.write(cacheKey: "m1", offset: total - 4096, data: tail, totalLength: total, etag: "e1", lastModified: nil, resumeHintOffset: 100 * 1024 * 1024)
-        // 落在头 8MB、尾 2MB、续播窗口 [96MB, 160MB) 之外的数据不落盘
-        cache.write(cacheKey: "m1", offset: 30 * 1024 * 1024, data: midOutside, totalLength: total, etag: "e1", lastModified: nil, resumeHintOffset: 100 * 1024 * 1024)
-
-        XCTAssertEqual(cache.read(cacheKey: "m1", offset: 0, maxLength: 4096), head)
-        XCTAssertEqual(cache.read(cacheKey: "m1", offset: total - 4096, maxLength: 4096), tail)
-        XCTAssertNil(cache.read(cacheKey: "m1", offset: 30 * 1024 * 1024, maxLength: 4096))
-
-        // 超过 5 部上限自动 LRU 淘汰
-        for i in 2...7 {
-            cache.write(cacheKey: "m\(i)", offset: 0, data: head, totalLength: total, etag: "e\(i)", lastModified: nil, resumeHintOffset: 0)
-        }
-        XCTAssertLessThanOrEqual(cache.itemCount(), ResumeByteCache.maxItems)
-        XCTAssertLessThanOrEqual(cache.currentTotalBytes(), ResumeByteCache.maxTotalBytes)
-    }
-
     func testLocalStreamProxyLoopbackServesCachedHeadAndRangeAndRejectsBadToken() async throws {
         let shortDir = makeTempDir("proxy_short")
-        let resumeDir = makeTempDir("proxy_resume")
         defer {
             try? FileManager.default.removeItem(at: shortDir)
-            try? FileManager.default.removeItem(at: resumeDir)
         }
 
         let shortCache = ShortTermRangeCache(directory: shortDir)
-        let resumeCache = ResumeByteCache(directory: resumeDir)
         let sample = Data("LIUGUANG_LOCAL_PROXY_PAYLOAD_0123456789".utf8)
         shortCache.write(cacheKey: "proxy_item_1", offset: 0, data: sample, totalLength: Int64(sample.count), etag: "t1")
 
-        let proxy = LocalStreamProxy(rangeCache: shortCache, resumeCache: resumeCache)
+        let proxy = LocalStreamProxy(rangeCache: shortCache)
         defer { proxy.abortActiveUpstreams() }
 
         let rawProxyURL = await proxy.registerSession(
@@ -221,10 +191,8 @@ final class LocalStreamProxyTests: XCTestCase {
 
     func testLocalStreamProxyOpenRangeCacheHitSplicesUpstreamTail() async throws {
         let shortDir = makeTempDir("proxy_splice_short")
-        let resumeDir = makeTempDir("proxy_splice_resume")
         defer {
             try? FileManager.default.removeItem(at: shortDir)
-            try? FileManager.default.removeItem(at: resumeDir)
         }
 
         // 全量 256 字节，缓存里只放前 64 字节（并带正确 totalLength），后 192 字节由上游拼接续传
@@ -233,7 +201,6 @@ final class LocalStreamProxyTests: XCTestCase {
         defer { upstream.stop() }
 
         let shortCache = ShortTermRangeCache(directory: shortDir)
-        let resumeCache = ResumeByteCache(directory: resumeDir)
         shortCache.write(
             cacheKey: "splice_item",
             offset: 0,
@@ -242,7 +209,7 @@ final class LocalStreamProxyTests: XCTestCase {
             etag: "e_splice"
         )
 
-        let proxy = LocalStreamProxy(rangeCache: shortCache, resumeCache: resumeCache)
+        let proxy = LocalStreamProxy(rangeCache: shortCache)
         defer { proxy.abortActiveUpstreams() }
 
         let rawProxyURL = await proxy.registerSession(
@@ -269,10 +236,8 @@ final class LocalStreamProxyTests: XCTestCase {
 
     func testLocalStreamProxyUnknownTotalBypassesCacheAndUsesUpstream() async throws {
         let shortDir = makeTempDir("proxy_nototal_short")
-        let resumeDir = makeTempDir("proxy_nototal_resume")
         defer {
             try? FileManager.default.removeItem(at: shortDir)
-            try? FileManager.default.removeItem(at: resumeDir)
         }
 
         let upstreamPayload = Data((0..<128).map { UInt8(0x80 | ($0 & 0x7F)) })
@@ -280,7 +245,6 @@ final class LocalStreamProxyTests: XCTestCase {
         defer { upstream.stop() }
 
         let shortCache = ShortTermRangeCache(directory: shortDir)
-        let resumeCache = ResumeByteCache(directory: resumeDir)
         // 写入不同内容但 totalLength = nil，代理必须跳过缓存直连上游
         shortCache.write(
             cacheKey: "unknown_total_item",
@@ -290,7 +254,7 @@ final class LocalStreamProxyTests: XCTestCase {
             etag: nil
         )
 
-        let proxy = LocalStreamProxy(rangeCache: shortCache, resumeCache: resumeCache)
+        let proxy = LocalStreamProxy(rangeCache: shortCache)
         defer { proxy.abortActiveUpstreams() }
 
         let rawProxyURL = await proxy.registerSession(
@@ -314,10 +278,8 @@ final class LocalStreamProxyTests: XCTestCase {
 
     func testLocalStreamProxyNoRangeReturnsFullLength206() async throws {
         let shortDir = makeTempDir("proxy_norange_short")
-        let resumeDir = makeTempDir("proxy_norange_resume")
         defer {
             try? FileManager.default.removeItem(at: shortDir)
-            try? FileManager.default.removeItem(at: resumeDir)
         }
 
         let fullPayload = Data((0..<200).map { UInt8(($0 * 3) & 0xFF) })
@@ -325,7 +287,6 @@ final class LocalStreamProxyTests: XCTestCase {
         defer { upstream.stop() }
 
         let shortCache = ShortTermRangeCache(directory: shortDir)
-        let resumeCache = ResumeByteCache(directory: resumeDir)
         shortCache.write(
             cacheKey: "norange_item",
             offset: 0,
@@ -334,7 +295,7 @@ final class LocalStreamProxyTests: XCTestCase {
             etag: "e_nr"
         )
 
-        let proxy = LocalStreamProxy(rangeCache: shortCache, resumeCache: resumeCache)
+        let proxy = LocalStreamProxy(rangeCache: shortCache)
         defer { proxy.abortActiveUpstreams() }
 
         let rawProxyURL = await proxy.registerSession(
@@ -358,29 +319,46 @@ final class LocalStreamProxyTests: XCTestCase {
         XCTAssertEqual(upstream.requestCount, 1)
     }
 
-    func testContainerAndMoovTailPrewarmPolicy() {
-        let mkvURL = URL(string: "https://example.invalid/movie.mkv")!
-        let mp4URL = URL(string: "https://example.invalid/movie.mp4")!
-        XCTAssertFalse(LocalStreamProxy.isMp4Container(container: "mkv", url: mkvURL))
-        XCTAssertFalse(LocalStreamProxy.isMp4Container(container: "matroska,webm", url: mkvURL))
-        XCTAssertTrue(LocalStreamProxy.isMp4Container(container: "mp4", url: mp4URL))
-        XCTAssertTrue(LocalStreamProxy.isMp4Container(container: nil, url: mp4URL))
+    func testParallelRangeStreamerSplicesMultiChunkPayloadAccurately() async throws {
+        let shortDir = makeTempDir("proxy_parallel_short")
+        defer {
+            try? FileManager.default.removeItem(at: shortDir)
+        }
 
-        // ftyp(16B) + moov(16B) -> 头部含 moov，不读尾部
-        var faststart = Data()
-        faststart.append(contentsOf: [0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70]) // ftyp
-        faststart.append(Data(repeating: 0, count: 8))
-        faststart.append(contentsOf: [0, 0, 0, 16, 0x6D, 0x6F, 0x6F, 0x76]) // moov
-        faststart.append(Data(repeating: 0, count: 8))
-        XCTAssertTrue(LocalStreamProxy.mp4HeadContainsMoov(faststart))
+        // 5.5MB payload -> 触发 3 路并发 Range 分片（1MB + 2MB + 2MB + 0.5MB = 4 片），验证字节精确拼接
+        let totalSize = 5 * 1024 * 1024 + 512 * 1024
+        var fullPayload = Data(count: totalSize)
+        fullPayload.withUnsafeMutableBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            for i in 0..<totalSize {
+                base[i] = UInt8((i &* 31 &+ (i >> 10)) & 0xFF)
+            }
+        }
+        let upstream = try LoopbackMockUpstreamServer(payload: fullPayload)
+        defer { upstream.stop() }
 
-        // ftyp(16B) + 超大 mdat(10MB) -> moov 在尾部，需要读尾部
-        var tailMoov = Data()
-        tailMoov.append(contentsOf: [0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70]) // ftyp
-        tailMoov.append(Data(repeating: 0, count: 8))
-        tailMoov.append(contentsOf: [0x00, 0xA0, 0x00, 0x00, 0x6D, 0x64, 0x61, 0x74]) // mdat 10MB
-        tailMoov.append(Data(repeating: 0, count: 32))
-        XCTAssertFalse(LocalStreamProxy.mp4HeadContainsMoov(tailMoov))
+        let proxy = LocalStreamProxy(rangeCache: ShortTermRangeCache(directory: shortDir))
+        defer { proxy.abortActiveUpstreams() }
+
+        let rawURL = await proxy.registerSession(
+            itemId: "parallel_5_5mb",
+            upstreamURL: upstream.url,
+            headers: [:],
+            isGallery: true,
+            knownTotalLength: Int64(totalSize)
+        )
+        let proxyURL = try XCTUnwrap(rawURL)
+
+        var req = URLRequest(url: proxyURL)
+        req.httpMethod = "GET"
+        req.setValue("bytes=0-", forHTTPHeaderField: "Range")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let http = try XCTUnwrap(resp as? HTTPURLResponse)
+
+        XCTAssertEqual(http.statusCode, 206)
+        XCTAssertEqual(data.count, totalSize)
+        XCTAssertEqual(data, fullPayload)
+        XCTAssertGreaterThanOrEqual(upstream.requestCount, 4)
     }
 
     func testPlaybackErrorReporterSanitizationAndPayloadLimits() {
@@ -418,15 +396,12 @@ final class LocalStreamProxyTests: XCTestCase {
 
     func testLocalStreamProxyRebuildAndLoopbackProbe() async {
         let shortDir = makeTempDir("proxy_s1_short")
-        let resumeDir = makeTempDir("proxy_s1_resume")
         defer {
             try? FileManager.default.removeItem(at: shortDir)
-            try? FileManager.default.removeItem(at: resumeDir)
         }
 
         let proxy = LocalStreamProxy(
-            rangeCache: ShortTermRangeCache(directory: shortDir),
-            resumeCache: ResumeByteCache(directory: resumeDir)
+            rangeCache: ShortTermRangeCache(directory: shortDir)
         )
         defer { proxy.abortActiveUpstreams() }
 
@@ -472,10 +447,8 @@ final class LocalStreamProxyTests: XCTestCase {
 
     func testS3ParallelPrewarmAndInFlightHeadHandoffNoZeroZeroProbe() async throws {
         let shortDir = makeTempDir("proxy_s3_short")
-        let resumeDir = makeTempDir("proxy_s3_resume")
         defer {
             try? FileManager.default.removeItem(at: shortDir)
-            try? FileManager.default.removeItem(at: resumeDir)
         }
 
         let fullPayload = Data((0..<4096).map { UInt8(($0 * 7) & 0xFF) })
@@ -483,12 +456,11 @@ final class LocalStreamProxyTests: XCTestCase {
         defer { upstream.stop() }
 
         let proxy = LocalStreamProxy(
-            rangeCache: ShortTermRangeCache(directory: shortDir),
-            resumeCache: ResumeByteCache(directory: resumeDir)
+            rangeCache: ShortTermRangeCache(directory: shortDir)
         )
         defer { proxy.abortActiveUpstreams() }
 
-        proxy.prewarmHeadAndTail(
+        proxy.prewarmHead(
             itemId: "s3_handoff_item",
             streamURL: upstream.url,
             headers: [:],

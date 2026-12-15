@@ -570,9 +570,7 @@ final class MpvPlayerController: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
         LocalStreamProxy.shared.abortActiveUpstreams(clearSessions: true)
         PlaybackPrewarmer.shared.cancelDetailPrewarm(itemId: itemId)
-        ResumeByteCache.shared.cancelPrewarm()
         ShortTermRangeCache.shared.pruneExpired()
-        ResumeByteCache.shared.enforceCaps()
         Self.clearMpvDiskCacheDirAsync()
         let capturedItemIdForDiag = itemId
         Task.detached(priority: .utility) {
