@@ -126,7 +126,9 @@ final class LocalStreamProxy: @unchecked Sendable {
 
         let task = Task<UInt16, Never> { [weak self] in
             guard let self else { return 0 }
-            let params = NWParameters.tcp
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            let params = NWParameters(tls: nil, tcp: tcpOptions)
             params.allowLocalEndpointReuse = true
             params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
 
@@ -1524,21 +1526,13 @@ final class LocalStreamProxy: @unchecked Sendable {
         lastModified: String?,
         on conn: NWConnection
     ) async -> Int64 {
-        var totalSent: Int64 = 0
         do {
-            while let chunk = try await relay.nextChunk() {
-                if chunk.isEmpty { continue }
-                let ok = await sendChunk(chunk, on: conn)
-                if !ok {
-                    relay.cancelActiveTask()
-                    return totalSent
-                }
-                totalSent += Int64(chunk.count)
-            }
+            let result = try await relay.pipe(to: conn)
+            return result.sentBytes
         } catch {
             // 上游异常或取消时直接结束转发
+            return 0
         }
-        return totalSent
     }
 
     private func streamFromUpstream(
@@ -1716,24 +1710,16 @@ final class LocalStreamProxy: @unchecked Sendable {
                     }
                 }
 
-                // 零盘写透传热循环：直接把合并后的大块 Data 流式转发给 mpv（恢复 197b646 丝滑配置，不在热循环 sleep 憋死背压）
-                var sentBytes: Int64 = 0
-                var firstByteMs = -1
-
-                forChunkLoop: while let chunk = try await relay.nextChunk() {
-                    if chunk.isEmpty { continue }
-                    let ok = await sendChunk(chunk, on: conn)
-                    if !ok {
-                        relay.cancelActiveTask()
-                        emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=upstream upStatus=\(http.statusCode) sentBytes=\(sentBytes) firstByteMs=\(firstByteMs) queuedMs=\(queuedMs) suspendedTasks=\(suspendedSnap)")
-                        closeConnection(conn)
-                        return
-                    }
-                    if firstByteMs < 0 {
-                        firstByteMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - reqStartTime) * 1000.0).rounded()))
-                        recordFirstByteSuccess(session: session, reqStart: reqStart, isNewUpstream: true)
-                    }
-                    sentBytes += Int64(chunk.count)
+                // 零盘写流水线透传热循环：直接由 UpstreamChunkRelay 批量合并并多批次在途写入 NWConnection，消除每 16KB 一次的 async/await 停等
+                let pipeResult = try await relay.pipe(to: conn) { [weak self] in
+                    self?.recordFirstByteSuccess(session: session, reqStart: reqStart, isNewUpstream: true)
+                }
+                let sentBytes = pipeResult.sentBytes
+                let firstByteMs: Int
+                if let fbUptime = pipeResult.firstByteUptime {
+                    firstByteMs = max(0, Int(((fbUptime - reqStartTime) * 1000.0).rounded()))
+                } else {
+                    firstByteMs = -1
                 }
 
                 emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=upstream upStatus=\(http.statusCode) sentBytes=\(sentBytes) firstByteMs=\(firstByteMs) queuedMs=\(queuedMs) suspendedTasks=\(suspendedSnap)")
@@ -1804,19 +1790,37 @@ final class LocalStreamProxy: @unchecked Sendable {
     }
 }
 
-/// R1：带硬背压的独立 URLSessionDataDelegate 流式转发器（每条流独立 URLSession，避免共享 HTTP/2 连接上 dataTask.suspend() 造成队头阻塞卡死）。
+/// R1：带硬背压的独立 URLSessionDataDelegate 流水线转发器（每条流独立 URLSession，避免共享 HTTP/2 连接上 dataTask.suspend() 造成队头阻塞卡死；直接多批次流水线写入 NWConnection，消除每 16KB 一次的 async/await 停等）。
 private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private static let highWaterBytes = 6 * 1024 * 1024
-    private static let lowWaterBytes = 2 * 1024 * 1024
+    struct PipeResult {
+        let sentBytes: Int64
+        let firstByteUptime: TimeInterval?
+    }
+
+    private static let highWaterBytes = 12 * 1024 * 1024
+    private static let lowWaterBytes = 4 * 1024 * 1024
     private static let maxCoalesceBytes = 512 * 1024
+    private static let maxInFlightSends = 4
+    private static let maxInFlightBytes = 2 * 1024 * 1024
+    private static let bytesReportBatchThreshold: Int64 = 1 * 1024 * 1024
 
     private let lock = NSLock()
     private let onBytesRead: (@Sendable (Int64) -> Void)?
     private var responseContinuation: CheckedContinuation<(HTTPURLResponse, URLSessionDataTask), Error>?
-    private var waitingConsumer: CheckedContinuation<Data?, Error>?
+    private var pipeConn: NWConnection?
+    private var pipeCompletion: CheckedContinuation<PipeResult, Error>?
+    private var pipeOnFirstByte: (@Sendable () -> Void)?
     private var bufferQueue: [Data] = []
     private var queueHead: Int = 0
     private var bufferedBytes: Int = 0
+    private var inFlightSends: Int = 0
+    private var inFlightBytes: Int = 0
+    private var totalSentBytes: Int64 = 0
+    private var firstByteUptime: TimeInterval? = nil
+    private var didNotifyFirstByte: Bool = false
+    private var writeFailed: Bool = false
+    private var isDraining: Bool = false
+    private var pendingReportedBytes: Int64 = 0
     private var isSuspended: Bool = false
     private var suspendTimeoutItem: DispatchWorkItem? = nil
     private var completed: Bool = false
@@ -1859,10 +1863,14 @@ private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unche
         delegateSession = nil
         let respCont = responseContinuation
         responseContinuation = nil
-        let consumer = waitingConsumer
-        waitingConsumer = nil
+        let finishPipe = finishPipeLocked()
+        let flushedBytes = pendingReportedBytes
+        pendingReportedBytes = 0
         lock.unlock()
 
+        if flushedBytes > 0 {
+            onBytesRead?(flushedBytes)
+        }
         timeoutItem?.cancel()
         if wasSuspended {
             t?.resume()
@@ -1870,7 +1878,7 @@ private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unche
         t?.cancel()
         s?.invalidateAndCancel()
         respCont?.resume(throwing: URLError(.cancelled))
-        consumer?.resume(returning: nil)
+        finishPipe?()
     }
 
     func start(
@@ -1904,77 +1912,208 @@ private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unche
         }
     }
 
-    func nextChunk() async throws -> Data? {
+    /// 将上游数据直接通过多批次流水线写入 NWConnection，直到上游 EOF、客户端断连或取消。
+    func pipe(to conn: NWConnection, onFirstByte: (@Sendable () -> Void)? = nil) async throws -> PipeResult {
         return try await withCheckedThrowingContinuation { cont in
             lock.lock()
-            if queueHead < bufferQueue.count {
-                // O(1) 队列出队 + 最多合并 512KB 大块，减少 10-30x Swift async 与 NWConnection.send 往返开销
-                let first = bufferQueue[queueHead]
-                queueHead += 1
-                var drainedBytes = first.count
-                var result: Data
-                if queueHead < bufferQueue.count && drainedBytes < Self.maxCoalesceBytes {
-                    var extraCount = 0
-                    var scan = queueHead
-                    var targetTotal = drainedBytes
-                    while scan < bufferQueue.count && (targetTotal + bufferQueue[scan].count) <= Self.maxCoalesceBytes {
-                        targetTotal += bufferQueue[scan].count
-                        extraCount += 1
-                        scan += 1
-                    }
-                    if extraCount > 0 {
-                        result = Data(capacity: targetTotal)
-                        result.append(first)
-                        for _ in 0..<extraCount {
-                            result.append(bufferQueue[queueHead])
-                            queueHead += 1
-                        }
-                        drainedBytes = targetTotal
-                    } else {
-                        result = first
-                    }
-                } else {
-                    result = first
-                }
-                if queueHead >= bufferQueue.count {
-                    bufferQueue.removeAll(keepingCapacity: true)
-                    queueHead = 0
-                } else if queueHead >= 64 {
-                    bufferQueue.removeFirst(queueHead)
-                    queueHead = 0
-                }
-                bufferedBytes = max(0, bufferedBytes - drainedBytes)
-                var taskToResume: URLSessionDataTask? = nil
-                var timeoutToCancel: DispatchWorkItem? = nil
-                if isSuspended && bufferedBytes <= Self.lowWaterBytes && !cancelled && !completed {
-                    isSuspended = false
-                    taskToResume = task
-                    timeoutToCancel = suspendTimeoutItem
-                    suspendTimeoutItem = nil
-                }
+            if cancelled || writeFailed {
+                let res = PipeResult(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime)
                 lock.unlock()
-                timeoutToCancel?.cancel()
-                taskToResume?.resume()
-                cont.resume(returning: result)
+                cont.resume(returning: res)
                 return
             }
-            if cancelled {
-                lock.unlock()
-                cont.resume(returning: nil)
-                return
-            }
-            if completed {
+            if completed && queueHead >= bufferQueue.count && inFlightSends == 0 {
                 let err = completionError
+                let res = PipeResult(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime)
                 lock.unlock()
-                if let err {
+                if let err, res.sentBytes == 0 {
                     cont.resume(throwing: err)
                 } else {
-                    cont.resume(returning: nil)
+                    cont.resume(returning: res)
                 }
                 return
             }
-            waitingConsumer = cont
+            self.pipeConn = conn
+            self.pipeCompletion = cont
+            self.pipeOnFirstByte = onFirstByte
             lock.unlock()
+
+            drainPipe()
+        }
+    }
+
+    /// 必须在持有 `lock` 时调用；取出并合并最多 `maxCoalesceBytes` 数据块。
+    private func dequeueCoalescedLocked() -> Data {
+        let first = bufferQueue[queueHead]
+        queueHead += 1
+        var drainedBytes = first.count
+        var result: Data
+        if queueHead < bufferQueue.count && drainedBytes < Self.maxCoalesceBytes {
+            var extraCount = 0
+            var scan = queueHead
+            var targetTotal = drainedBytes
+            while scan < bufferQueue.count && (targetTotal + bufferQueue[scan].count) <= Self.maxCoalesceBytes {
+                targetTotal += bufferQueue[scan].count
+                extraCount += 1
+                scan += 1
+            }
+            if extraCount > 0 {
+                result = Data(capacity: targetTotal)
+                result.append(first)
+                for _ in 0..<extraCount {
+                    result.append(bufferQueue[queueHead])
+                    queueHead += 1
+                }
+                drainedBytes = targetTotal
+            } else {
+                result = first
+            }
+        } else {
+            result = first
+        }
+        if queueHead >= bufferQueue.count {
+            bufferQueue.removeAll(keepingCapacity: true)
+            queueHead = 0
+        } else if queueHead >= 64 {
+            bufferQueue.removeFirst(queueHead)
+            queueHead = 0
+        }
+        bufferedBytes = max(0, bufferedBytes - drainedBytes)
+        return result
+    }
+
+    /// 必须在持有 `lock` 时调用；水位回落到 lowWaterBytes 以下时恢复上游拉流。
+    private func checkResumeLocked() -> (URLSessionDataTask?, DispatchWorkItem?) {
+        let totalPending = bufferedBytes + inFlightBytes
+        if isSuspended && totalPending <= Self.lowWaterBytes && !cancelled && !completed {
+            isSuspended = false
+            let t = task
+            let timeout = suspendTimeoutItem
+            suspendTimeoutItem = nil
+            return (t, timeout)
+        }
+        return (nil, nil)
+    }
+
+    /// 必须在持有 `lock` 时调用；取出一次性 pipe 完成回调，保证 continuation 最多 resume 一次。
+    private func finishPipeLocked() -> (() -> Void)? {
+        guard let cont = pipeCompletion else { return nil }
+        pipeCompletion = nil
+        pipeConn = nil
+        pipeOnFirstByte = nil
+        let err = completionError
+        let res = PipeResult(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime)
+        let shouldThrow = (err != nil && !cancelled && !writeFailed && res.sentBytes == 0)
+        return {
+            if shouldThrow, let err {
+                cont.resume(throwing: err)
+            } else {
+                cont.resume(returning: res)
+            }
+        }
+    }
+
+    /// 单一 drainer 串行向 NWConnection 提交最多 `maxInFlightSends` / `maxInFlightBytes` 个并发写批次，100% 保序且零停等。
+    private func drainPipe() {
+        lock.lock()
+        if isDraining {
+            lock.unlock()
+            return
+        }
+        isDraining = true
+        while true {
+            guard let conn = pipeConn else {
+                isDraining = false
+                lock.unlock()
+                return
+            }
+            if cancelled || writeFailed {
+                let finish = finishPipeLocked()
+                isDraining = false
+                lock.unlock()
+                finish?()
+                return
+            }
+            if queueHead < bufferQueue.count && inFlightSends < Self.maxInFlightSends && inFlightBytes < Self.maxInFlightBytes {
+                let batch = dequeueCoalescedLocked()
+                let batchLen = batch.count
+                inFlightSends += 1
+                inFlightBytes += batchLen
+                let firstByteCb: (@Sendable () -> Void)?
+                if !didNotifyFirstByte {
+                    didNotifyFirstByte = true
+                    firstByteUptime = ProcessInfo.processInfo.systemUptime
+                    firstByteCb = pipeOnFirstByte
+                    pipeOnFirstByte = nil
+                } else {
+                    firstByteCb = nil
+                }
+                let (taskToResume, timeoutToCancel) = checkResumeLocked()
+                lock.unlock()
+
+                timeoutToCancel?.cancel()
+                taskToResume?.resume()
+                firstByteCb?()
+
+                conn.send(content: batch, completion: .contentProcessed { [weak self] err in
+                    guard let self else { return }
+                    var taskToCancel: URLSessionDataTask? = nil
+                    var sessionToInvalidate: URLSession? = nil
+                    var wasSuspended = false
+                    var taskToResumeAfterSend: URLSessionDataTask? = nil
+                    var timeoutToCancelAfterSend: DispatchWorkItem? = nil
+
+                    self.lock.lock()
+                    self.inFlightSends = max(0, self.inFlightSends - 1)
+                    self.inFlightBytes = max(0, self.inFlightBytes - batchLen)
+                    if err != nil {
+                        self.writeFailed = true
+                        if !self.cancelled {
+                            self.cancelled = true
+                            self.completed = true
+                            self.bufferQueue.removeAll()
+                            self.queueHead = 0
+                            self.bufferedBytes = 0
+                            wasSuspended = self.isSuspended
+                            self.isSuspended = false
+                            timeoutToCancelAfterSend = self.suspendTimeoutItem
+                            self.suspendTimeoutItem = nil
+                            taskToCancel = self.task
+                            self.task = nil
+                            sessionToInvalidate = self.delegateSession
+                            self.delegateSession = nil
+                        }
+                    } else {
+                        self.totalSentBytes += Int64(batchLen)
+                        let res = self.checkResumeLocked()
+                        taskToResumeAfterSend = res.0
+                        timeoutToCancelAfterSend = res.1
+                    }
+                    self.lock.unlock()
+
+                    timeoutToCancelAfterSend?.cancel()
+                    taskToResumeAfterSend?.resume()
+                    if wasSuspended {
+                        taskToCancel?.resume()
+                    }
+                    taskToCancel?.cancel()
+                    sessionToInvalidate?.invalidateAndCancel()
+                    self.drainPipe()
+                })
+
+                lock.lock()
+                continue
+            }
+            if completed && queueHead >= bufferQueue.count && inFlightSends == 0 {
+                let finish = finishPipeLocked()
+                isDraining = false
+                lock.unlock()
+                finish?()
+                return
+            }
+            isDraining = false
+            lock.unlock()
+            return
         }
     }
 
@@ -2009,7 +2148,11 @@ private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unche
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard !data.isEmpty else { return }
-        onBytesRead?(Int64(data.count))
+
+        var flushedBytes: Int64 = 0
+        var shouldSuspend = false
+        var newTimeoutItem: DispatchWorkItem? = nil
+        var shouldDrain = false
 
         lock.lock()
         if cancelled {
@@ -2017,17 +2160,16 @@ private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unche
             dataTask.cancel()
             return
         }
-        if let consumer = waitingConsumer {
-            waitingConsumer = nil
-            lock.unlock()
-            consumer.resume(returning: data)
-            return
+        pendingReportedBytes += Int64(data.count)
+        if pendingReportedBytes >= Self.bytesReportBatchThreshold {
+            flushedBytes = pendingReportedBytes
+            pendingReportedBytes = 0
         }
         bufferQueue.append(data)
         bufferedBytes += data.count
-        var shouldSuspend = false
-        var newTimeoutItem: DispatchWorkItem? = nil
-        if bufferedBytes >= Self.highWaterBytes && !isSuspended {
+        shouldDrain = (pipeConn != nil)
+        let totalPending = bufferedBytes + inFlightBytes
+        if totalPending >= Self.highWaterBytes && !isSuspended {
             isSuspended = true
             shouldSuspend = true
             let item = DispatchWorkItem { [weak self] in
@@ -2042,11 +2184,17 @@ private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unche
         }
         lock.unlock()
 
+        if flushedBytes > 0 {
+            onBytesRead?(flushedBytes)
+        }
         if shouldSuspend {
             dataTask.suspend()
             if let item = newTimeoutItem {
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 60.0, execute: item)
             }
+        }
+        if shouldDrain {
+            drainPipe()
         }
     }
 
@@ -2060,19 +2208,24 @@ private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unche
         }
         let respCont = responseContinuation
         responseContinuation = nil
-        let consumer = waitingConsumer
-        waitingConsumer = nil
         let isCanceled = cancelled
+        let flushedBytes = pendingReportedBytes
+        pendingReportedBytes = 0
+        let hasPipe = (pipeConn != nil)
         lock.unlock()
 
+        if flushedBytes > 0 {
+            onBytesRead?(flushedBytes)
+        }
         timeoutItem?.cancel()
 
         if let error, !isCanceled {
             respCont?.resume(throwing: error)
-            consumer?.resume(throwing: error)
         } else {
             respCont?.resume(throwing: isCanceled ? URLError(.cancelled) : URLError(.cannotParseResponse))
-            consumer?.resume(returning: nil)
+        }
+        if hasPipe {
+            drainPipe()
         }
         session.finishTasksAndInvalidate()
     }
