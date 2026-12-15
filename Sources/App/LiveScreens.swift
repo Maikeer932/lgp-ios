@@ -43,9 +43,10 @@ struct LiveHomeScreen: View {
             )
         }
 
+        let _ = env.sessionStore.categoryPrefsVersion
         let categoryRows: [HomeCategoryRowUi] = vm.views.map { view in
             let rawItems = vm.rowsByViewId[view.id] ?? []
-            let isLandscape = CardLayoutPolicy.shouldUseLandscape(rawItems)
+            let isLandscape = env.sessionStore.categoryLandscapeOverride(for: view.id) ?? CardLayoutPolicy.shouldUseLandscape(rawItems)
             let cards: [HomePosterCardUi] = rawItems.map { item in
                 let yearStr = item.productionYear.map(String.init) ?? ""
                 let ratingStr: String? = (item.communityRating ?? 0) > 0 ? String(format: "%.1f", item.communityRating!) : nil
@@ -151,7 +152,7 @@ struct LiveHomeScreen: View {
                     onLibraryClick: { lib in
                         let mode = CategoryListMode.fromCollectionType(lib.collectionType)
                         let sample = vm.rowsByViewId[lib.id] ?? []
-                        let isLand = CardLayoutPolicy.shouldUseLandscape(sample)
+                        let isLand = env.sessionStore.categoryLandscapeOverride(for: lib.id) ?? CardLayoutPolicy.shouldUseLandscape(sample)
                         env.navPath.append(.category(viewId: lib.id, title: lib.name, listMode: mode, initialLandscape: isLand))
                     },
                     onResumeClick: { card in
@@ -242,7 +243,7 @@ struct LiveAllLibrariesScreen: View {
             onLibraryClick: { lib in
                 let mode = CategoryListMode.fromCollectionType(lib.collectionType)
                 let sample = homeVM.rowsByViewId[lib.id] ?? []
-                let isLand = CardLayoutPolicy.shouldUseLandscape(sample)
+                let isLand = env.sessionStore.categoryLandscapeOverride(for: lib.id) ?? CardLayoutPolicy.shouldUseLandscape(sample)
                 env.navPath.append(.category(viewId: lib.id, title: lib.name, listMode: mode, initialLandscape: isLand))
             }
         )
@@ -384,9 +385,18 @@ struct LiveCategoryScreen: View {
             sortDescending: vm.sortDescending,
             isLoading: vm.isInitialLoading,
             onBack: { env.pop() },
-            onToggleLandscape: { isLandscape.toggle() },
+            onToggleLandscape: {
+                isLandscape.toggle()
+                env.sessionStore.setCategoryLandscapeOverride(isLandscape, for: vm.viewId)
+            },
             onSelectSort: { opt, desc in
-                Task { await vm.applySort(option: opt, descending: desc) }
+                env.sessionStore.setCategorySortPreference(option: opt, descending: desc, for: vm.viewId)
+                Task {
+                    await vm.applySort(option: opt, descending: desc)
+                    if !vm.items.isEmpty {
+                        env.homeViewModel.syncCategoryRowItems(viewId: vm.viewId, items: Array(vm.items.prefix(16)))
+                    }
+                }
             },
             onItemClick: { card in
                 if let item = vm.items.first(where: { $0.id == card.id }) {

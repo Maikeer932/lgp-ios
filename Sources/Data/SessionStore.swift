@@ -126,6 +126,7 @@ final class SessionStore: ObservableObject, @unchecked Sendable {
 
     @Published private(set) var servers: [ServerProfile] = []
     @Published private(set) var activeServer: ServerProfile? = nil
+    @Published private(set) var categoryPrefsVersion: Int = 0
 
     init(
         userDefaults: UserDefaults = .standard,
@@ -393,6 +394,44 @@ final class SessionStore: ObservableObject, @unchecked Sendable {
         var list = recentSearches.filter { $0.caseInsensitiveCompare(clean) != .orderedSame }
         list.insert(clean, at: 0)
         recentSearches = list
+    }
+
+    // MARK: - 分类横竖版与排序偏好（按 serverId + viewId 持久化，主页与列表页统一同步）
+
+    private func categoryPrefScopeKey(prefix: String, viewId: String) -> String {
+        let sid = activeServer?.id ?? ServerProfile.galleryServerId
+        return "\(prefix)_\(sid)_\(viewId)"
+    }
+
+    func categoryLandscapeOverride(for viewId: String) -> Bool? {
+        let key = categoryPrefScopeKey(prefix: "lg_cat_landscape", viewId: viewId)
+        guard defaults.object(forKey: key) != nil else { return nil }
+        return defaults.bool(forKey: key)
+    }
+
+    func setCategoryLandscapeOverride(_ isLandscape: Bool, for viewId: String) {
+        let key = categoryPrefScopeKey(prefix: "lg_cat_landscape", viewId: viewId)
+        defaults.set(isLandscape, forKey: key)
+        categoryPrefsVersion &+= 1
+    }
+
+    func categorySortPreference(for viewId: String) -> (option: CategorySortOption, descending: Bool)? {
+        let optKey = categoryPrefScopeKey(prefix: "lg_cat_sort_opt", viewId: viewId)
+        guard let raw = defaults.string(forKey: optKey),
+              let option = CategorySortOption(rawValue: raw) else {
+            return nil
+        }
+        let descKey = categoryPrefScopeKey(prefix: "lg_cat_sort_desc", viewId: viewId)
+        let desc = defaults.object(forKey: descKey) != nil ? defaults.bool(forKey: descKey) : option.defaultDescending
+        return (option, desc)
+    }
+
+    func setCategorySortPreference(option: CategorySortOption, descending: Bool, for viewId: String) {
+        let optKey = categoryPrefScopeKey(prefix: "lg_cat_sort_opt", viewId: viewId)
+        let descKey = categoryPrefScopeKey(prefix: "lg_cat_sort_desc", viewId: viewId)
+        defaults.set(option.rawValue, forKey: optKey)
+        defaults.set(descending, forKey: descKey)
+        categoryPrefsVersion &+= 1
     }
 
     static func formatPlayerCacheMb(_ mb: Int) -> String {

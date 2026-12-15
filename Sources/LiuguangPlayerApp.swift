@@ -51,6 +51,11 @@ struct LiuguangPlayerApp: App {
             .onChange(of: scenePhase) { newPhase in
                 if newPhase == .active {
                     LocalStreamProxy.shared.ensureListeningOnForeground()
+                    if appEnv.enteredMainShell {
+                        Task {
+                            await appEnv.homeViewModel.probeForLibraryChangesIfNeeded()
+                        }
+                    }
                 }
             }
         }

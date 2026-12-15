@@ -620,6 +620,8 @@ final class HomeViewModel: ObservableObject {
 
     private var loadedServerId: String = ""
     private var inFlightEnsure: Bool = false
+    private var inFlightProbe: Bool = false
+    private var lastLibraryFingerprint: String = ""
     private var showcaseReserveItems: [EmbyItem] = []
     private var showcaseReserveBadges: [String: String] = [:]
     private var rejectedShowcaseIds: Set<String> = []
@@ -651,6 +653,7 @@ final class HomeViewModel: ObservableObject {
         errorMessage = nil
         hasLoadedOnce = false
         loadedServerId = ""
+        lastLibraryFingerprint = ""
     }
 
     func ensureLoaded() async {
@@ -679,10 +682,15 @@ final class HomeViewModel: ObservableObject {
             self.movieCount = cached.movieCount
             self.seriesCount = cached.seriesCount
             self.totalLibraryCount = cached.movieCount + cached.seriesCount
+            self.lastLibraryFingerprint = cached.libraryFingerprint
             let lastSuccess = cacheStore.lastRefreshSuccessMs(userId: active.userId, serverId: active.id)
             if !HomeRefreshPolicy.shouldAutoRefresh(hasInMemoryData: !cached.views.isEmpty, lastRefreshSuccessMs: lastSuccess) {
                 hasLoadedOnce = true
                 isInitialLoading = false
+                // 命中 30 分钟本地缓存时，后台按 5 分钟节流轻量探测是否有新影片入库，有变化自动静默刷新
+                Task { [weak self] in
+                    await self?.probeForLibraryChangesIfNeeded()
+                }
                 return
             }
         }
@@ -711,11 +719,17 @@ final class HomeViewModel: ObservableObject {
             for (k, v) in visible.rows {
                 self.rowsByViewId[k] = v
             }
+            await applyCustomSortPreferencesForLoadedRows(userId: active.userId)
             self.movieCount = counts.movieCount
             self.seriesCount = counts.seriesCount
             self.totalLibraryCount = counts.movieCount + counts.seriesCount
             hasLoadedOnce = true
             isInitialLoading = false
+
+            let snap = await apiClient.probeLibrarySnapshot(userId: active.userId)
+            let fp = Self.makeFingerprint(snap)
+            self.lastLibraryFingerprint = fp
+            cacheStore.markProbeNow(serverId: active.id)
 
             let cacheData = HomeCacheData(
                 userId: active.userId,
@@ -726,7 +740,8 @@ final class HomeViewModel: ObservableObject {
                 showcaseItems: self.showcaseItems,
                 showcaseBadges: self.showcaseBadges,
                 movieCount: counts.movieCount,
-                seriesCount: counts.seriesCount
+                seriesCount: counts.seriesCount,
+                libraryFingerprint: fp
             )
             cacheStore.save(cacheData, markRefreshSuccess: true)
         } catch {
@@ -764,10 +779,23 @@ final class HomeViewModel: ObservableObject {
             for (k, v) in visible.rows {
                 self.rowsByViewId[k] = v
             }
+            // 同步刷新其余已展开的栏目行（避免新入库或排序变动后下方已展开行仍是旧数据）
+            let initialIds = Set(visible.rows.keys)
+            for view in visible.views where !initialIds.contains(view.id) && self.rowsByViewId[view.id] != nil {
+                if let fresh = try? await fetchHomeRowRespectingSort(userId: active.userId, view: view) {
+                    self.rowsByViewId[view.id] = fresh
+                }
+            }
+            await applyCustomSortPreferencesForLoadedRows(userId: active.userId)
             self.movieCount = counts.movieCount
             self.seriesCount = counts.seriesCount
             self.totalLibraryCount = counts.movieCount + counts.seriesCount
             hasLoadedOnce = true
+
+            let snap = await apiClient.probeLibrarySnapshot(userId: active.userId)
+            let fp = Self.makeFingerprint(snap)
+            self.lastLibraryFingerprint = fp
+            cacheStore.markProbeNow(serverId: active.id)
 
             let cacheData = HomeCacheData(
                 userId: active.userId,
@@ -778,7 +806,8 @@ final class HomeViewModel: ObservableObject {
                 showcaseItems: self.showcaseItems,
                 showcaseBadges: self.showcaseBadges,
                 movieCount: counts.movieCount,
-                seriesCount: counts.seriesCount
+                seriesCount: counts.seriesCount,
+                libraryFingerprint: fp
             )
             cacheStore.save(cacheData, markRefreshSuccess: true)
         } catch {
@@ -909,6 +938,71 @@ final class HomeViewModel: ObservableObject {
         }
     }
 
+    private static func makeFingerprint(_ snap: LibraryProbeSnapshot) -> String {
+        "\(snap.movieCount)|\(snap.seriesCount)|\(snap.episodeCount)|\(snap.latestItemId)"
+    }
+
+    private func fetchHomeRowRespectingSort(userId: String, view: EmbyItem) async throws -> [EmbyItem] {
+        if let pref = sessionStore.categorySortPreference(for: view.id),
+           !(pref.option == .dateCreated && pref.descending) {
+            let mode = CategoryListMode.fromCollectionType(view.collectionType)
+            let resp = try await apiClient.getCategoryItems(
+                userId: userId,
+                parentId: view.id,
+                startIndex: 0,
+                limit: 16,
+                listMode: mode,
+                sortBy: pref.option.sortBy,
+                sortOrder: pref.descending ? "Descending" : "Ascending"
+            )
+            return resp.items
+        }
+        return try await homeLoader.loadCategoryRow(userId: userId, view: view, limit: 16)
+    }
+
+    private func applyCustomSortPreferencesForLoadedRows(userId: String) async {
+        for view in views where rowsByViewId[view.id] != nil {
+            if let pref = sessionStore.categorySortPreference(for: view.id),
+               !(pref.option == .dateCreated && pref.descending) {
+                if let sorted = try? await fetchHomeRowRespectingSort(userId: userId, view: view) {
+                    rowsByViewId[view.id] = sorted
+                }
+            }
+        }
+    }
+
+    /// 列表页切换排序方式后，立即把新排序的前 16 项同步回首页对应栏目并写入缓存。
+    func syncCategoryRowItems(viewId: String, items: [EmbyItem]) {
+        guard !viewId.isEmpty else { return }
+        rowsByViewId[viewId] = items
+        if let active = sessionStore.activeServer,
+           var cached = cacheStore.getMemoryCache(userId: active.userId, serverId: active.id) {
+            cached.latestByViewId[viewId] = items
+            cacheStore.save(cached, markRefreshSuccess: false)
+        }
+    }
+
+    /// 轻量探测片库是否有新影片入库（按 5 分钟节流），有变化时自动静默刷新首页。
+    func probeForLibraryChangesIfNeeded() async {
+        guard hasLoadedOnce, !isRefreshing, !inFlightEnsure, !inFlightProbe else { return }
+        guard let active = sessionStore.activeServer, active.hasValidSession else { return }
+        let lastProbe = cacheStore.lastProbeMs(serverId: active.id)
+        guard HomeRefreshPolicy.shouldProbeForChanges(lastProbeMs: lastProbe) else { return }
+
+        inFlightProbe = true
+        defer { inFlightProbe = false }
+
+        cacheStore.markProbeNow(serverId: active.id)
+        let snap = await apiClient.probeLibrarySnapshot(userId: active.userId)
+        guard snap.movieCount > 0 || snap.seriesCount > 0 || !snap.latestItemId.isEmpty else { return }
+        let nextFp = Self.makeFingerprint(snap)
+        if !lastLibraryFingerprint.isEmpty && nextFp != lastLibraryFingerprint {
+            await refresh()
+        } else if lastLibraryFingerprint.isEmpty {
+            lastLibraryFingerprint = nextFp
+        }
+    }
+
     func loadCategoryRowIfNeeded(view: EmbyItem) async {
         guard let active = sessionStore.activeServer, active.hasValidSession else { return }
         if rowsByViewId[view.id] != nil || loadingRowIds.contains(view.id) { return }
@@ -916,11 +1010,7 @@ final class HomeViewModel: ObservableObject {
         defer { loadingRowIds.remove(view.id) }
 
         do {
-            let items = try await homeLoader.loadCategoryRow(
-                userId: active.userId,
-                view: view,
-                limit: 16
-            )
+            let items = try await fetchHomeRowRespectingSort(userId: active.userId, view: view)
             rowsByViewId[view.id] = items
             if var cached = cacheStore.getMemoryCache(userId: active.userId, serverId: active.id) {
                 cached.latestByViewId[view.id] = items
@@ -971,6 +1061,10 @@ final class CategoryViewModel: ObservableObject {
         self.sessionStore = sessionStore
         self.viewId = viewId
         self.listMode = listMode
+        if let saved = sessionStore.categorySortPreference(for: viewId) {
+            self.sortOption = saved.option
+            self.sortDescending = saved.descending
+        }
     }
 
     func ensureLoaded() async {
