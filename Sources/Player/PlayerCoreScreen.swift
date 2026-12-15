@@ -26,6 +26,7 @@ struct PlayerCoreScreen: View {
     @State private var doubleTapToastTask: Task<Void, Never>? = nil
     @State private var aspectToastText: String? = nil
     @State private var aspectToastTask: Task<Void, Never>? = nil
+    @State private var overlayAutoHideTask: Task<Void, Never>? = nil
     @State private var initialScreenBrightness: CGFloat? = nil
 
     init(
@@ -85,6 +86,11 @@ struct PlayerCoreScreen: View {
                     withAnimation(LgMotion.fadeFast) {
                         showOverlay.toggle()
                     }
+                    if showOverlay {
+                        scheduleOverlayAutoHide()
+                    } else {
+                        overlayAutoHideTask?.cancel()
+                    }
                 },
                 onToggleUnlockButton: {
                     withAnimation(LgMotion.fadeFast) {
@@ -119,17 +125,14 @@ struct PlayerCoreScreen: View {
                 },
                 onLevelHud: { text in
                     levelHudText = text
-                }
-            )
-            .ignoresSafeArea()
-            .overlay {
-                ThreeFingerTapOverlay {
+                },
+                onThreeFingerTap: {
                     withAnimation(LgMotion.fadeFast) {
                         showDiagOverlay.toggle()
                     }
                 }
-                .ignoresSafeArea()
-            }
+            )
+            .ignoresSafeArea()
 
             // R2：长按倍速顶部胶囊标记（居中）
             if let badge = longPressSpeedBadge {
@@ -258,9 +261,9 @@ struct PlayerCoreScreen: View {
             }
 
             if showOverlay && !isScreenLocked {
-                LgGlassContainer(spacing: 12) {
-                    VStack {
-                        // 顶栏
+                VStack {
+                    // 顶栏（独立玻璃容器，避免 iOS 26 GlassEffectContainer 覆盖全屏拦截中央手势）
+                    LgGlassContainer(spacing: 12) {
                         HStack(spacing: 12) {
                         LgLiquidGlassIconButton(
                             systemName: "chevron.left",
@@ -319,16 +322,19 @@ struct PlayerCoreScreen: View {
                         ) {
                             let next = controller.cycleAspectMode()
                             showAspectToast("画面比例：\(next.label)")
+                            scheduleOverlayAutoHide()
                         }
                         .accessibilityIdentifier("player_aspect_button")
+                        }
                     }
                     .padding(.horizontal, 20)
                     .padding(.top, 16)
 
-                    Spacer()
+                    Spacer(minLength: 0)
 
-                    // 底栏：播放/暂停 + 进度条 + 时间
-                    HStack(spacing: 12) {
+                    // 底栏：播放/暂停 + 进度条 + 时间（独立玻璃容器）
+                    LgGlassContainer(spacing: 12) {
+                        HStack(spacing: 12) {
                         LgLiquidGlassIconButton(
                             systemName: controller.isPaused ? "play.fill" : "pause.fill",
                             size: 40,
@@ -338,6 +344,7 @@ struct PlayerCoreScreen: View {
                             useMaterial: false
                         ) {
                             controller.togglePlayPause()
+                            scheduleOverlayAutoHide()
                         }
 
                         Text(TimeTicks.formatSeconds(Int64(draggingProgress ?? controller.positionSeconds)))
@@ -355,10 +362,12 @@ struct PlayerCoreScreen: View {
                             duration: max(controller.durationSeconds, 1),
                             onChanged: { newVal in
                                 draggingProgress = newVal
+                                overlayAutoHideTask?.cancel()
                             },
                             onEnded: { target in
                                 draggingProgress = nil
                                 controller.seek(toSeconds: target)
+                                scheduleOverlayAutoHide()
                             }
                         )
                         .accessibilityIdentifier("player_seek_slider")
@@ -378,13 +387,14 @@ struct PlayerCoreScreen: View {
                             ) {
                                 isPortraitMode.toggle()
                                 onToggleOrientation?(isPortraitMode)
+                                scheduleOverlayAutoHide()
                             }
                             .accessibilityIdentifier("player_orientation_button")
+                        }
                         }
                     }
                     .padding(.horizontal, 20)
                     .padding(.bottom, 20)
-                    }
                 }
                 .transition(.opacity)
             }
@@ -544,6 +554,7 @@ struct PlayerCoreScreen: View {
             if initialScreenBrightness == nil {
                 initialScreenBrightness = UIScreen.main.brightness
             }
+            scheduleOverlayAutoHide()
         }
         .onChange(of: showDiagOverlay) { visible in
             controller.isDiagOverlayVisible = visible
@@ -555,7 +566,23 @@ struct PlayerCoreScreen: View {
             restoreInitialBrightnessIfNeeded()
             doubleTapToastTask?.cancel()
             aspectToastTask?.cancel()
+            overlayAutoHideTask?.cancel()
             controller.shutdown()
+        }
+    }
+
+    private func scheduleOverlayAutoHide() {
+        overlayAutoHideTask?.cancel()
+        overlayAutoHideTask = Task {
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if showOverlay && !isScreenLocked && !showTrackSheet && draggingProgress == nil && !controller.isPaused {
+                    withAnimation(LgMotion.fadeFast) {
+                        showOverlay = false
+                    }
+                }
+            }
         }
     }
 
@@ -600,6 +627,7 @@ struct PlayerCoreScreen: View {
         restoreInitialBrightnessIfNeeded()
         doubleTapToastTask?.cancel()
         aspectToastTask?.cancel()
+        overlayAutoHideTask?.cancel()
         controller.shutdown()
         onBack(lastPos)
     }
@@ -622,46 +650,6 @@ struct PlayerCoreScreen: View {
         }
         let kb = Double(bytesPerSec) / 1024.0
         return String(format: "%.0f KB/s", kb)
-    }
-}
-
-/// 三指单击手势透传层（用于播放页切换诊断浮层，不拦截单指点击与双指手势）。
-private struct ThreeFingerTapOverlay: UIViewRepresentable {
-    let onThreeFingerTap: () -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onThreeFingerTap: onThreeFingerTap)
-    }
-
-    func makeUIView(context: Context) -> PassThroughView {
-        let view = PassThroughView()
-        view.backgroundColor = .clear
-        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap))
-        tap.numberOfTouchesRequired = 3
-        tap.cancelsTouchesInView = false
-        view.addGestureRecognizer(tap)
-        return view
-    }
-
-    func updateUIView(_ uiView: PassThroughView, context: Context) {
-        context.coordinator.onThreeFingerTap = onThreeFingerTap
-    }
-
-    final class PassThroughView: UIView {
-        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-            let count = event?.allTouches?.count ?? 0
-            return count >= 3 ? self : nil
-        }
-    }
-
-    final class Coordinator: NSObject {
-        var onThreeFingerTap: () -> Void
-        init(onThreeFingerTap: @escaping () -> Void) {
-            self.onThreeFingerTap = onThreeFingerTap
-        }
-        @objc func handleTap() {
-            onThreeFingerTap()
-        }
     }
 }
 
