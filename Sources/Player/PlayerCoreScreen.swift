@@ -378,7 +378,6 @@ struct PlayerCoreScreen: View {
                             ) {
                                 isPortraitMode.toggle()
                                 onToggleOrientation?(isPortraitMode)
-                                showAspectToast(isPortraitMode ? "竖屏播放" : "横屏播放")
                             }
                             .accessibilityIdentifier("player_orientation_button")
                         }
