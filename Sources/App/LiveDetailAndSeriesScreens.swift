@@ -11,6 +11,7 @@ struct LiveDetailScreen: View {
     @State private var photoViewerIndex: Int? = nil
     @State private var pushTransitionSettled: Bool = false
     @State private var didLogBodyBuild: Bool = false
+    @State private var suppressPrewarmAfterDismiss: Bool = false
 
     var body: some View {
         let bodyBuildStart = ProcessInfo.processInfo.systemUptime
@@ -255,16 +256,20 @@ struct LiveDetailScreen: View {
         }
         .onAppear {
             LgOrientationManager.ensurePortraitIfNeeded(source: "detail_appear")
-            // 0ms 兜底抢跑预热（若 navigateToItem 已启动则内部直接幂等跳过，不等 320ms 动画与详情接口）
-            let rTicks = vm.localResumeTicksOverride ?? vm.item?.userData?.playbackPositionTicks ?? vm.preview?.playbackPositionTicks ?? 0
-            let totalTicks = vm.item?.runTimeTicks ?? vm.preview?.runTimeTicks ?? 0
-            PlaybackPrewarmer.shared.prewarmDetail(
-                itemId: vm.itemId,
-                apiClient: env.apiClient,
-                sessionStore: env.sessionStore,
-                resumeTicks: rTicks,
-                runTimeTicks: totalTicks
-            )
+            if suppressPrewarmAfterDismiss {
+                suppressPrewarmAfterDismiss = false
+            } else if env.presentedPlayback == nil {
+                // 0ms 兜底抢跑预热（若 navigateToItem 已启动则内部直接幂等跳过，不等 320ms 动画与详情接口）
+                let rTicks = vm.localResumeTicksOverride ?? vm.item?.userData?.playbackPositionTicks ?? vm.preview?.playbackPositionTicks ?? 0
+                let totalTicks = vm.item?.runTimeTicks ?? vm.preview?.runTimeTicks ?? 0
+                PlaybackPrewarmer.shared.prewarmDetail(
+                    itemId: vm.itemId,
+                    apiClient: env.apiClient,
+                    sessionStore: env.sessionStore,
+                    resumeTicks: rTicks,
+                    runTimeTicks: totalTicks
+                )
+            }
             if !didLogBodyBuild {
                 didLogBodyBuild = true
                 let bodyBuildMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - bodyBuildStart) * 1000.0).rounded()))
@@ -277,7 +282,10 @@ struct LiveDetailScreen: View {
             E2ETraceBuffer.record("detail.appear(\(vm.itemId))")
         }
         .onChange(of: env.presentedPlayback == nil) { isDismissed in
-            if isDismissed {
+            if !isDismissed {
+                // 即将进入播放器：标记返回详情页后跳过一次 onAppear 重复预热
+                suppressPrewarmAfterDismiss = true
+            } else {
                 LgOrientationManager.ensurePortraitIfNeeded(source: "detail_after_dismiss")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                     LgOrientationManager.ensurePortraitIfNeeded(source: "detail_after_dismiss_150ms")

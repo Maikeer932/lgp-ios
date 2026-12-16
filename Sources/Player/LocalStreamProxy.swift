@@ -2313,6 +2313,8 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                 if isHttps {
                     let tlsOptions = NWProtocolTLS.Options()
                     sec_protocol_options_add_tls_application_protocol(tlsOptions.securityProtocolOptions, "http/1.1")
+                    sec_protocol_options_set_tls_resumption_enabled(tlsOptions.securityProtocolOptions, true)
+                    sec_protocol_options_set_tls_tickets_enabled(tlsOptions.securityProtocolOptions, true)
                     params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
                 } else {
                     params = NWParameters(tls: nil, tcp: tcpOptions)

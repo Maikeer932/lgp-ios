@@ -610,7 +610,7 @@ struct DetailScreenContent: View {
                 .padding(.horizontal, 16)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
+                LazyHStack(spacing: 12) {
                     ForEach(Array(stills.enumerated()), id: \.element.id) { idx, still in
                         ZStack {
                             Rectangle().fill(still.placeholderColor)
@@ -636,7 +636,7 @@ struct DetailScreenContent: View {
                 .padding(.horizontal, 16)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 10) {
+                LazyHStack(alignment: .top, spacing: 10) {
                     ForEach(similarItems) { sim in
                         VStack(alignment: .leading, spacing: 0) {
                             ZStack(alignment: .bottomTrailing) {

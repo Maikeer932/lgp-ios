@@ -157,6 +157,10 @@ final class PlaybackPrewarmer: @unchecked Sendable {
                         startTimeTicks: 0
                     )
                     if !resolved.isTranscoding, let streamURL = URL(string: resolved.url), !Task.isCancelled {
+                        // 延迟 1.6s 再拉 1.5MB 头部：快速划过详情页不浪费冷回源，
+                        // 同时让服务端 gallery_emby 的 6MB [head-prefetch] 先完成再命中缓存，避免两端撞车。
+                        try? await Task.sleep(nanoseconds: 1_600_000_000)
+                        guard !Task.isCancelled else { return info }
                         let headers = ["X-Emby-Authorization": authHeader]
                         let knownTotal = (source.size ?? 0) > 0 ? source.size : nil
                         let container = source.container ?? (source.path as NSString?)?.pathExtension
@@ -215,6 +219,11 @@ final class PlaybackPrewarmer: @unchecked Sendable {
         lock.lock()
         if let hit = cachedInfos.removeValue(forKey: cacheKey),
            Date().timeIntervalSince(hit.cachedAt) < 90.0 {
+            if activeDetailItemId == itemId {
+                activeDetailTask?.cancel()
+                activeDetailTask = nil
+                activeDetailItemId = nil
+            }
             lock.unlock()
             return hit.info
         }

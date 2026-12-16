@@ -138,6 +138,7 @@ final class MpvPlayerController: ObservableObject {
     private var usedSeekZeroReadahead: Bool = false
     private var isSeekingInFlight: Bool = false
     private var seekSettleTimeoutTask: Task<Void, Never>?
+    private var seekProgressReportTask: Task<Void, Never>?
     private var alreadyRetried403: Bool = false
     private var lastUpstreamStatusCode: Int? = nil
     private var lastMpvErrorCode: Int32 = 0
@@ -323,13 +324,23 @@ final class MpvPlayerController: ObservableObject {
             // 拖拽零预读冲刺：seek 瞬间先将预读压到 0，100% 带宽/CPU 优先解码目标关键帧，
             // 待 playback-restart 出帧后再恢复稳态预读，避免拖拽时边解边拉大段预读冲垮 Wi-Fi 并拖慢出帧。
             usedSeekZeroReadahead = true
-            setMpvStringAsync(handle: handle, name: "demuxer-readahead-secs", value: PlaybackReadaheadPolicy.resumeInitialReadaheadSecs)
-            executeMpvCommandAsync(handle: handle, args: ["seek", targetStr, "absolute+keyframes"])
-            // 先发 seek 指令再掐断同片旧上游拉流，防止 ffmpeg 在收到 seek 前误把旧连接断开当成网络错误重连旧偏移
-            if isUsingProxyForCurrentLoad && abs(clamped - prevPos) >= 15.0 {
-                LocalStreamProxy.shared.cancelSessionUpstreamsForSeek(itemId: itemId)
+            let shouldCancelOldUpstreams = isUsingProxyForCurrentLoad && abs(clamped - prevPos) >= 15.0
+            let currentItemId = itemId
+            // 严格在同串行队列内先下发 seek 指令，再掐断旧上游，防止主线程抢先断连导致 ffmpeg 误判网络错误重连旧偏移（status=0）
+            mpvCommandQueue.async {
+                Self.setStringAsyncOnQueue(handle: handle, name: "demuxer-readahead-secs", value: PlaybackReadaheadPolicy.resumeInitialReadaheadSecs)
+                Self.executeCommandAsyncOnQueue(handle: handle, args: ["seek", targetStr, "absolute+keyframes"])
+                if shouldCancelOldUpstreams {
+                    LocalStreamProxy.shared.cancelSessionUpstreamsForSeek(itemId: currentItemId)
+                }
             }
-            reportProgressIfAllowed(isEvent: true)
+            // 连续拖拽/点按快进 1.5s 防抖合并上报，避免每秒狂打 /Sessions/Playing/Progress
+            seekProgressReportTask?.cancel()
+            seekProgressReportTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled, let self, !self.isShuttingDown else { return }
+                self.reportProgressIfAllowed(isEvent: true)
+            }
         }
     }
 
@@ -596,6 +607,8 @@ final class MpvPlayerController: ObservableObject {
         transcodeSeekTask?.cancel()
         seekSettleTimeoutTask?.cancel()
         seekSettleTimeoutTask = nil
+        seekProgressReportTask?.cancel()
+        seekProgressReportTask = nil
         subtitleDownloadTask?.cancel()
         proxyFirstByteWatchdogTask?.cancel()
         proxyFirstByteWatchdogTask = nil
@@ -1396,6 +1409,8 @@ final class MpvPlayerController: ObservableObject {
         isSeekingInFlight = false
         seekSettleTimeoutTask?.cancel()
         seekSettleTimeoutTask = nil
+        seekProgressReportTask?.cancel()
+        seekProgressReportTask = nil
         isLoading = false
         isBuffering = false
 
