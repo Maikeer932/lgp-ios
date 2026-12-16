@@ -48,7 +48,7 @@ struct WatchPartyAvatarView: View {
             Text(initialText)
                 .font(.system(size: max(10, size * 0.44), weight: .semibold))
                 .foregroundColor(.white)
-            if let url = resolvedURL {
+            if let url = resolvedURL, !url.path.hasPrefix("/lgroom/avatar/") {
                 LgCachedImage(url: url, contentMode: .fill)
             }
         }
@@ -176,7 +176,7 @@ struct WatchPartyFloatingBubbles: View {
 
 struct WatchPartyChatPanel: View {
     let messages: [ChatDisplayMessage]
-    var onSend: (String) -> Void
+    var onSend: (String) -> Bool
     var onClose: () -> Void
 
     @State private var inputText: String = ""
@@ -184,8 +184,9 @@ struct WatchPartyChatPanel: View {
     private func submit() {
         let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        onSend(String(trimmed.prefix(WatchRoomProtocol.maxChatLength)))
-        inputText = ""
+        if onSend(String(trimmed.prefix(WatchRoomProtocol.maxChatLength))) {
+            inputText = ""
+        }
     }
 
     var body: some View {

@@ -142,8 +142,17 @@ final class WatchRoomClient: ObservableObject {
     func sendChat(_ text: String) -> Bool {
         let trimmed = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(WatchRoomProtocol.maxChatLength))
         guard !trimmed.isEmpty, let ws = wsTask, !closedManually else { return false }
+        let gen = connectionGen
         let payload = WatchRoomProtocol.encodeChat(text: trimmed)
-        ws.send(.string(payload)) { _ in }
+        ws.send(.string(payload)) { [weak self] err in
+            if err != nil {
+                Task { @MainActor [weak self] in
+                    guard let self, !self.closedManually, gen == self.connectionGen else { return }
+                    self.onEvent?(.serverError(code: "send_failed", message: "消息发送失败，正在重连..."))
+                    self.handleDisconnected(gen: gen, httpStatus: nil, bodyText: nil)
+                }
+            }
+        }
         return true
     }
 
@@ -220,7 +229,8 @@ final class WatchRoomClient: ObservableObject {
                 }
             }
             let cfg = URLSessionConfiguration.ephemeral
-            cfg.timeoutIntervalForRequest = 20
+            // WebSocket 长连接绝不能设短 request timeout（20s 会被系统直接掐断），对齐安卓 readTimeout=0
+            cfg.timeoutIntervalForRequest = 86_400
             cfg.timeoutIntervalForResource = 0
             cfg.waitsForConnectivity = false
             delegateProxy = proxy
@@ -299,6 +309,7 @@ final class WatchRoomClient: ObservableObject {
                         return false
                     }
                     ws.send(.string(WatchRoomProtocol.encodePing())) { _ in }
+                    ws.sendPing { _ in }
                     return true
                 }
                 if !stillActive { break }
@@ -308,6 +319,8 @@ final class WatchRoomClient: ObservableObject {
 
     private func handleDisconnected(gen: UInt64, httpStatus: Int?, bodyText: String?) {
         guard !closedManually, gen == connectionGen else { return }
+        // 立刻递增 connectionGen，防止 receive() 报错与 didCompleteWithError 双重触发重连
+        connectionGen &+= 1
         wsTask = nil
         pingTask?.cancel()
         pingTask = nil

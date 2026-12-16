@@ -533,14 +533,24 @@ struct PlayerCoreScreen: View {
                 .allowsHitTesting(false)
             }
 
-            // 一起看：右侧聊天抽屉
+            // 一起看：右侧聊天抽屉（左侧半透明遮罩拦截点击，避免穿透到手势层）
             if watchPartyActive && chatExpanded {
                 HStack(spacing: 0) {
-                    Spacer(minLength: 0)
+                    Color.black.opacity(0.01)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(LgMotion.fadeFast) {
+                                chatExpanded = false
+                            }
+                        }
                     WatchPartyChatPanel(
                         messages: chatMessages,
                         onSend: { text in
-                            _ = watchRoomClient.sendChat(text)
+                            let ok = watchRoomClient.sendChat(text)
+                            if !ok {
+                                showAspectToast("连接未就绪，请稍后重试")
+                            }
+                            return ok
                         },
                         onClose: {
                             withAnimation(LgMotion.fadeFast) {
