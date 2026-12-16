@@ -2307,7 +2307,7 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
 
                 let tcpOptions = NWProtocolTCP.Options()
                 tcpOptions.noDelay = true
-                tcpOptions.enableKeepAlive = true
+                tcpOptions.enableKeepalive = true
                 tcpOptions.connectionTimeout = 7
                 let params: NWParameters
                 if isHttps {
