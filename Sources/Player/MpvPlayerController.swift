@@ -312,8 +312,14 @@ final class MpvPlayerController: ObservableObject {
             seekSettleTimeoutTask?.cancel()
             seekSettleTimeoutTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, !self.isShuttingDown else { return }
                 self.isSeekingInFlight = false
+                // 兜底恢复稳态预读：避免 seek 期间短暂断网导致 playback-restart 延迟时长期卡在 readahead=0
+                if self.usedSeekZeroReadahead, let h = self.mpv {
+                    self.usedSeekZeroReadahead = false
+                    let steady = PlaybackReadaheadPolicy.steadyStateReadaheadSecs(maxCacheEnabled: self.sessionStore.isPlayerMaxCacheEnabled)
+                    self.setMpvStringAsync(handle: h, name: "demuxer-readahead-secs", value: steady)
+                }
             }
             // 若拖动跳出当前已缓存区间，立刻把缓冲条起点归到新位置，避免旧缓冲条残留误导
             if clamped < prevPos - 15.0 || clamped > max(bufferEndSeconds, prevPos + bufferAheadSeconds) {

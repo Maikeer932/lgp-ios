@@ -2273,212 +2273,264 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
         sendResponseHeaders: Bool,
         onFirstByte: @escaping @Sendable () -> Void
     ) async -> RunOutcome {
-        var authAttempt = 0
-        while authAttempt < 2 {
-            guard !isCancelled, isActive() else {
-                return RunOutcome(sentBytes: 0, firstByteUptime: nil, lastStatus: 0, fallbackURLSession: false, timedOut: false)
-            }
-            authAttempt += 1
+        var totalSentBytes: Int64 = 0
+        var firstByteUptime: TimeInterval? = nil
+        var headersAlreadySent = !sendResponseHeaders
+        var overallExpectedBytes: Int64? = nil
+        var lastGoodStatus: Int = 0
+        var resumeAttempt = 0
+        let maxResumeAttempts = 3
 
-            let baseURL: URL = {
-                lock.lock()
-                defer { lock.unlock() }
-                return currentUpstreamURL
-            }()
-            var targetURL = PlaybackPrewarmer.shared.redirectCache.get(key: baseURL.absoluteString)?.finalURL ?? baseURL
-            var redirectCount = 0
-
-            redirectLoop: while redirectCount <= 5 {
+        resumeLoop: while resumeAttempt <= maxResumeAttempts {
+            var authAttempt = 0
+            while authAttempt < 2 {
                 guard !isCancelled, isActive() else {
-                    return RunOutcome(sentBytes: 0, firstByteUptime: nil, lastStatus: 0, fallbackURLSession: false, timedOut: false)
+                    return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: lastGoodStatus, fallbackURLSession: false, timedOut: false)
                 }
-                guard let scheme = targetURL.scheme?.lowercased(),
-                      (scheme == "https" || scheme == "http"),
-                      let host = targetURL.host, !host.isEmpty else {
-                    return RunOutcome(sentBytes: 0, firstByteUptime: nil, lastStatus: 0, fallbackURLSession: true, timedOut: false)
-                }
+                authAttempt += 1
 
-                let isHttps = (scheme == "https")
-                let defaultPort = isHttps ? 443 : 80
-                let portVal = targetURL.port ?? defaultPort
-                guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: portVal)) else {
-                    return RunOutcome(sentBytes: 0, firstByteUptime: nil, lastStatus: 0, fallbackURLSession: true, timedOut: false)
+                let curStart = reqStart + totalSentBytes
+                let curHasRange = hasRangeHeader || (totalSentBytes > 0)
+                if let end = reqEnd, curStart > end {
+                    return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: lastGoodStatus, fallbackURLSession: false, timedOut: false)
                 }
 
-                let tcpOptions = NWProtocolTCP.Options()
-                tcpOptions.noDelay = true
-                tcpOptions.enableKeepalive = true
-                tcpOptions.connectionTimeout = 7
-                let params: NWParameters
-                if isHttps {
-                    let tlsOptions = NWProtocolTLS.Options()
-                    sec_protocol_options_add_tls_application_protocol(tlsOptions.securityProtocolOptions, "http/1.1")
-                    sec_protocol_options_set_tls_resumption_enabled(tlsOptions.securityProtocolOptions, true)
-                    sec_protocol_options_set_tls_tickets_enabled(tlsOptions.securityProtocolOptions, true)
-                    params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
-                } else {
-                    params = NWParameters(tls: nil, tcp: tcpOptions)
-                }
+                let baseURL: URL = {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return currentUpstreamURL
+                }()
+                var targetURL = PlaybackPrewarmer.shared.redirectCache.get(key: baseURL.absoluteString)?.finalURL ?? baseURL
+                var redirectCount = 0
 
-                let upstream = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
-                setCurrentUpstream(upstream)
-
-                let connected = await waitReady(conn: upstream, timeoutSec: 6.5)
-                if !connected {
-                    setCurrentUpstream(nil)
-                    if isCancelled || !isActive() {
-                        return RunOutcome(sentBytes: 0, firstByteUptime: nil, lastStatus: 0, fallbackURLSession: false, timedOut: false)
+                redirectLoop: while redirectCount <= 5 {
+                    guard !isCancelled, isActive() else {
+                        return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: lastGoodStatus, fallbackURLSession: false, timedOut: false)
                     }
-                    // 建连/TLS 失败（如手动 HTTP 代理环境或自签证书）无缝回退 URLSession 兜底
-                    return RunOutcome(sentBytes: 0, firstByteUptime: nil, lastStatus: 0, fallbackURLSession: true, timedOut: false)
-                }
-
-                // 构造原汁原味的 HTTP/1.1 GET 请求（严格保留 percent-encoding，绝不切小分片）
-                let comps = URLComponents(url: targetURL, resolvingAgainstBaseURL: true)
-                let rawPath = (comps?.percentEncodedPath.isEmpty == false) ? comps!.percentEncodedPath : "/"
-                let reqTarget: String
-                if let q = comps?.percentEncodedQuery, !q.isEmpty {
-                    reqTarget = "\(rawPath)?\(q)"
-                } else {
-                    reqTarget = rawPath
-                }
-                let hostHeader = (portVal == defaultPort) ? host : "\(host):\(portVal)"
-                var reqText = "GET \(reqTarget) HTTP/1.1\r\n"
-                reqText += "Host: \(hostHeader)\r\n"
-                reqText += "User-Agent: LiuguangPlayer/1.0\r\n"
-                reqText += "Accept: */*\r\n"
-                reqText += "Accept-Encoding: identity\r\n"
-                if hasRangeHeader {
-                    let rangeVal = reqEnd.map { "bytes=\(reqStart)-\($0)" } ?? "bytes=\(reqStart)-"
-                    reqText += "Range: \(rangeVal)\r\n"
-                }
-                let isSameHostAsBase = (baseURL.host?.lowercased() == host.lowercased())
-                for (k, v) in session.headers {
-                    let lk = k.lowercased()
-                    if lk == "host" || lk == "range" || lk == "accept-encoding" || lk == "connection" || lk == "user-agent" {
-                        continue
+                    guard let scheme = targetURL.scheme?.lowercased(),
+                          (scheme == "https" || scheme == "http"),
+                          let host = targetURL.host, !host.isEmpty else {
+                        return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: lastGoodStatus, fallbackURLSession: !headersAlreadySent, timedOut: false)
                     }
-                    if !isSameHostAsBase && (lk == "x-emby-authorization" || lk == "authorization") {
-                        continue
+
+                    let isHttps = (scheme == "https")
+                    let defaultPort = isHttps ? 443 : 80
+                    let portVal = targetURL.port ?? defaultPort
+                    guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: portVal)) else {
+                        return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: lastGoodStatus, fallbackURLSession: !headersAlreadySent, timedOut: false)
                     }
-                    reqText += "\(k): \(v)\r\n"
-                }
-                reqText += "Connection: close\r\n\r\n"
 
-                guard await sendData(Data(reqText.utf8), on: upstream) else {
-                    setCurrentUpstream(nil)
-                    return RunOutcome(sentBytes: 0, firstByteUptime: nil, lastStatus: 0, fallbackURLSession: true, timedOut: false)
-                }
-
-                guard let parsed = await readResponseHeaders(on: upstream, timeoutSec: 6.5) else {
-                    setCurrentUpstream(nil)
-                    if isCancelled || !isActive() {
-                        return RunOutcome(sentBytes: 0, firstByteUptime: nil, lastStatus: 0, fallbackURLSession: false, timedOut: false)
+                    let tcpOptions = NWProtocolTCP.Options()
+                    tcpOptions.noDelay = true
+                    tcpOptions.enableKeepalive = true
+                    tcpOptions.connectionTimeout = 7
+                    let params: NWParameters
+                    if isHttps {
+                        let tlsOptions = NWProtocolTLS.Options()
+                        sec_protocol_options_add_tls_application_protocol(tlsOptions.securityProtocolOptions, "http/1.1")
+                        sec_protocol_options_set_tls_resumption_enabled(tlsOptions.securityProtocolOptions, true)
+                        sec_protocol_options_set_tls_tickets_enabled(tlsOptions.securityProtocolOptions, true)
+                        params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
+                    } else {
+                        params = NWParameters(tls: nil, tcp: tcpOptions)
                     }
-                    return RunOutcome(sentBytes: 0, firstByteUptime: nil, lastStatus: 0, fallbackURLSession: true, timedOut: true)
-                }
 
-                let status = parsed.statusCode
-                // 301/302/303/307/308 跟跳
-                if [301, 302, 303, 307, 308].contains(status),
-                   let loc = parsed.headers["location"], !loc.isEmpty,
-                   let nextURL = URL(string: loc, relativeTo: targetURL)?.absoluteURL {
-                    setCurrentUpstream(nil)
-                    targetURL = nextURL
-                    redirectCount += 1
-                    continue redirectLoop
-                }
+                    let upstream = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+                    setCurrentUpstream(upstream)
 
-                // 401/403/410 清 302 缓存并换新 PlaybackInfo 重试
-                if [401, 403, 410].contains(status) {
-                    setCurrentUpstream(nil)
-                    PlaybackPrewarmer.shared.redirectCache.invalidate(key: baseURL.absoluteString)
-                    let shouldRefresh: Bool = {
-                        lock.lock()
-                        defer { lock.unlock() }
-                        if didRefreshAuth { return false }
-                        didRefreshAuth = true
-                        return true
-                    }()
-                    if shouldRefresh, let refresh = session.refreshCallback, let newURL = await refresh() {
-                        lock.lock()
-                        currentUpstreamURL = newURL
-                        lock.unlock()
-                        onSessionURLUpdated?(newURL)
-                        break redirectLoop
-                    }
-                    return RunOutcome(sentBytes: 0, firstByteUptime: nil, lastStatus: status, fallbackURLSession: false, timedOut: false)
-                }
-
-                // chunked 或非 2xx 回退 URLSession 兜底
-                if let te = parsed.headers["transfer-encoding"]?.lowercased(), te.contains("chunked") {
-                    setCurrentUpstream(nil)
-                    return RunOutcome(sentBytes: 0, firstByteUptime: nil, lastStatus: status, fallbackURLSession: true, timedOut: false)
-                }
-                guard (200...299).contains(status) else {
-                    setCurrentUpstream(nil)
-                    if status == 404 {
-                        PlaybackPrewarmer.shared.redirectCache.invalidate(key: baseURL.absoluteString)
-                    }
-                    return RunOutcome(sentBytes: 0, firstByteUptime: nil, lastStatus: status, fallbackURLSession: true, timedOut: false)
-                }
-                if !sendResponseHeaders && status != 206 {
-                    setCurrentUpstream(nil)
-                    return RunOutcome(sentBytes: 0, firstByteUptime: nil, lastStatus: status, fallbackURLSession: false, timedOut: false)
-                }
-
-                // 缓存 302 最终直链与元信息
-                let parsedTotal = Self.parseTotalLength(headers: parsed.headers, statusCode: status)
-                PlaybackPrewarmer.shared.redirectCache.put(
-                    key: baseURL.absoluteString,
-                    entry: PrewarmedRedirectEntry(
-                        finalURL: targetURL,
-                        totalLength: parsedTotal,
-                        etag: parsed.headers["etag"],
-                        lastModified: parsed.headers["last-modified"],
-                        cachedAt: Date()
-                    )
-                )
-
-                // 下发本地响应头（若尚未发送）
-                if sendResponseHeaders {
-                    let statusText = (status == 206) ? "206 Partial Content" : "200 OK"
-                    var outHeader = "HTTP/1.1 \(statusText)\r\nAccept-Ranges: bytes\r\n"
-                    let ct = parsed.headers["content-type"] ?? "application/octet-stream"
-                    outHeader += "Content-Type: \(ct)\r\n"
-                    if let cr = parsed.headers["content-range"] {
-                        outHeader += "Content-Range: \(cr)\r\n"
-                    }
-                    if let cl = parsed.headers["content-length"] {
-                        outHeader += "Content-Length: \(cl)\r\n"
-                    }
-                    outHeader += "Connection: close\r\n\r\n"
-                    guard await sendData(Data(outHeader.utf8), on: downstream) else {
+                    let connected = await waitReady(conn: upstream, timeoutSec: 6.5)
+                    if !connected {
                         setCurrentUpstream(nil)
-                        return RunOutcome(sentBytes: 0, firstByteUptime: nil, lastStatus: status, fallbackURLSession: false, timedOut: false)
+                        if isCancelled || !isActive() {
+                            return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: lastGoodStatus, fallbackURLSession: false, timedOut: false)
+                        }
+                        if headersAlreadySent && resumeAttempt < maxResumeAttempts {
+                            resumeAttempt += 1
+                            try? await Task.sleep(nanoseconds: 250_000_000)
+                            continue resumeLoop
+                        }
+                        // 建连/TLS 失败（如手动 HTTP 代理环境或自签证书）无缝回退 URLSession 兜底
+                        return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: lastGoodStatus, fallbackURLSession: !headersAlreadySent, timedOut: false)
                     }
-                }
 
-                let expectedBodyBytes: Int64? = parsed.headers["content-length"].flatMap { Int64($0) }
-                let (sent, fbUptime) = await pumpBody(
-                    upstream: upstream,
-                    downstream: downstream,
-                    initialChunk: parsed.leftoverBody,
-                    expectedBodyBytes: expectedBodyBytes,
-                    onFirstByte: onFirstByte
-                )
-                setCurrentUpstream(nil)
-                return RunOutcome(
-                    sentBytes: sent,
-                    firstByteUptime: fbUptime,
-                    lastStatus: status,
-                    fallbackURLSession: false,
-                    timedOut: false
-                )
+                    // 构造原汁原味的 HTTP/1.1 GET 请求（严格保留 percent-encoding，绝不切小分片）
+                    let comps = URLComponents(url: targetURL, resolvingAgainstBaseURL: true)
+                    let rawPath = (comps?.percentEncodedPath.isEmpty == false) ? comps!.percentEncodedPath : "/"
+                    let reqTarget: String
+                    if let q = comps?.percentEncodedQuery, !q.isEmpty {
+                        reqTarget = "\(rawPath)?\(q)"
+                    } else {
+                        reqTarget = rawPath
+                    }
+                    let hostHeader = (portVal == defaultPort) ? host : "\(host):\(portVal)"
+                    var reqText = "GET \(reqTarget) HTTP/1.1\r\n"
+                    reqText += "Host: \(hostHeader)\r\n"
+                    reqText += "User-Agent: LiuguangPlayer/1.0\r\n"
+                    reqText += "Accept: */*\r\n"
+                    reqText += "Accept-Encoding: identity\r\n"
+                    if curHasRange {
+                        let rangeVal = reqEnd.map { "bytes=\(curStart)-\($0)" } ?? "bytes=\(curStart)-"
+                        reqText += "Range: \(rangeVal)\r\n"
+                    }
+                    let isSameHostAsBase = (baseURL.host?.lowercased() == host.lowercased())
+                    for (k, v) in session.headers {
+                        let lk = k.lowercased()
+                        if lk == "host" || lk == "range" || lk == "accept-encoding" || lk == "connection" || lk == "user-agent" {
+                            continue
+                        }
+                        if !isSameHostAsBase && (lk == "x-emby-authorization" || lk == "authorization") {
+                            continue
+                        }
+                        reqText += "\(k): \(v)\r\n"
+                    }
+                    reqText += "Connection: close\r\n\r\n"
+
+                    guard await sendData(Data(reqText.utf8), on: upstream) else {
+                        setCurrentUpstream(nil)
+                        if headersAlreadySent && resumeAttempt < maxResumeAttempts && !isCancelled && isActive() {
+                            resumeAttempt += 1
+                            try? await Task.sleep(nanoseconds: 250_000_000)
+                            continue resumeLoop
+                        }
+                        return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: lastGoodStatus, fallbackURLSession: !headersAlreadySent, timedOut: false)
+                    }
+
+                    guard let parsed = await readResponseHeaders(on: upstream, timeoutSec: 6.5) else {
+                        setCurrentUpstream(nil)
+                        if isCancelled || !isActive() {
+                            return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: lastGoodStatus, fallbackURLSession: false, timedOut: false)
+                        }
+                        if headersAlreadySent && resumeAttempt < maxResumeAttempts {
+                            resumeAttempt += 1
+                            try? await Task.sleep(nanoseconds: 250_000_000)
+                            continue resumeLoop
+                        }
+                        return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: lastGoodStatus, fallbackURLSession: !headersAlreadySent, timedOut: !headersAlreadySent)
+                    }
+
+                    let status = parsed.statusCode
+                    // 301/302/303/307/308 跟跳
+                    if [301, 302, 303, 307, 308].contains(status),
+                       let loc = parsed.headers["location"], !loc.isEmpty,
+                       let nextURL = URL(string: loc, relativeTo: targetURL)?.absoluteURL {
+                        setCurrentUpstream(nil)
+                        targetURL = nextURL
+                        redirectCount += 1
+                        continue redirectLoop
+                    }
+
+                    // 401/403/410 清 302 缓存并换新 PlaybackInfo 重试
+                    if [401, 403, 410].contains(status) {
+                        setCurrentUpstream(nil)
+                        PlaybackPrewarmer.shared.redirectCache.invalidate(key: baseURL.absoluteString)
+                        let shouldRefresh: Bool = {
+                            lock.lock()
+                            defer { lock.unlock() }
+                            if didRefreshAuth { return false }
+                            didRefreshAuth = true
+                            return true
+                        }()
+                        if shouldRefresh, let refresh = session.refreshCallback, let newURL = await refresh() {
+                            lock.lock()
+                            currentUpstreamURL = newURL
+                            lock.unlock()
+                            onSessionURLUpdated?(newURL)
+                            break redirectLoop
+                        }
+                        return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: status, fallbackURLSession: false, timedOut: false)
+                    }
+
+                    // chunked 或非 2xx 回退 URLSession 兜底
+                    if let te = parsed.headers["transfer-encoding"]?.lowercased(), te.contains("chunked") {
+                        setCurrentUpstream(nil)
+                        return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: status, fallbackURLSession: !headersAlreadySent, timedOut: false)
+                    }
+                    guard (200...299).contains(status) else {
+                        setCurrentUpstream(nil)
+                        if status == 404 {
+                            PlaybackPrewarmer.shared.redirectCache.invalidate(key: baseURL.absoluteString)
+                        }
+                        return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: status, fallbackURLSession: !headersAlreadySent, timedOut: false)
+                    }
+                    if headersAlreadySent && status != 206 {
+                        setCurrentUpstream(nil)
+                        return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: status, fallbackURLSession: false, timedOut: false)
+                    }
+                    lastGoodStatus = status
+
+                    // 缓存 302 最终直链与元信息
+                    let parsedTotal = Self.parseTotalLength(headers: parsed.headers, statusCode: status)
+                    PlaybackPrewarmer.shared.redirectCache.put(
+                        key: baseURL.absoluteString,
+                        entry: PrewarmedRedirectEntry(
+                            finalURL: targetURL,
+                            totalLength: parsedTotal,
+                            etag: parsed.headers["etag"],
+                            lastModified: parsed.headers["last-modified"],
+                            cachedAt: Date()
+                        )
+                    )
+
+                    let expectedBodyBytes: Int64? = parsed.headers["content-length"].flatMap { Int64($0) }
+                    if overallExpectedBytes == nil, let expectedBodyBytes {
+                        overallExpectedBytes = expectedBodyBytes
+                    }
+
+                    // 下发本地响应头（若尚未发送）
+                    if !headersAlreadySent {
+                        let statusText = (status == 206) ? "206 Partial Content" : "200 OK"
+                        var outHeader = "HTTP/1.1 \(statusText)\r\nAccept-Ranges: bytes\r\n"
+                        let ct = parsed.headers["content-type"] ?? "application/octet-stream"
+                        outHeader += "Content-Type: \(ct)\r\n"
+                        if let cr = parsed.headers["content-range"] {
+                            outHeader += "Content-Range: \(cr)\r\n"
+                        }
+                        if let cl = parsed.headers["content-length"] {
+                            outHeader += "Content-Length: \(cl)\r\n"
+                        }
+                        outHeader += "Connection: close\r\n\r\n"
+                        guard await sendData(Data(outHeader.utf8), on: downstream) else {
+                            setCurrentUpstream(nil)
+                            return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: status, fallbackURLSession: false, timedOut: false)
+                        }
+                        headersAlreadySent = true
+                    }
+
+                    let pumpExpected: Int64? = overallExpectedBytes.map { max(0, $0 - totalSentBytes) } ?? expectedBodyBytes
+                    let (sent, fbUptime, downstreamFailed, _) = await pumpBody(
+                        upstream: upstream,
+                        downstream: downstream,
+                        initialChunk: parsed.leftoverBody,
+                        expectedBodyBytes: pumpExpected,
+                        onFirstByte: onFirstByte
+                    )
+                    setCurrentUpstream(nil)
+                    totalSentBytes += sent
+                    if firstByteUptime == nil {
+                        firstByteUptime = fbUptime
+                    }
+
+                    // 上游中途断网/停滞但下游 mpv 仍在线且数据未传完：从精确偏移无缝透明续传，避免画面“断网卡死”
+                    let incomplete = overallExpectedBytes.map { totalSentBytes < $0 } ?? false
+                    if incomplete && !downstreamFailed && !isCancelled && isActive() && resumeAttempt < maxResumeAttempts {
+                        resumeAttempt += 1
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                        continue resumeLoop
+                    }
+
+                    return RunOutcome(
+                        sentBytes: totalSentBytes,
+                        firstByteUptime: firstByteUptime,
+                        lastStatus: status,
+                        fallbackURLSession: false,
+                        timedOut: false
+                    )
+                }
             }
+            break resumeLoop
         }
         setCurrentUpstream(nil)
-        return RunOutcome(sentBytes: 0, firstByteUptime: nil, lastStatus: 0, fallbackURLSession: true, timedOut: false)
+        return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: lastGoodStatus, fallbackURLSession: !headersAlreadySent, timedOut: false)
     }
 
     private func waitReady(conn: NWConnection, timeoutSec: TimeInterval) async -> Bool {
@@ -2599,20 +2651,24 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
         }
     }
 
-    /// 双缓冲零停等直通泵：最多 2 批 × 256KB 在途，读写完全并行，峰值内存 ≤ 512KB。
+    /// 双缓冲零停等直通泵：最多 2 批 × 256KB 在途，读写完全并行，峰值内存 ≤ 512KB；
+    /// 下游空闲等待但上游 8 秒无字节返回时自动判定半开断流并触发外层透明断点续传。
     private func pumpBody(
         upstream: NWConnection,
         downstream: NWConnection,
         initialChunk: Data,
         expectedBodyBytes: Int64?,
         onFirstByte: @escaping @Sendable () -> Void
-    ) async -> (Int64, TimeInterval?) {
+    ) async -> (Int64, TimeInterval?, Bool, Bool) {
         await withCheckedContinuation { cont in
             final class PumpState: @unchecked Sendable {
                 let lock = NSLock()
                 var inFlightSends = 0
                 var readPending = false
+                var readSeq: UInt64 = 0
                 var upstreamEOF = false
+                var upstreamErrored = false
+                var downstreamFailed = false
                 var stopped = false
                 var finished = false
                 var receivedBytes: Int64 = 0
@@ -2626,16 +2682,17 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
             let maxInFlight = 2
             let reportBatchThreshold: Int64 = 1 * 1024 * 1024
             let onBytesRead = self.onBytesRead
+            let pumpQueue = self.queue
 
             func finishIfNeeded() {
-                var result: (Int64, TimeInterval?)? = nil
+                var result: (Int64, TimeInterval?, Bool, Bool)? = nil
                 var flushed: Int64 = 0
                 state.lock.lock()
                 if !state.finished && (state.stopped || (state.upstreamEOF && state.inFlightSends == 0)) {
                     state.finished = true
                     flushed = state.pendingReportBytes
                     state.pendingReportBytes = 0
-                    result = (state.sentBytes, state.firstByteUptime)
+                    result = (state.sentBytes, state.firstByteUptime, state.downstreamFailed, state.upstreamErrored)
                 }
                 state.lock.unlock()
                 if flushed > 0 {
@@ -2661,7 +2718,25 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                     return
                 }
                 state.readPending = true
+                state.readSeq &+= 1
+                let myReadSeq = state.readSeq
                 state.lock.unlock()
+
+                // 8 秒上游读停滞看门狗：仅当下游有空位在等数据且上游完全卡死时触发，绝不误杀正常背压
+                pumpQueue.asyncAfter(deadline: .now() + 8.0) {
+                    state.lock.lock()
+                    let stalled = !state.finished && !state.stopped && state.readPending && state.readSeq == myReadSeq
+                    if stalled {
+                        state.readPending = false
+                        state.upstreamErrored = true
+                        state.upstreamEOF = true
+                    }
+                    state.lock.unlock()
+                    if stalled {
+                        upstream.cancel()
+                        finishIfNeeded()
+                    }
+                }
 
                 upstream.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { data, _, isComplete, err in
                     var chunkToSend: Data? = nil
@@ -2670,6 +2745,11 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                     var reachedExpected = false
 
                     state.lock.lock()
+                    if state.readSeq != myReadSeq {
+                        state.lock.unlock()
+                        finishIfNeeded()
+                        return
+                    }
                     state.readPending = false
                     if state.stopped {
                         state.lock.unlock()
@@ -2705,7 +2785,10 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                             reachedExpected = true
                         }
                     }
-                    if err != nil || isComplete || reachedExpected {
+                    if err != nil {
+                        state.upstreamErrored = true
+                        state.upstreamEOF = true
+                    } else if isComplete || reachedExpected {
                         state.upstreamEOF = true
                     }
                     state.lock.unlock()
@@ -2722,6 +2805,7 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                             state.lock.lock()
                             state.inFlightSends = max(0, state.inFlightSends - 1)
                             if sendErr != nil {
+                                state.downstreamFailed = true
                                 state.stopped = true
                             } else {
                                 state.sentBytes += len
@@ -2760,6 +2844,7 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                         state.lock.lock()
                         state.inFlightSends = max(0, state.inFlightSends - 1)
                         if sendErr != nil {
+                            state.downstreamFailed = true
                             state.stopped = true
                         } else {
                             state.sentBytes += len
