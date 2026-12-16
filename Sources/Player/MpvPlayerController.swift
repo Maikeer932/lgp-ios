@@ -136,6 +136,8 @@ final class MpvPlayerController: ObservableObject {
     private var didReportPlaying: Bool = false
     private var usedResumeZeroReadahead: Bool = false
     private var usedSeekZeroReadahead: Bool = false
+    private var isSeekingInFlight: Bool = false
+    private var seekSettleTimeoutTask: Task<Void, Never>?
     private var alreadyRetried403: Bool = false
     private var lastUpstreamStatusCode: Int? = nil
     private var lastMpvErrorCode: Int32 = 0
@@ -304,6 +306,14 @@ final class MpvPlayerController: ObservableObject {
                 usingProxy: isUsingProxyForCurrentLoad
             )
             let targetStr = String(format: "%.3f", clamped)
+            // 锁定 seek 在途状态，忽略 playback-restart 前 mpv 队列残留的旧 time-pos / demuxer-cache-* 事件，彻底消除缓冲条先虚涨再往回缩
+            isSeekingInFlight = true
+            seekSettleTimeoutTask?.cancel()
+            seekSettleTimeoutTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard !Task.isCancelled, let self else { return }
+                self.isSeekingInFlight = false
+            }
             // 若拖动跳出当前已缓存区间，立刻把缓冲条起点归到新位置，避免旧缓冲条残留误导
             if clamped < prevPos - 15.0 || clamped > max(bufferEndSeconds, prevPos + bufferAheadSeconds) {
                 bufferAheadSeconds = 0
@@ -584,6 +594,8 @@ final class MpvPlayerController: ObservableObject {
 
         progressTimerTask?.cancel()
         transcodeSeekTask?.cancel()
+        seekSettleTimeoutTask?.cancel()
+        seekSettleTimeoutTask = nil
         subtitleDownloadTask?.cancel()
         proxyFirstByteWatchdogTask?.cancel()
         proxyFirstByteWatchdogTask = nil
@@ -1292,6 +1304,7 @@ final class MpvPlayerController: ObservableObject {
         guard !isShuttingDown else { return }
         switch name {
         case "time-pos":
+            guard !isSeekingInFlight else { return }
             if let v = doubleVal, v.isFinite {
                 let effective = isTranscoding ? (transcodeStartOffsetSec + v) : v
                 latestRawPositionSeconds = effective
@@ -1335,6 +1348,7 @@ final class MpvPlayerController: ObservableObject {
         case "decoder-frame-drop-count":
             if let v = intVal { decoderFrameDropCount = Int(v) }
         case "demuxer-cache-duration":
+            guard !isSeekingInFlight else { return }
             if let v = doubleVal, v.isFinite {
                 let ahead = max(0, v)
                 bufferAheadSeconds = ahead
@@ -1344,8 +1358,15 @@ final class MpvPlayerController: ObservableObject {
                 }
             }
         case "demuxer-cache-time":
+            guard !isSeekingInFlight else { return }
             if let v = doubleVal, v.isFinite {
-                bufferEndSeconds = max(0, v)
+                let candidate = max(positionSeconds, v)
+                // 正常播/缓冲期间避免 mpv 关键帧微抖动导致缓冲条轻微倒退
+                if candidate >= bufferEndSeconds - 1.5 || candidate < positionSeconds + 2.0 {
+                    bufferEndSeconds = max(candidate, bufferEndSeconds >= positionSeconds ? bufferEndSeconds : candidate)
+                } else {
+                    bufferEndSeconds = candidate
+                }
             }
         case "cache-speed":
             if let v = intVal {
@@ -1372,6 +1393,9 @@ final class MpvPlayerController: ObservableObject {
 
     private func handlePlaybackRestart() {
         guard !isShuttingDown else { return }
+        isSeekingInFlight = false
+        seekSettleTimeoutTask?.cancel()
+        seekSettleTimeoutTask = nil
         isLoading = false
         isBuffering = false
 

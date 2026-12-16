@@ -352,12 +352,20 @@ struct PlayerCoreScreen: View {
                             .foregroundColor(.white)
 
                         // P1：全宽可点可拖的高热区进度条（三段轨道：未缓冲 16% / 已缓冲 55% / 已播放 96%）
-                        let effectiveBuffered = min(
-                            max(controller.durationSeconds, 1),
-                            max(controller.bufferEndSeconds, controller.positionSeconds + max(0, controller.bufferAheadSeconds))
-                        )
+                        let displayPos = draggingProgress ?? controller.positionSeconds
+                        let rawBuffered = max(controller.bufferEndSeconds, controller.positionSeconds + max(0, controller.bufferAheadSeconds))
+                        let effectiveBuffered: Double = {
+                            let dur = max(controller.durationSeconds, 1)
+                            if let dragPos = draggingProgress {
+                                // 手指拖离已缓存区间时，缓冲条跟随手指位置，不显示旧位置残留
+                                if dragPos < controller.positionSeconds - 15.0 || dragPos > rawBuffered {
+                                    return min(dur, max(0, dragPos))
+                                }
+                            }
+                            return min(dur, max(rawBuffered, displayPos))
+                        }()
                         PlayerSeekBar(
-                            value: draggingProgress ?? controller.positionSeconds,
+                            value: displayPos,
                             bufferedSeconds: effectiveBuffered,
                             duration: max(controller.durationSeconds, 1),
                             onChanged: { newVal in
@@ -679,7 +687,7 @@ private struct PlayerSeekBar: View {
             let w = max(geo.size.width, 1)
             let thumbX = w * fraction
             let bufW = w * bufferedFraction
-            let trackH: CGFloat = isDragging ? 8 : 6
+            let trackH: CGFloat = isDragging ? 10 : 6
             ZStack(alignment: .leading) {
                 // 未缓冲底轨 白 16%
                 Capsule(style: .continuous)
@@ -699,13 +707,8 @@ private struct PlayerSeekBar: View {
                         .fill(Color.white.opacity(0.96))
                         .frame(width: thumbX, height: trackH)
                 }
-
-                Circle()
-                    .fill(Color.white)
-                    .frame(width: isDragging ? 18 : 14, height: isDragging ? 18 : 14)
-                    .shadow(color: Color.black.opacity(0.35), radius: 3, x: 0, y: 1)
-                    .offset(x: min(max(thumbX - (isDragging ? 9 : 7), 0), max(w - (isDragging ? 18 : 14), 0)))
             }
+            .animation(.easeOut(duration: 0.14), value: isDragging)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .contentShape(Rectangle())
             .gesture(
