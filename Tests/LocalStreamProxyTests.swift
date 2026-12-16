@@ -319,13 +319,13 @@ final class LocalStreamProxyTests: XCTestCase {
         XCTAssertEqual(upstream.requestCount, 1)
     }
 
-    func testParallelRangeStreamerSplicesMultiChunkPayloadAccurately() async throws {
-        let shortDir = makeTempDir("proxy_parallel_short")
+    func testHttp11DirectStreamRelayTransfersLargePayloadInSingleRequest() async throws {
+        let shortDir = makeTempDir("proxy_http11_short")
         defer {
             try? FileManager.default.removeItem(at: shortDir)
         }
 
-        // 5.5MB payload -> 触发 3 路并发 Range 分片（1MB + 2MB + 2MB + 0.5MB = 4 片），验证字节精确拼接
+        // 5.5MB payload -> 验证原生 HTTP/1.1 单流双缓冲透传字节 100% 精确一致且只发 1 次上游请求
         let totalSize = 5 * 1024 * 1024 + 512 * 1024
         var fullPayload = Data(count: totalSize)
         fullPayload.withUnsafeMutableBytes { raw in
@@ -341,7 +341,7 @@ final class LocalStreamProxyTests: XCTestCase {
         defer { proxy.abortActiveUpstreams() }
 
         let rawURL = await proxy.registerSession(
-            itemId: "parallel_5_5mb",
+            itemId: "http11_5_5mb",
             upstreamURL: upstream.url,
             headers: [:],
             isGallery: true,
@@ -358,7 +358,7 @@ final class LocalStreamProxyTests: XCTestCase {
         XCTAssertEqual(http.statusCode, 206)
         XCTAssertEqual(data.count, totalSize)
         XCTAssertEqual(data, fullPayload)
-        XCTAssertGreaterThanOrEqual(upstream.requestCount, 4)
+        XCTAssertEqual(upstream.requestCount, 1)
     }
 
     func testPlaybackErrorReporterSanitizationAndPayloadLimits() {
