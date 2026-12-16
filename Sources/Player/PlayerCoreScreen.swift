@@ -4,7 +4,14 @@ import UIKit
 /// T6 播放页（libmpv 横屏全屏直连核心；T7 将替换为完整液态玻璃控件与全部手势）。
 struct PlayerCoreScreen: View {
     @StateObject private var controller: MpvPlayerController
+    @StateObject private var watchRoomClient: WatchRoomClient
     private let sessionStore: SessionStore
+    private let initialItemId: String
+    private let initialResumeTicks: Int64
+    private let createWatchRoom: Bool
+    private let joinWatchRoomCode: String?
+    private let initialPaused: Bool
+    private let initialSpeed: Double
     var onToggleOrientation: ((_ toPortrait: Bool) -> Void)? = nil
     var onBack: (_ lastPositionSeconds: Double) -> Void
 
@@ -14,6 +21,19 @@ struct PlayerCoreScreen: View {
     @State private var draggingProgress: Double? = nil
     @State private var isPortraitMode: Bool = false
     @State private var storedRenderPreset: PlayerRenderPreset = PlayerRenderPreset.stored
+
+    // 一起看状态
+    @State private var watchPartyActive: Bool
+    @State private var chatExpanded: Bool = false
+    @State private var hasUnreadChat: Bool = false
+    @State private var chatMessages: [ChatDisplayMessage] = []
+    @State private var floatingBubbles: [ChatDisplayMessage] = []
+    @State private var showMembersSheet: Bool = false
+    @State private var showHostLeaveConfirm: Bool = false
+    @State private var currentPlaybackSpeed: Double
+    @State private var lastMemberSeekAtMs: Int64 = 0
+    @State private var appliedInitialRoomFlags: Bool = false
+    @State private var didStartWatchRoom: Bool = false
 
     // R2：统一手势层状态（倍速标记、拖动/亮度/音量 HUD、双击提示、锁屏、退出恢复亮度）
     @State private var isScreenLocked: Bool = false
@@ -36,11 +56,23 @@ struct PlayerCoreScreen: View {
         title: String,
         resumeTicks: Int64 = 0,
         e2ePlaySeq: Int = 0,
+        createWatchRoom: Bool = false,
+        joinWatchRoomCode: String? = nil,
+        initialPaused: Bool = false,
+        initialSpeed: Double = 1.0,
         onToggleOrientation: ((_ toPortrait: Bool) -> Void)? = nil,
         onBack: @escaping (_ lastPositionSeconds: Double) -> Void
     ) {
         self.sessionStore = sessionStore
+        self.initialItemId = itemId
+        self.initialResumeTicks = resumeTicks
+        self.createWatchRoom = createWatchRoom
+        self.joinWatchRoomCode = joinWatchRoomCode
+        self.initialPaused = initialPaused
+        self.initialSpeed = initialSpeed
         self.onToggleOrientation = onToggleOrientation
+        _watchPartyActive = State(initialValue: createWatchRoom || (joinWatchRoomCode?.isEmpty == false))
+        _currentPlaybackSpeed = State(initialValue: initialSpeed)
         _controller = StateObject(
             wrappedValue: MpvPlayerController(
                 apiClient: apiClient,
@@ -48,7 +80,15 @@ struct PlayerCoreScreen: View {
                 itemId: itemId,
                 title: title,
                 resumeTicks: resumeTicks,
+                isJoiningWatchRoom: (joinWatchRoomCode?.isEmpty == false),
                 e2ePlaySeq: e2ePlaySeq
+            )
+        )
+        _watchRoomClient = StateObject(
+            wrappedValue: WatchRoomClient(
+                tokenProvider: { sessionStore.getGalleryServer()?.accessToken ?? sessionStore.activeServer?.accessToken ?? "" },
+                authHeaderProvider: { sessionStore.currentAuthHeader() },
+                appVersionCode: sessionStore.appBuildCode
             )
         )
         self.onBack = onBack
@@ -98,30 +138,69 @@ struct PlayerCoreScreen: View {
                     }
                 },
                 onDoubleTapLeft: {
+                    if isRestrictedMemberNow {
+                        showAspectToast("由房主控制播放进度")
+                        return
+                    }
                     let step = sessionStore.doubleTapSeekSeconds
-                    controller.seekRelative(by: -Double(step))
+                    let target = max(0, controller.positionSeconds - Double(step))
+                    controller.seek(toSeconds: target)
+                    emitHostState(reason: "seek", explicitPos: target)
                     showDoubleTapToast("« 后退 \(step) 秒")
                 },
                 onDoubleTapRight: {
+                    if isRestrictedMemberNow {
+                        showAspectToast("由房主控制播放进度")
+                        return
+                    }
                     let step = sessionStore.doubleTapSeekSeconds
-                    controller.seekRelative(by: Double(step))
+                    let target = controller.durationSeconds > 0
+                        ? min(controller.durationSeconds, controller.positionSeconds + Double(step))
+                        : controller.positionSeconds + Double(step)
+                    controller.seek(toSeconds: target)
+                    emitHostState(reason: "seek", explicitPos: target)
                     showDoubleTapToast("前进 \(step) 秒 »")
                 },
                 onDoubleTapCenter: {
-                    controller.togglePlayPause()
+                    if isRestrictedMemberNow {
+                        showAspectToast("由房主控制播放进度")
+                        return
+                    }
+                    let nextPaused = !controller.isPaused
+                    controller.setPaused(nextPaused)
+                    emitHostState(reason: nextPaused ? "pause" : "play", explicitPaused: nextPaused)
                 },
                 onLongPressSpeedChange: { speed, badge in
+                    if isRestrictedMemberNow {
+                        if badge != nil {
+                            showAspectToast("由房主控制播放倍速")
+                        }
+                        longPressSpeedBadge = nil
+                        return
+                    }
                     if let speed {
+                        currentPlaybackSpeed = speed
                         controller.setPlaybackSpeed(speed)
+                        emitHostState(reason: "speed", explicitSpeed: speed)
                     }
                     longPressSpeedBadge = badge
                 },
                 onSeekPreview: { primary, delta in
+                    if isRestrictedMemberNow {
+                        seekGesturePrimary = nil
+                        seekGestureDelta = nil
+                        return
+                    }
                     seekGesturePrimary = primary
                     seekGestureDelta = delta
                 },
                 onCommitSeek: { target in
+                    if isRestrictedMemberNow {
+                        showAspectToast("由房主控制播放进度")
+                        return
+                    }
                     controller.seek(toSeconds: target)
+                    emitHostState(reason: "seek", explicitPos: target)
                 },
                 onLevelHud: { text in
                     levelHudText = text
@@ -286,6 +365,26 @@ struct PlayerCoreScreen: View {
                                 }
                             }
                         Spacer()
+                        if watchPartyActive {
+                            WatchPartyTopPill(
+                                snapshot: watchRoomClient.snapshot,
+                                chatExpanded: chatExpanded,
+                                hasUnreadChat: hasUnreadChat,
+                                onClickMembers: {
+                                    showMembersSheet = true
+                                    scheduleOverlayAutoHide()
+                                },
+                                onToggleChat: {
+                                    withAnimation(LgMotion.fadeFast) {
+                                        chatExpanded.toggle()
+                                        if chatExpanded {
+                                            hasUnreadChat = false
+                                            floatingBubbles.removeAll()
+                                        }
+                                    }
+                                }
+                            )
+                        }
                         LgLiquidGlassIconButton(
                             systemName: "lock.open",
                             size: 40,
@@ -343,7 +442,13 @@ struct PlayerCoreScreen: View {
                             darkScrim: true,
                             useMaterial: false
                         ) {
-                            controller.togglePlayPause()
+                            if isRestrictedMemberNow {
+                                showAspectToast("由房主控制播放进度")
+                                return
+                            }
+                            let nextPaused = !controller.isPaused
+                            controller.setPaused(nextPaused)
+                            emitHostState(reason: nextPaused ? "pause" : "play", explicitPaused: nextPaused)
                             scheduleOverlayAutoHide()
                         }
 
@@ -369,12 +474,19 @@ struct PlayerCoreScreen: View {
                             bufferedSeconds: effectiveBuffered,
                             duration: max(controller.durationSeconds, 1),
                             onChanged: { newVal in
+                                if isRestrictedMemberNow { return }
                                 draggingProgress = newVal
                                 overlayAutoHideTask?.cancel()
                             },
                             onEnded: { target in
+                                if isRestrictedMemberNow {
+                                    draggingProgress = nil
+                                    showAspectToast("由房主控制播放进度")
+                                    return
+                                }
                                 draggingProgress = nil
                                 controller.seek(toSeconds: target)
+                                emitHostState(reason: "seek", explicitPos: target)
                                 scheduleOverlayAutoHide()
                             }
                         )
@@ -405,6 +517,39 @@ struct PlayerCoreScreen: View {
                     .padding(.bottom, 20)
                 }
                 .transition(.opacity)
+            }
+
+            // 一起看：收起聊天时的左下角漂浮聊天气泡
+            if watchPartyActive && !chatExpanded && !floatingBubbles.isEmpty {
+                VStack {
+                    Spacer()
+                    HStack {
+                        WatchPartyFloatingBubbles(messages: floatingBubbles)
+                            .padding(.leading, 20)
+                            .padding(.bottom, (showOverlay && !isScreenLocked) ? 84 : 24)
+                        Spacer()
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+
+            // 一起看：右侧聊天抽屉
+            if watchPartyActive && chatExpanded {
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    WatchPartyChatPanel(
+                        messages: chatMessages,
+                        onSend: { text in
+                            _ = watchRoomClient.sendChat(text)
+                        },
+                        onClose: {
+                            withAnimation(LgMotion.fadeFast) {
+                                chatExpanded = false
+                            }
+                        }
+                    )
+                }
+                .transition(.move(edge: .trailing).combined(with: .opacity))
             }
 
             // S5：字幕切换弹层（第一项固定为「关闭字幕」，当前选中项打勾）
@@ -562,7 +707,63 @@ struct PlayerCoreScreen: View {
             if initialScreenBrightness == nil {
                 initialScreenBrightness = UIScreen.main.brightness
             }
+            startWatchRoomIfNeeded()
             scheduleOverlayAutoHide()
+        }
+        .task(id: "\(watchPartyActive)-\(watchRoomClient.snapshot.isHost)-\(watchRoomClient.snapshot.roomCode ?? "")") {
+            guard watchPartyActive,
+                  watchRoomClient.snapshot.isHost,
+                  let code = watchRoomClient.snapshot.roomCode,
+                  !code.isEmpty else {
+                return
+            }
+            emitHostState(reason: "tick")
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled else { break }
+                emitHostState(reason: "tick")
+            }
+        }
+        .onChange(of: watchRoomClient.snapshot.latestStateSeq) { _ in
+            evaluateMemberSync()
+        }
+        .onChange(of: controller.playbackRestarted) { restarted in
+            if restarted {
+                if watchPartyActive && !appliedInitialRoomFlags && joinWatchRoomCode != nil {
+                    appliedInitialRoomFlags = true
+                    if abs(initialSpeed - 1.0) > MemberSyncPolicy.speedEpsilon {
+                        currentPlaybackSpeed = initialSpeed
+                        controller.setPlaybackSpeed(initialSpeed)
+                    }
+                    if initialPaused && !controller.isPaused {
+                        controller.setPaused(true)
+                    }
+                }
+                evaluateMemberSync()
+            }
+        }
+        .onChange(of: controller.isBuffering) { buffering in
+            if !buffering {
+                evaluateMemberSync()
+            }
+        }
+        .sheet(isPresented: $showMembersSheet) {
+            WatchPartyMembersSheet(
+                roomCode: watchRoomClient.snapshot.roomCode,
+                hostUserId: watchRoomClient.snapshot.hostUserId,
+                youUserId: watchRoomClient.snapshot.you?.userId,
+                members: watchRoomClient.snapshot.members,
+                onDismiss: { showMembersSheet = false }
+            )
+            .presentationDetents([.medium, .large])
+        }
+        .confirmationDialog("退出一起看", isPresented: $showHostLeaveConfirm, titleVisibility: .visible) {
+            Button("退出房间", role: .destructive) {
+                performExitPlayer()
+            }
+            Button("留下", role: .cancel) {}
+        } message: {
+            Text(hostLeaveConfirmMessage)
         }
         .onChange(of: showDiagOverlay) { visible in
             controller.isDiagOverlayVisible = visible
@@ -571,6 +772,7 @@ struct PlayerCoreScreen: View {
             }
         }
         .onDisappear {
+            watchRoomClient.leaveAndClose()
             restoreInitialBrightnessIfNeeded()
             doubleTapToastTask?.cancel()
             aspectToastTask?.cancel()
@@ -629,7 +831,150 @@ struct PlayerCoreScreen: View {
         }
     }
 
+    private var isRestrictedMemberNow: Bool {
+        watchPartyActive && !watchRoomClient.snapshot.isHost
+    }
+
+    private var hostLeaveConfirmMessage: String {
+        let myId = watchRoomClient.snapshot.you?.userId
+        let nextHost = watchRoomClient.snapshot.members.first { $0.userId != myId }
+        if let name = nextHost?.name, !name.isEmpty {
+            return "你是房主，退出后房主交给 \(name)"
+        }
+        return "退出后房间解散"
+    }
+
+    private func startWatchRoomIfNeeded() {
+        guard watchPartyActive, !didStartWatchRoom else { return }
+        didStartWatchRoom = true
+        watchRoomClient.onEvent = { event in
+            switch event {
+            case let .chatReceived(msg):
+                chatMessages = Array((chatMessages + [msg]).suffix(100))
+                if !chatExpanded {
+                    hasUnreadChat = true
+                    floatingBubbles = Array((floatingBubbles + [msg]).suffix(3))
+                    let msgId = msg.id
+                    Task {
+                        try? await Task.sleep(nanoseconds: 5_000_000_000)
+                        await MainActor.run {
+                            floatingBubbles.removeAll { $0.id == msgId }
+                        }
+                    }
+                }
+            case .hostBecameSelf:
+                showAspectToast("你成为房主了")
+            case let .hostChanged(newHostName):
+                showAspectToast("房主已交接给 \(newHostName)")
+            case .replaced:
+                showAspectToast("你在另一台设备进入了房间")
+                watchPartyActive = false
+                chatExpanded = false
+                showMembersSheet = false
+                showHostLeaveConfirm = false
+            case .roomClosed:
+                showAspectToast("房间已解散")
+                watchPartyActive = false
+                chatExpanded = false
+                showMembersSheet = false
+                showHostLeaveConfirm = false
+            case let .accessDenied(_, message, _):
+                showAspectToast(message.isEmpty ? "暂时无法使用一起看" : message)
+                watchPartyActive = false
+                chatExpanded = false
+                showMembersSheet = false
+                showHostLeaveConfirm = false
+            case let .serverError(code, message):
+                if !message.isEmpty {
+                    showAspectToast(message)
+                }
+                if code == "room_not_found" {
+                    watchPartyActive = false
+                }
+            }
+        }
+        if createWatchRoom {
+            let startSec = ResumeOffsetPolicy.effectiveStartSeconds(resumePositionTicks: initialResumeTicks, isJoiningWatchRoom: false)
+            watchRoomClient.connectAndCreate(
+                itemId: initialItemId,
+                positionSec: startSec,
+                paused: false,
+                speed: 1.0
+            )
+        } else if let code = joinWatchRoomCode, !code.isEmpty {
+            watchRoomClient.connectAndJoin(roomCode: code)
+        }
+    }
+
+    private func emitHostState(
+        reason: String,
+        explicitPos: Double? = nil,
+        explicitPaused: Bool? = nil,
+        explicitSpeed: Double? = nil
+    ) {
+        guard watchPartyActive,
+              watchRoomClient.snapshot.isHost,
+              let code = watchRoomClient.snapshot.roomCode,
+              !code.isEmpty else {
+            return
+        }
+        let pos = explicitPos ?? controller.positionSeconds
+        let paused = explicitPaused ?? controller.isPaused
+        let speed = explicitSpeed ?? currentPlaybackSpeed
+        watchRoomClient.sendState(
+            itemId: initialItemId,
+            positionSec: pos,
+            paused: paused,
+            speed: speed,
+            reason: reason
+        )
+    }
+
+    private func evaluateMemberSync() {
+        guard watchPartyActive, !watchRoomClient.snapshot.isHost else { return }
+        guard let remote = watchRoomClient.snapshot.latestState else { return }
+        let nowMs = Int64((ProcessInfo.processInfo.systemUptime * 1000.0).rounded())
+        let action = MemberSyncPolicy.evaluate(
+            MemberSyncInput(
+                remoteItemId: remote.itemId,
+                remotePositionSec: remote.positionSec,
+                remotePaused: remote.paused,
+                remoteSpeed: remote.speed,
+                remoteAgeMs: remote.ageMs,
+                stateReceivedAtMs: watchRoomClient.snapshot.latestStateReceivedAtMs,
+                nowMs: nowMs,
+                localItemId: initialItemId,
+                localPositionSec: controller.positionSeconds,
+                localPaused: controller.isPaused,
+                localSpeed: currentPlaybackSpeed,
+                firstFrameRendered: controller.playbackRestarted,
+                isBuffering: controller.isBuffering,
+                lastSeekAtMs: lastMemberSeekAtMs
+            )
+        )
+        if let spd = action.setSpeed {
+            currentPlaybackSpeed = spd
+            controller.setPlaybackSpeed(spd)
+        }
+        if let shouldPause = action.setPaused {
+            controller.setPaused(shouldPause)
+        }
+        if let targetSec = action.seekToSec {
+            lastMemberSeekAtMs = nowMs
+            controller.seek(toSeconds: targetSec)
+        }
+    }
+
     private func exitPlayer() {
+        if watchPartyActive && watchRoomClient.snapshot.isHost && watchRoomClient.snapshot.roomCode != nil {
+            showHostLeaveConfirm = true
+            return
+        }
+        performExitPlayer()
+    }
+
+    private func performExitPlayer() {
+        watchRoomClient.leaveAndClose()
         E2ETraceBuffer.markPlayerStage(seq: controller.e2ePlaySeq, stage: .backTap)
         let lastPos = controller.positionSeconds
         restoreInitialBrightnessIfNeeded()

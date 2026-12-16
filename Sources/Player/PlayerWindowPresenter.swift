@@ -298,6 +298,10 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
                 title: request.title,
                 resumeTicks: request.resumeTicks,
                 e2ePlaySeq: request.e2ePlaySeq,
+                createWatchRoom: request.createWatchRoom,
+                joinWatchRoomCode: request.joinWatchRoomCode,
+                initialPaused: request.initialPaused,
+                initialSpeed: request.initialSpeed,
                 onToggleOrientation: { [weak self] toPortrait in
                     guard let self,
                           let playerVC = self.presentedVC as? LandscapePlayerHostingController<PlayerCoreScreen>,

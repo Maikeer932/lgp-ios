@@ -1,22 +1,258 @@
 import SwiftUI
 
-// MARK: - 房间占位页（T10 替换）
+// MARK: - 一起看大厅页（1:1 对齐安卓 RoomsScreen.kt）
+
+@MainActor
+final class RoomsLobbyViewModel: ObservableObject {
+    @Published var rooms: [LobbyRoomItem] = []
+    @Published var itemsById: [String: EmbyItem] = [:]
+    @Published var initialLoading: Bool = true
+    @Published var isRefreshing: Bool = false
+    @Published var errorMsg: String? = nil
+    @Published var accessDeniedMsg: String? = nil
+
+    /// 返回 false 表示遇到 401/403/426 应停止 10 秒自动轮询。
+    func fetchLobby(apiClient: EmbyApiClient, sessionStore: SessionStore, showSpinner: Bool) async -> Bool {
+        guard let active = sessionStore.activeServer, active.hasValidSession else {
+            initialLoading = false
+            isRefreshing = false
+            accessDeniedMsg = "请先登录账号"
+            return false
+        }
+        if !active.isGallery {
+            initialLoading = false
+            isRefreshing = false
+            rooms = []
+            accessDeniedMsg = "仅流光画廊服务器支持一起看"
+            return false
+        }
+        if showSpinner {
+            isRefreshing = true
+        }
+        errorMsg = nil
+        accessDeniedMsg = nil
+        defer {
+            initialLoading = false
+            isRefreshing = false
+        }
+
+        do {
+            let fetched = try await apiClient.getWatchRooms()
+            rooms = fetched
+            let missingIds = fetched.map(\.itemId).filter { !$0.isEmpty && itemsById[$0] == nil }
+            if !missingIds.isEmpty {
+                if let fetchedItems = try? await apiClient.getItemsByIds(userId: active.userId, ids: missingIds) {
+                    for it in fetchedItems {
+                        itemsById[it.id] = it
+                    }
+                }
+            }
+            return true
+        } catch let err as ApiError {
+            if err.statusCode == 403 || err.statusCode == 426 {
+                accessDeniedMsg = err.serverMessage.isEmpty ? "暂时无法使用一起看" : err.serverMessage
+                return false
+            }
+            if err.statusCode == 401 {
+                errorMsg = "登录状态已失效，请重新登录"
+                return false
+            }
+            errorMsg = err.serverMessage.isEmpty ? "加载房间列表失败" : err.serverMessage
+            return true
+        } catch {
+            errorMsg = "网络异常，请稍后重试"
+            return true
+        }
+    }
+}
 
 struct RoomsPlaceholderScreen: View {
     @ObservedObject var env: AppEnvironment
+    @StateObject private var vm = RoomsLobbyViewModel()
+    @State private var refreshNonce: Int = 0
 
     var body: some View {
         ZStack {
             LgAmbientBackdrop(preset: .home)
-            VStack(spacing: 16) {
-                LgEmptyState(
-                    title: "一起看",
-                    description: "",
-                    systemImage: "person.2.fill"
-                )
+
+            VStack(spacing: 0) {
+                HStack(alignment: .center) {
+                    Text("房间")
+                        .lgTextStyle(LgType.displayMedium)
+                        .foregroundColor(LgColors.label)
+                    Spacer()
+                    LgLiquidGlassIconButton(
+                        systemName: "arrow.clockwise",
+                        size: 38,
+                        iconSize: 16,
+                        iconTint: LgColors.label
+                    ) {
+                        refreshNonce += 1
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 10)
+
+                if vm.initialLoading && vm.rooms.isEmpty {
+                    Spacer()
+                    ProgressView()
+                        .tint(LgColors.tint)
+                    Spacer()
+                } else if let denied = vm.accessDeniedMsg {
+                    Spacer()
+                    LgEmptyState(
+                        title: "暂不可用",
+                        description: denied,
+                        systemImage: "person.2.slash"
+                    )
+                    .padding(.bottom, 100)
+                    Spacer()
+                } else if let err = vm.errorMsg, vm.rooms.isEmpty {
+                    Spacer()
+                    VStack(spacing: 16) {
+                        LgEmptyState(
+                            title: "加载失败",
+                            description: err,
+                            systemImage: "wifi.exclamationmark"
+                        )
+                        LgPrimaryButton(title: "重试", fullWidth: false) {
+                            refreshNonce += 1
+                        }
+                    }
+                    .padding(.bottom, 100)
+                    Spacer()
+                } else {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        if vm.rooms.isEmpty {
+                            LgEmptyState(
+                                title: "现在没有人在一起看",
+                                description: "去详情页点「一起看」开一个房间吧",
+                                systemImage: "person.2.fill"
+                            )
+                            .padding(.top, 120)
+                            .padding(.bottom, 120)
+                        } else {
+                            LazyVStack(spacing: 12) {
+                                ForEach(vm.rooms) { room in
+                                    let item = vm.itemsById[room.itemId]
+                                    let coverURL: URL? = {
+                                        if let item {
+                                            return env.apiClient.primaryImageURL(for: item, maxWidth: 480, preferThumb: true)
+                                                ?? env.apiClient.primaryImageURL(for: item, maxWidth: 360, preferThumb: false)
+                                        }
+                                        return env.apiClient.imageURL(itemId: room.itemId, maxWidth: 360, imageType: "Primary", tag: nil)
+                                    }()
+                                    let title = (item?.name.isEmpty == false) ? item!.name : "影片 #\(room.itemId)"
+                                    let durationSec: Double? = (item?.runTimeTicks ?? 0) > 0
+                                        ? TimeTicks.ticksToSeconds(item!.runTimeTicks!)
+                                        : nil
+                                    let progressText = WatchRoomFormatter.formatLobbyProgress(
+                                        positionSec: room.positionSec,
+                                        durationSec: durationSec,
+                                        paused: room.paused
+                                    )
+                                    RoomLobbyCardView(
+                                        title: title,
+                                        coverURL: coverURL,
+                                        hostUserId: room.hostUserId,
+                                        hostName: room.hostName.isEmpty ? "房主" : room.hostName,
+                                        hostAvatarUrl: room.avatarUrl,
+                                        memberCount: room.memberCount,
+                                        progressText: progressText
+                                    ) {
+                                        env.openPlayer(
+                                            itemId: room.itemId,
+                                            title: title,
+                                            resumeTicks: TimeTicks.secondsToTicks(room.positionSec),
+                                            seriesId: item?.seriesId,
+                                            createWatchRoom: false,
+                                            joinWatchRoomCode: room.roomCode,
+                                            initialPaused: room.paused,
+                                            initialSpeed: room.speed
+                                        )
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.top, 4)
+                            .padding(.bottom, 128)
+                        }
+                    }
+                    .refreshable {
+                        _ = await vm.fetchLobby(apiClient: env.apiClient, sessionStore: env.sessionStore, showSpinner: true)
+                    }
+                }
             }
-            .padding(.bottom, 120)
         }
+        .task(id: "\(env.selectedTab == .rooms)-\(refreshNonce)-\(env.sessionStore.activeServer?.id ?? "")") {
+            guard env.selectedTab == .rooms else { return }
+            let keepPolling = await vm.fetchLobby(
+                apiClient: env.apiClient,
+                sessionStore: env.sessionStore,
+                showSpinner: refreshNonce > 0
+            )
+            guard keepPolling else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                guard !Task.isCancelled, env.selectedTab == .rooms else { break }
+                let ok = await vm.fetchLobby(apiClient: env.apiClient, sessionStore: env.sessionStore, showSpinner: false)
+                if !ok { break }
+            }
+        }
+    }
+}
+
+private struct RoomLobbyCardView: View {
+    let title: String
+    let coverURL: URL?
+    let hostUserId: String
+    let hostName: String
+    let hostAvatarUrl: String?
+    let memberCount: Int
+    let progressText: String
+    var onClick: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                Rectangle().fill(LgColors.bgElevated2)
+                if let coverURL {
+                    LgCachedImage(url: coverURL, contentMode: .fill)
+                }
+            }
+            .frame(width: 128, height: 85)
+            .clipShape(LgShapes.s)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title)
+                    .lgTextStyle(LgType.headline)
+                    .foregroundColor(LgColors.label)
+                    .lineLimit(2)
+
+                HStack(spacing: 6) {
+                    WatchPartyAvatarView(
+                        userId: hostUserId,
+                        displayName: hostName,
+                        avatarUrl: hostAvatarUrl,
+                        size: 20
+                    )
+                    Text("\(hostName) · \(memberCount)人在看")
+                        .lgTextStyle(LgType.footnote)
+                        .foregroundColor(LgColors.label2)
+                        .lineLimit(1)
+                }
+
+                Text(progressText)
+                    .lgTextStyle(LgType.caption1, tabularNums: true)
+                    .foregroundColor(LgColors.tint)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .background(LgColors.bgElevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .lgPressScale(action: onClick)
     }
 }
 

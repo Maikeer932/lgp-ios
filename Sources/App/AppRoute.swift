@@ -61,6 +61,10 @@ struct PlaybackLaunchRequest: Identifiable, Equatable {
     let resumeTicks: Int64
     let seriesId: String?
     var e2ePlaySeq: Int = 0
+    var createWatchRoom: Bool = false
+    var joinWatchRoomCode: String? = nil
+    var initialPaused: Bool = false
+    var initialSpeed: Double = 1.0
 }
 
 /// 全量导航路由表（对齐安卓 MainActivity.kt AppNavHost & 任务单 §2）。

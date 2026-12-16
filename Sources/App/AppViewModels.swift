@@ -452,7 +452,16 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
-    func openPlayer(itemId: String, title: String, resumeTicks: Int64 = 0, seriesId: String? = nil) {
+    func openPlayer(
+        itemId: String,
+        title: String,
+        resumeTicks: Int64 = 0,
+        seriesId: String? = nil,
+        createWatchRoom: Bool = false,
+        joinWatchRoomCode: String? = nil,
+        initialPaused: Bool = false,
+        initialSpeed: Double = 1.0
+    ) {
         let playSeq = E2ETraceBuffer.beginPlayerSession(itemId: itemId)
         let effectiveResumeTicks: Int64 = (E2ETraceBuffer.isEnabled && itemId == "91616") ? 0 : resumeTicks
         E2ETraceBuffer.record("openPlayer(\(itemId),seq=\(playSeq))")
@@ -461,7 +470,11 @@ final class AppEnvironment: ObservableObject {
             title: title,
             resumeTicks: effectiveResumeTicks,
             seriesId: seriesId,
-            e2ePlaySeq: playSeq
+            e2ePlaySeq: playSeq,
+            createWatchRoom: createWatchRoom,
+            joinWatchRoomCode: joinWatchRoomCode,
+            initialPaused: initialPaused,
+            initialSpeed: initialSpeed
         )
     }
 

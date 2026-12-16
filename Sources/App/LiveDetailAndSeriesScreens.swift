@@ -173,7 +173,17 @@ struct LiveDetailScreen: View {
                     )
                 },
                 onWatchTogether: {
-                    env.bannerState.show("一起看暂未开放", tone: .info)
+                    if env.sessionStore.activeServer?.isGallery != true {
+                        env.bannerState.show("仅流光画廊服务器支持一起看", tone: .info)
+                        return
+                    }
+                    env.openPlayer(
+                        itemId: vm.itemId,
+                        title: displayTitle,
+                        resumeTicks: posTicks,
+                        seriesId: item?.seriesId ?? preview?.seriesId,
+                        createWatchRoom: true
+                    )
                 },
                 onToggleFavorite: {
                     Task {
@@ -481,7 +491,21 @@ struct LiveSeriesScreen: View {
                     }
                 },
                 onWatchTogether: {
-                    env.bannerState.show("一起看暂未开放", tone: .info)
+                    if env.sessionStore.activeServer?.isGallery != true {
+                        env.bannerState.show("仅流光画廊服务器支持一起看", tone: .info)
+                        return
+                    }
+                    if let ep = primaryAction?.episode ?? sortedAll.first {
+                        env.openPlayer(
+                            itemId: ep.id,
+                            title: "\(title) · \(ep.name)",
+                            resumeTicks: ep.userData?.playbackPositionTicks ?? 0,
+                            seriesId: vm.seriesId,
+                            createWatchRoom: true
+                        )
+                    } else {
+                        env.bannerState.show("暂无可播放剧集", tone: .info)
+                    }
                 },
                 onToggleFavorite: {
                     Task {

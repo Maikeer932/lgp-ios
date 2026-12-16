@@ -301,6 +301,44 @@ final class EmbyApiClient: HomeDataSource, @unchecked Sendable {
         return resp.items
     }
 
+    func getItemsByIds(userId: String, ids: [String]) async throws -> [EmbyItem] {
+        let cleanIds = Array(Set(ids.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }))
+        guard !cleanIds.isEmpty else { return [] }
+        let resp: ItemsResponse = try await executeGetCoalesced { base in
+            Self.buildURL("\(base)/Users/\(userId)/Items", query: [
+                ("Ids", cleanIds.joined(separator: ",")),
+                ("Fields", "PrimaryImageAspectRatio"),
+                ("EnableImageTypes", "Primary,Thumb"),
+                ("ImageTypeLimit", "1"),
+            ])
+        }
+        return resp.items
+    }
+
+    func getWatchRooms() async throws -> [LobbyRoomItem] {
+        guard let active = sessionStore.activeServer, active.isGallery else {
+            return []
+        }
+        let token = sessionStore.getGalleryServer()?.accessToken.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !token.isEmpty else {
+            throw ApiError(statusCode: 401, serverMessage: "未登录或令牌无效")
+        }
+        var req = try makeRequest(urlString: "\(ServerProfile.galleryBaseUrl)/lgroom/rooms", method: "GET", tokenOverride: token)
+        req.setValue(token, forHTTPHeaderField: "X-Emby-Token")
+        req.setValue(sessionStore.appBuildCode, forHTTPHeaderField: "X-LG-App-Version")
+        let (data, response) = try await urlSession.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ApiError(statusCode: 0, serverMessage: "网络异常")
+        }
+        if !(200...299).contains(http.statusCode) {
+            let bodyStr = String(data: data, encoding: .utf8)
+            let msg = WatchRoomProtocol.parseHttpErrorMessage(bodyStr, fallback: http.statusCode == 401 ? "登录状态已失效" : "暂时无法使用一起看")
+            throw ApiError(statusCode: http.statusCode, serverMessage: msg)
+        }
+        let decoded = try decoder.decode(LobbyRoomsResponse.self, from: data)
+        return decoded.rooms
+    }
+
     func getItemsByPerson(userId: String, personId: String, limit: Int = 500) async throws -> [EmbyItem] {
         let resp: ItemsResponse = try await executeGetCoalesced { base in
             Self.buildURL("\(base)/Users/\(userId)/Items", query: [
