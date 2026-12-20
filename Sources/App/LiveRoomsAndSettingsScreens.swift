@@ -437,6 +437,8 @@ struct SettingsScreenContent: View {
                                 .accessibilityIdentifier("settings_diagnostics_row")
                             }
 
+                            AppIconSettingsSection()
+
                             // 账号与关于
                             LgGroupedSection(header: "账号与关于") {
                                 LgGroupedRow(
