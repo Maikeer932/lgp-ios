@@ -47,10 +47,7 @@ struct LiuguangPlayerApp: App {
                     AppRootView(env: appEnv)
                 }
             }
-            .preferredColorScheme(appEnv.preferredColorScheme)
-            .onAppear {
-                appEnv.applyWindowInterfaceStyle(appEnv.appearanceMode)
-            }
+            .preferredColorScheme(.dark)
             .onChange(of: scenePhase) { newPhase in
                 if newPhase == .active {
                     LocalStreamProxy.shared.ensureListeningOnForeground()

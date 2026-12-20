@@ -277,7 +277,6 @@ struct SettingsScreenContent: View {
     var subtitlePrefText: String = "优先中文"
     var longPressSpeedText: String = "2.0x"
     var doubleTapSeekText: String = "10 秒"
-    var appearanceModeText: String = "夜间模式"
     var playerMaxCacheText: String = "已禁用"
     var localProxyEnabled: Bool = true
     var showDiagnostics: Bool = false
@@ -294,7 +293,6 @@ struct SettingsScreenContent: View {
     var onClickSubtitlePref: () -> Void = {}
     var onClickLongPressSpeed: () -> Void = {}
     var onClickDoubleTapSeek: () -> Void = {}
-    var onClickAppearanceMode: () -> Void = {}
     var onRefreshDiagnostics: () -> Void = {}
     var onClickDiagnostics: () -> Void = {}
     var onClickPlayerMaxCache: () -> Void = {}
@@ -410,18 +408,6 @@ struct SettingsScreenContent: View {
                                 }
                             }
 
-                            // 外观设置（日/夜间模式自由切换）
-                            LgGroupedSection(header: "外观") {
-                                LgGroupedRow(
-                                    title: "外观模式",
-                                    leadingSystemImage: "circle.lefthalf.filled",
-                                    trailing: .chevron(value: appearanceModeText),
-                                    showDivider: false,
-                                    onClick: onClickAppearanceMode
-                                )
-                                .accessibilityIdentifier("settings_appearance_row")
-                            }
-
                             // 缓存与诊断
                             LgGroupedSection(header: "缓存与诊断") {
                                 LgGroupedRow(
@@ -495,7 +481,6 @@ struct SettingsPlaceholderScreen: View {
     @State private var showSubtitleSheet: Bool = false
     @State private var showSpeedSheet: Bool = false
     @State private var showDoubleTapSheet: Bool = false
-    @State private var showAppearanceSheet: Bool = false
     @State private var showMaxCacheSheet: Bool = false
     @State private var showDiagnosticsSheet: Bool = false
 
@@ -562,7 +547,6 @@ struct SettingsPlaceholderScreen: View {
                 subtitlePrefText: subtitlePref.label,
                 longPressSpeedText: MpvPipPolicy.formatSpeedValue(longPressSpeed),
                 doubleTapSeekText: "\(doubleTapSeekSec) 秒",
-                appearanceModeText: env.appearanceMode.label,
                 playerMaxCacheText: playerMaxCacheSummary,
                 localProxyEnabled: localProxyEnabled,
                 showDiagnostics: isE2EMode,
@@ -599,9 +583,6 @@ struct SettingsPlaceholderScreen: View {
                 onClickDoubleTapSeek: {
                     reloadPlaybackPrefs()
                     showDoubleTapSheet = true
-                },
-                onClickAppearanceMode: {
-                    showAppearanceSheet = true
                 },
                 onRefreshDiagnostics: { reloadDiagnostics() },
                 onClickDiagnostics: {
@@ -714,28 +695,6 @@ struct SettingsPlaceholderScreen: View {
                                 doubleTapSeekSec = sec
                                 env.sessionStore.doubleTapSeekSeconds = sec
                                 showDoubleTapSheet = false
-                            }
-                        )
-                    }
-                }
-            }
-
-            LgBottomSheet(
-                isPresented: $showAppearanceSheet,
-                title: nil,
-                fitContent: true,
-                maxHeightRatio: 0.68
-            ) {
-                VStack(spacing: 0) {
-                    ForEach(Array(AppAppearanceMode.allCases.enumerated()), id: \.element.rawValue) { idx, mode in
-                        let selected = mode == env.appearanceMode
-                        LgGroupedRow(
-                            title: mode.label,
-                            trailing: selected ? .value(text: "当前", color: LgColors.tint) : .none,
-                            showDivider: idx < AppAppearanceMode.allCases.count - 1,
-                            onClick: {
-                                env.setAppearanceMode(mode)
-                                showAppearanceSheet = false
                             }
                         )
                     }
