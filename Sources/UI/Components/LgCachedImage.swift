@@ -6,6 +6,7 @@ struct LgCachedImage: View {
     let url: URL?
     var contentMode: ContentMode = .fill
     var alignment: Alignment = .center
+    let allowsUpscaling: Bool
     var onLoaded: ((UIImage) -> Void)? = nil
 
     @State private var loadedImage: UIImage?
@@ -15,11 +16,13 @@ struct LgCachedImage: View {
         url: URL?,
         contentMode: ContentMode = .fill,
         alignment: Alignment = .center,
+        allowsUpscaling: Bool = true,
         onLoaded: ((UIImage) -> Void)? = nil
     ) {
         self.url = url
         self.contentMode = contentMode
         self.alignment = alignment
+        self.allowsUpscaling = allowsUpscaling
         self.onLoaded = onLoaded
         if let url, let cached = LgImageCache.shared.cachedImage(for: url) {
             _loadedImage = State(initialValue: cached)
@@ -34,7 +37,11 @@ struct LgCachedImage: View {
                     Image(uiImage: image)
                         .resizable()
                         .aspectRatio(contentMode: contentMode)
-                        .frame(width: geo.size.width, height: geo.size.height, alignment: alignment)
+                        .frame(
+                            width: allowsUpscaling ? geo.size.width : min(geo.size.width, image.size.width),
+                            height: allowsUpscaling ? geo.size.height : min(geo.size.height, image.size.height),
+                            alignment: alignment
+                        )
                         .clipped()
                 } else {
                     Color.clear

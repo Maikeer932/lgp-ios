@@ -493,7 +493,8 @@ struct LgDetailExtendedPosterBackdrop: View {
                 .frame(width: width, height: extendedHeight)
                 .overlay {
                     if let posterURL {
-                        LgCachedImage(url: posterURL, contentMode: .fill, alignment: .top)
+                        // 延伸区域仅用于渐隐，不能为填满它而放大或裁切封面。
+                        LgCachedImage(url: posterURL, contentMode: .fit, alignment: .top, allowsUpscaling: false)
                     }
                 }
                 .clipped()
