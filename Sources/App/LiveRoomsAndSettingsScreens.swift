@@ -611,7 +611,7 @@ struct SettingsPlaceholderScreen: View {
 
             LgBottomSheet(
                 isPresented: $showDecodeSheet,
-                title: "解码方式",
+                title: nil,
                 fitContent: true,
                 maxHeightRatio: 0.68
             ) {
@@ -634,7 +634,7 @@ struct SettingsPlaceholderScreen: View {
 
             LgBottomSheet(
                 isPresented: $showSubtitleSheet,
-                title: "字幕偏好",
+                title: nil,
                 fitContent: true,
                 maxHeightRatio: 0.68
             ) {
@@ -657,7 +657,7 @@ struct SettingsPlaceholderScreen: View {
 
             LgBottomSheet(
                 isPresented: $showSpeedSheet,
-                title: "长按倍速",
+                title: nil,
                 fitContent: true,
                 maxHeightRatio: 0.68
             ) {
@@ -680,7 +680,7 @@ struct SettingsPlaceholderScreen: View {
 
             LgBottomSheet(
                 isPresented: $showDoubleTapSheet,
-                title: "双击快进 / 快退",
+                title: nil,
                 fitContent: true,
                 maxHeightRatio: 0.68
             ) {

@@ -556,6 +556,7 @@ struct PlayerCoreScreen: View {
                     fullscreenAspect: currentScreenFullscreenAspect
                 )
                 pipController.onPipActiveChanged = { active in
+                    controller.isPictureInPictureActive = active
                     if active {
                         if !isPortraitMode {
                             isPortraitMode = true
@@ -568,7 +569,9 @@ struct PlayerCoreScreen: View {
                         }
                     }
                 }
-                pipController.setAutoStartEnabled(!controller.isPaused && controller.errorMessage == nil)
+                let allowAutoPip = !controller.isPaused && controller.errorMessage == nil
+                controller.autoPipEnabled = allowAutoPip
+                pipController.setAutoStartEnabled(allowAutoPip)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                     pipController.prepareIfReady()
                 }
@@ -585,7 +588,9 @@ struct PlayerCoreScreen: View {
             )
         }
         .onChange(of: controller.isPaused) { paused in
-            pipController.setAutoStartEnabled(!paused && controller.errorMessage == nil)
+            let allowAutoPip = !paused && controller.errorMessage == nil
+            controller.autoPipEnabled = allowAutoPip
+            pipController.setAutoStartEnabled(allowAutoPip)
         }
         .onChange(of: controller.isBuffering) { buffering in
             if !buffering {
@@ -742,6 +747,7 @@ struct PlayerCoreScreen: View {
                             fullscreenAspect: currentScreenFullscreenAspect
                         )
                         pipController.onPipActiveChanged = { active in
+                            controller.isPictureInPictureActive = active
                             if active {
                                 if !isPortraitMode {
                                     isPortraitMode = true

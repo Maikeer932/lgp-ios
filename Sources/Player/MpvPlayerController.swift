@@ -158,7 +158,10 @@ final class MpvPlayerController: ObservableObject {
     private var subtitleDownloadTask: Task<Void, Never>?
     private var proxyFirstByteWatchdogTask: Task<Void, Never>?
     private var noFirstFrameWatchdogTask: Task<Void, Never>?
+    var isPictureInPictureActive: Bool = false
+    var autoPipEnabled: Bool = false
     private var backgroundObserver: NSObjectProtocol?
+    private var backgroundPauseCheckTask: Task<Void, Never>?
 
     init(
         apiClient: EmbyApiClient,
@@ -1839,6 +1842,20 @@ final class MpvPlayerController: ObservableObject {
 
     private func handleEnterBackground() {
         guard !isShuttingDown, !isPaused else { return }
+        if isPictureInPictureActive {
+            return
+        }
+        if autoPipEnabled {
+            backgroundPauseCheckTask?.cancel()
+            backgroundPauseCheckTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                guard !Task.isCancelled, let self, !self.isShuttingDown else { return }
+                if !self.isPictureInPictureActive && !self.isPaused {
+                    self.setPaused(true)
+                }
+            }
+            return
+        }
         setPaused(true)
     }
 

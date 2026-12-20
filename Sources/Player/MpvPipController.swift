@@ -200,6 +200,7 @@ final class MpvPipController: NSObject, ObservableObject, AVPictureInPictureCont
         Task { @MainActor in
             self.isPipActive = true
             self.moveMetalViewToPip()
+            self.onPipActiveChanged?(true)
         }
     }
 
