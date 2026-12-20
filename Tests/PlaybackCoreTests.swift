@@ -189,4 +189,29 @@ final class PlaybackCoreTests: XCTestCase {
         XCTAssertEqual(VideoAspectMode.ratio16_9.mpvProperties.aspectOverride, "16:9")
         XCTAssertEqual(VideoAspectMode.original.mpvProperties.unscaled, "yes")
     }
+
+    func testMpvPipPolicyAndFixedSpeedFormatting() {
+        let fillSize = MpvPipPolicy.computePreferredContentSize(
+            aspectMode: .fill,
+            videoWidth: 1920,
+            videoHeight: 1080,
+            fullscreenAspect: 2400.0 / 1080.0
+        )
+        XCTAssertEqual(Double(fillSize.width / fillSize.height), 2.222, accuracy: 0.01)
+
+        let fitSize = MpvPipPolicy.computePreferredContentSize(
+            aspectMode: .fit,
+            videoWidth: 1920,
+            videoHeight: 1080,
+            fullscreenAspect: 2400.0 / 1080.0
+        )
+        XCTAssertEqual(Double(fitSize.width / fitSize.height), 16.0 / 9.0, accuracy: 0.01)
+
+        XCTAssertFalse(MpvPipPolicy.isCustomFixedSpeed(1.0))
+        XCTAssertEqual(MpvPipPolicy.formatFixedSpeedButtonLabel(1.0), "倍速")
+        XCTAssertTrue(MpvPipPolicy.isCustomFixedSpeed(1.5))
+        XCTAssertEqual(MpvPipPolicy.formatFixedSpeedButtonLabel(1.5), "1.5x")
+        XCTAssertEqual(MpvPipPolicy.formatFixedSpeedButtonLabel(0.75), "0.75x")
+        XCTAssertEqual(MpvPipPolicy.formatFixedSpeedButtonLabel(2.0), "2.0x")
+    }
 }

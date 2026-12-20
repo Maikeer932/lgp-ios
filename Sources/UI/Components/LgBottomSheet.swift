@@ -5,10 +5,8 @@ enum LgSheetDetent {
     case full
 }
 
-/// 底部弹层（1:1 照抄安卓 LgBottomSheet.kt & 规格 §4.14）。
-/// 支持两种高度模式：
-/// - `fitContent: true`：高度跟随内容，最高不超过屏幕 `maxHeightRatio`（默认 60%）；
-/// - `fitContent: false`：经典的半屏/全屏两段式抽屉。
+/// 居中自适应玻璃弹出弹窗（与安卓 0.5.9 LgBottomSheet 1:1 同步，彻底解决横竖屏设置弹出不全与截断问题）。
+/// 保留原有参数签名以零破坏兼容所有设置页、播放页与截图调用点。
 struct LgBottomSheet<Content: View>: View {
     @Binding var isPresented: Bool
     var title: String? = nil
@@ -17,139 +15,92 @@ struct LgBottomSheet<Content: View>: View {
     var initialDetent: LgSheetDetent = .half
     var allowFullExpand: Bool = true
     var fitContent: Bool = false
-    var maxHeightRatio: CGFloat = 0.60
+    var maxHeightRatio: CGFloat = 0.86
     var useMaterial: Bool = true
-    var topCornerRadius: CGFloat = LgShapes.sheetTopRadius
+    var topCornerRadius: CGFloat = 24
     @ViewBuilder let content: () -> Content
 
     @Environment(\.lgDecorativeMotionEnabled) private var motionEnabled
-    @State private var detent: LgSheetDetent = .half
-    @State private var dragTranslation: CGFloat = 0
 
     var body: some View {
         if isPresented {
             GeometryReader { proxy in
-                let sheetHeight = proxy.size.height * 0.92
-                let halfOffset = sheetHeight * 0.45
-                let baseOffset = (detent == .full && allowFullExpand) ? 0 : halfOffset
-                let currentOffset = fitContent ? max(0, dragTranslation) : max(0, baseOffset + dragTranslation)
-                let sheetShape = LgTopRoundedRectangle(radius: topCornerRadius)
-                let maxFitHeight = proxy.size.height * maxHeightRatio
+                let isLandscape = proxy.size.width > proxy.size.height
+                let dialogWidth: CGFloat = isLandscape
+                    ? min(max(proxy.size.width * 0.60, 340), 460)
+                    : min(max(proxy.size.width - 36, 280), 460)
+                let effectiveMaxRatio = max(maxHeightRatio, 0.84)
+                let dialogMaxHeight = max(proxy.size.height * effectiveMaxRatio, 240)
+                let dialogShape = RoundedRectangle(cornerRadius: topCornerRadius, style: .continuous)
 
-                ZStack(alignment: .bottom) {
+                ZStack {
                     LgColors.modalScrim
                         .ignoresSafeArea()
                         .onTapGesture {
                             dismiss()
                         }
 
-                    sheetBody(sheetShape: sheetShape, sheetHeight: sheetHeight, maxFitHeight: maxFitHeight)
-                        .offset(y: currentOffset)
-                        .gesture(
-                            DragGesture()
-                                .onChanged { value in
-                                    dragTranslation = value.translation.height
+                    VStack(alignment: .leading, spacing: 0) {
+                        if let title, !title.isEmpty {
+                            HStack(alignment: .center, spacing: 10) {
+                                Text(title)
+                                    .lgTextStyle(LgType.title3)
+                                    .foregroundColor(LgColors.label)
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                                if let trailingTitle, let onTrailingTap {
+                                    Text(trailingTitle)
+                                        .lgTextStyle(LgType.subhead.withWeight(.medium))
+                                        .foregroundColor(LgColors.label)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .lgLiquidGlassButton(
+                                            shape: Capsule(style: .continuous),
+                                            fill: LgLiquidGlassDefaults.clearFill,
+                                            useMaterial: false,
+                                            action: onTrailingTap
+                                        )
                                 }
-                                .onEnded { value in
-                                    withAnimation(motionEnabled ? LgMotion.springStandard : LgMotion.fadeFast) {
-                                        dragTranslation = 0
-                                        if fitContent {
-                                            if value.translation.height > 90 || value.predictedEndTranslation.height > 140 {
-                                                isPresented = false
-                                            }
-                                        } else {
-                                            let predicted = baseOffset + value.predictedEndTranslation.height
-                                            let dismissThreshold = halfOffset + (sheetHeight - halfOffset) * 0.30
-                                            if predicted > dismissThreshold || value.translation.height > 140 {
-                                                isPresented = false
-                                            } else if allowFullExpand && predicted < halfOffset * 0.55 {
-                                                detent = .full
-                                            } else {
-                                                detent = .half
-                                            }
-                                        }
-                                    }
+                                Button(action: dismiss) {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundColor(LgColors.label2)
+                                        .frame(width: 32, height: 32)
+                                        .background(Color.white.opacity(0.10), in: Circle())
                                 }
-                        )
-                }
-                .onAppear {
-                    detent = initialDetent
-                    dragTranslation = 0
-                }
-            }
-            .ignoresSafeArea(edges: .bottom)
-            .transition(.opacity)
-        }
-    }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("关闭")
+                            }
+                            .padding(.leading, LgSpacing.pageHorizontal)
+                            .padding(.trailing, LgSpacing.s12)
+                            .padding(.top, LgSpacing.s16)
+                            .padding(.bottom, LgSpacing.s12)
+                        } else {
+                            Spacer().frame(height: LgSpacing.s12)
+                        }
 
-    @ViewBuilder
-    private func sheetBody(sheetShape: LgTopRoundedRectangle, sheetHeight: CGFloat, maxFitHeight: CGFloat) -> some View {
-        let safeBottom = LgBottomBarMetrics.safeAreaBottom
-        let headerAndBody = VStack(alignment: .leading, spacing: 0) {
-            // 顶部拖动条 36×5
-            HStack {
-                Spacer()
-                Capsule(style: .continuous)
-                    .fill(LgColors.sheetHandleColor)
-                    .frame(width: LgSpacing.sheetHandleWidth, height: LgSpacing.sheetHandleHeight)
-                Spacer()
-            }
-            .padding(.top, LgSpacing.s8)
-            .padding(.bottom, LgSpacing.s12)
-
-            if let title, !title.isEmpty {
-                HStack(alignment: .center) {
-                    Text(title)
-                        .lgTextStyle(LgType.title2)
-                        .foregroundColor(LgColors.label)
-                    Spacer()
-                    if let trailingTitle, let onTrailingTap {
-                        Text(trailingTitle)
-                            .lgTextStyle(LgType.subhead.withWeight(.medium))
-                            .foregroundColor(LgColors.label)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .lgLiquidGlassButton(
-                                shape: Capsule(style: .continuous),
-                                fill: LgLiquidGlassDefaults.clearFill,
-                                useMaterial: false,
-                                action: onTrailingTap
-                            )
+                        content()
+                            .padding(.bottom, LgSpacing.s12)
                     }
-                }
-                .padding(.horizontal, LgSpacing.pageHorizontal)
-                .padding(.vertical, LgSpacing.s4)
-                Spacer().frame(height: LgSpacing.s8)
-            }
-
-            if fitContent {
-                content()
-                    .padding(.bottom, max(safeBottom, 16) + 6)
-            } else {
-                content()
-                Spacer(minLength: 0)
-            }
-        }
-        .frame(maxWidth: .infinity)
-
-        Group {
-            if fitContent {
-                headerAndBody
+                    .frame(width: dialogWidth, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxHeight: maxFitHeight, alignment: .top)
-            } else {
-                headerAndBody
-                    .frame(height: sheetHeight)
+                    .frame(maxHeight: dialogMaxHeight, alignment: .top)
+                    .lgNativeGlass(
+                        in: dialogShape,
+                        tint: LgColors.glassSheetBg,
+                        interactive: false,
+                        fallbackFill: useMaterial ? LgColors.glassSheetBg : LgColors.glassFallbackSheetFill,
+                        fallbackBorder: Color.white.opacity(0.14),
+                        fallbackUseMaterial: useMaterial
+                    )
+                    .clipShape(dialogShape)
+                    .shadow(color: Color.black.opacity(0.45), radius: 24, x: 0, y: 12)
+                }
+                .frame(width: proxy.size.width, height: proxy.size.height)
             }
+            .ignoresSafeArea()
+            .transition(.opacity.combined(with: .scale(scale: 0.95)))
         }
-        .lgNativeGlass(
-            in: sheetShape,
-            tint: LgColors.glassSheetBg,
-            interactive: false,
-            fallbackFill: useMaterial ? LgColors.glassSheetBg : LgColors.glassFallbackSheetFill,
-            fallbackBorder: Color.white.opacity(0.14),
-            fallbackUseMaterial: useMaterial
-        )
     }
 
     private func dismiss() {
@@ -159,23 +110,15 @@ struct LgBottomSheet<Content: View>: View {
     }
 }
 
-/// 静态预览用底部弹层卡片（供组件总览页展示样式）。
+/// 静态预览用弹窗卡片（供组件总览页展示样式）。
 struct LgBottomSheetCardPreview: View {
     var title: String
     var bodyText: String
     var useMaterial: Bool = true
 
     var body: some View {
-        let shape = LgShapes.sheetTop
+        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
         VStack(alignment: .leading, spacing: LgSpacing.s8) {
-            HStack {
-                Spacer()
-                Capsule(style: .continuous)
-                    .fill(LgColors.sheetHandleColor)
-                    .frame(width: LgSpacing.sheetHandleWidth, height: LgSpacing.sheetHandleHeight)
-                Spacer()
-            }
-            .padding(.top, LgSpacing.s8)
             Text(title)
                 .lgTextStyle(LgType.title3)
                 .foregroundColor(LgColors.label)
@@ -184,14 +127,14 @@ struct LgBottomSheetCardPreview: View {
                 .foregroundColor(LgColors.label2)
         }
         .padding(.horizontal, LgSpacing.pageHorizontal)
-        .padding(.bottom, LgSpacing.s16)
+        .padding(.vertical, LgSpacing.s16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .lgNativeGlass(
             in: shape,
             tint: LgColors.glassSheetBg,
             interactive: false,
             fallbackFill: useMaterial ? LgColors.glassSheetBg : LgColors.glassFallbackSheetFill,
-            fallbackBorder: Color.white.opacity(0.12),
+            fallbackBorder: Color.white.opacity(0.14),
             fallbackUseMaterial: useMaterial
         )
     }

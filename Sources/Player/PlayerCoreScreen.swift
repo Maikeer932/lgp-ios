@@ -5,6 +5,7 @@ import UIKit
 struct PlayerCoreScreen: View {
     @StateObject private var controller: MpvPlayerController
     @StateObject private var watchRoomClient: WatchRoomClient
+    @StateObject private var pipController = MpvPipController()
     private let sessionStore: SessionStore
     private let initialItemId: String
     private let initialResumeTicks: Int64
@@ -18,9 +19,12 @@ struct PlayerCoreScreen: View {
     @State private var showOverlay: Bool = true
     @State private var showDiagOverlay: Bool = false
     @State private var showTrackSheet: Bool = false
+    @State private var showSpeedSheet: Bool = false
     @State private var draggingProgress: Double? = nil
     @State private var isPortraitMode: Bool = false
     @State private var storedRenderPreset: PlayerRenderPreset = PlayerRenderPreset.stored
+    @State private var fixedBaseSpeed: Double
+    @State private var lastFullscreenAspect: Double = 0.0
 
     // 一起看状态
     @State private var watchPartyActive: Bool
@@ -73,6 +77,8 @@ struct PlayerCoreScreen: View {
         self.onToggleOrientation = onToggleOrientation
         _watchPartyActive = State(initialValue: createWatchRoom || (joinWatchRoomCode?.isEmpty == false))
         _currentPlaybackSpeed = State(initialValue: initialSpeed)
+        _fixedBaseSpeed = State(initialValue: initialSpeed)
+        _showDiagOverlay = State(initialValue: sessionStore.isDiagnosticsEnabled)
         _controller = StateObject(
             wrappedValue: MpvPlayerController(
                 apiClient: apiClient,
@@ -95,12 +101,17 @@ struct PlayerCoreScreen: View {
     }
 
     var body: some View {
+        GeometryReader { screenGeo in
+        let screenLong = max(screenGeo.size.width, screenGeo.size.height)
+        let screenShort = max(1, min(screenGeo.size.width, screenGeo.size.height))
+        let computedFullscreenAspect = Double(screenLong / screenShort)
         ZStack {
             Color.black.ignoresSafeArea()
 
             MpvVideoViewRepresentable(
                 renderPreset: controller.activeRenderPreset,
                 lockDrawableAfterFirstFrame: controller.playbackRestarted,
+                pipController: pipController,
                 onLayoutStats: { count, bounds, drawable, scale, nativeScale in
                     controller.updateLayoutStats(
                         count: count,
@@ -122,6 +133,7 @@ struct PlayerCoreScreen: View {
                 currentPositionProvider: { controller.positionSeconds },
                 durationProvider: { controller.durationSeconds },
                 longPressInitialSpeed: sessionStore.longPressSpeed,
+                baseSpeed: fixedBaseSpeed,
                 onSingleTap: {
                     withAnimation(LgMotion.fadeFast) {
                         showOverlay.toggle()
@@ -385,6 +397,39 @@ struct PlayerCoreScreen: View {
                                 }
                             )
                         }
+                        // 固定倍速胶囊按钮（对齐安卓 0.5.8+：1.0x 显示“倍速”，非 1.0x 高亮显示当前档位）
+                        let speedHighlighted = MpvPipPolicy.isCustomFixedSpeed(fixedBaseSpeed)
+                        Button {
+                            if isRestrictedMemberNow {
+                                showAspectToast("由房主控制播放倍速")
+                                return
+                            }
+                            showSpeedSheet = true
+                            overlayAutoHideTask?.cancel()
+                        } label: {
+                            Text(MpvPipPolicy.formatFixedSpeedButtonLabel(fixedBaseSpeed))
+                                .lgTextStyle(
+                                    LgType.footnote.withWeight(speedHighlighted ? .semibold : .medium),
+                                    tabularNums: true
+                                )
+                                .foregroundColor(speedHighlighted ? LgColors.tint : .white)
+                                .padding(.horizontal, 12)
+                                .frame(height: 36)
+                                .background(
+                                    speedHighlighted ? LgColors.tint.opacity(0.22) : Color.black.opacity(0.50),
+                                    in: Capsule(style: .continuous)
+                                )
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .strokeBorder(
+                                            speedHighlighted ? LgColors.tint.opacity(0.65) : Color.white.opacity(0.20),
+                                            lineWidth: 1
+                                        )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("player_speed_button")
+
                         LgLiquidGlassIconButton(
                             systemName: "lock.open",
                             size: 40,
@@ -420,10 +465,36 @@ struct PlayerCoreScreen: View {
                             useMaterial: false
                         ) {
                             let next = controller.cycleAspectMode()
+                            pipController.updatePreferredContentSize(
+                                aspectMode: next,
+                                videoWidth: controller.videoWidth,
+                                videoHeight: controller.videoHeight,
+                                fullscreenAspect: computedFullscreenAspect
+                            )
                             showAspectToast("画面比例：\(next.label)")
                             scheduleOverlayAutoHide()
                         }
                         .accessibilityIdentifier("player_aspect_button")
+                        if pipController.isPipSupported {
+                            LgLiquidGlassIconButton(
+                                systemName: pipController.isPipActive ? "pip.exit" : "pip.enter",
+                                size: 40,
+                                iconSize: 18,
+                                iconTint: .white,
+                                darkScrim: true,
+                                useMaterial: false
+                            ) {
+                                pipController.updatePreferredContentSize(
+                                    aspectMode: controller.aspectMode,
+                                    videoWidth: controller.videoWidth,
+                                    videoHeight: controller.videoHeight,
+                                    fullscreenAspect: computedFullscreenAspect
+                                )
+                                pipController.togglePip()
+                                scheduleOverlayAutoHide()
+                            }
+                            .accessibilityIdentifier("player_pip_button")
+                        }
                         }
                     }
                     .padding(.horizontal, 20)
@@ -562,16 +633,63 @@ struct PlayerCoreScreen: View {
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
 
-            // S5：字幕切换弹层（第一项固定为「关闭字幕」，当前选中项打勾）
+            // 固定倍速选择居中弹窗（4 列紧凑网格，7 档一屏全显，对齐安卓 0.5.9+）
+            LgBottomSheet(
+                isPresented: $showSpeedSheet,
+                title: "播放倍速",
+                fitContent: true,
+                maxHeightRatio: 0.86
+            ) {
+                let speedColumns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
+                LazyVGrid(columns: speedColumns, spacing: 8) {
+                    ForEach(PlaybackSpeedSession.presetSpeeds, id: \.self) { speed in
+                        let selected = abs(speed - fixedBaseSpeed) < 0.01
+                        Button {
+                            fixedBaseSpeed = speed
+                            currentPlaybackSpeed = speed
+                            controller.setPlaybackSpeed(speed)
+                            emitHostState(reason: "speed", explicitSpeed: speed)
+                            showAspectToast("倍速 \(MpvPipPolicy.formatSpeedValue(speed))")
+                            showSpeedSheet = false
+                            scheduleOverlayAutoHide()
+                        } label: {
+                            Text(MpvPipPolicy.formatSpeedValue(speed))
+                                .lgTextStyle(
+                                    LgType.subhead.withWeight(selected ? .semibold : .medium),
+                                    tabularNums: true
+                                )
+                                .foregroundColor(selected ? LgColors.tint : LgColors.label)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 44)
+                                .background(
+                                    selected ? LgColors.tint.opacity(0.22) : Color.white.opacity(0.06),
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(
+                                            selected ? LgColors.tint : Color.white.opacity(0.10),
+                                            lineWidth: 1
+                                        )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+            }
+
+            // S5：字幕与音轨切换弹窗（居中自适应完整显示）
             LgBottomSheet(
                 isPresented: $showTrackSheet,
-                title: "字幕",
+                title: controller.audioTracks.count > 1 ? "字幕与音轨" : "字幕",
                 fitContent: true,
-                maxHeightRatio: 0.78
+                maxHeightRatio: 0.86
             ) {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 14) {
-                        LgGroupedSection {
+                        LgGroupedSection(header: controller.audioTracks.count > 1 ? "字幕" : nil) {
                             let isSubOff = (controller.activeSubtitleId == "no" || controller.activeSubtitleId.isEmpty)
                             LgGroupedRow(
                                 title: "关闭字幕",
@@ -608,6 +726,25 @@ struct PlayerCoreScreen: View {
                                 .lgTextStyle(LgType.footnote)
                                 .foregroundColor(LgColors.label2)
                                 .padding(.horizontal, 20)
+                        }
+                        if controller.audioTracks.count > 1 {
+                            LgGroupedSection(header: "音轨") {
+                                ForEach(Array(controller.audioTracks.enumerated()), id: \.element.id) { idx, track in
+                                    LgGroupedRow(
+                                        title: track.displayLabel(),
+                                        leadingSystemImage: track.isSelected ? "checkmark.circle.fill" : "waveform",
+                                        leadingIconTint: track.isSelected ? LgColors.tint : nil,
+                                        titleColor: track.isSelected ? LgColors.tint : nil,
+                                        trailing: track.isSelected ? .value(text: "✓", color: LgColors.tint) : .none,
+                                        showDivider: idx < controller.audioTracks.count - 1,
+                                        onClick: {
+                                            controller.selectAudioTrack(id: track.id)
+                                            showTrackSheet = false
+                                        }
+                                    )
+                                }
+                            }
+                            .padding(.horizontal, 16)
                         }
                     }
                     .padding(.vertical, 8)
@@ -742,15 +879,37 @@ struct PlayerCoreScreen: View {
                 if watchPartyActive && !appliedInitialRoomFlags && joinWatchRoomCode != nil {
                     appliedInitialRoomFlags = true
                     if abs(initialSpeed - 1.0) > MemberSyncPolicy.speedEpsilon {
+                        fixedBaseSpeed = initialSpeed
                         currentPlaybackSpeed = initialSpeed
                         controller.setPlaybackSpeed(initialSpeed)
                     }
                     if initialPaused && !controller.isPaused {
                         controller.setPaused(true)
                     }
+                } else if !isRestrictedMemberNow && MpvPipPolicy.isCustomFixedSpeed(fixedBaseSpeed) {
+                    controller.setPlaybackSpeed(fixedBaseSpeed)
                 }
+                lastFullscreenAspect = computedFullscreenAspect
+                pipController.updatePreferredContentSize(
+                    aspectMode: controller.aspectMode,
+                    videoWidth: controller.videoWidth,
+                    videoHeight: controller.videoHeight,
+                    fullscreenAspect: computedFullscreenAspect
+                )
                 evaluateMemberSync()
             }
+        }
+        .onChange(of: controller.videoWidth) { _ in
+            lastFullscreenAspect = computedFullscreenAspect
+            pipController.updatePreferredContentSize(
+                aspectMode: controller.aspectMode,
+                videoWidth: controller.videoWidth,
+                videoHeight: controller.videoHeight,
+                fullscreenAspect: computedFullscreenAspect
+            )
+        }
+        .onChange(of: controller.isPaused) { paused in
+            pipController.setAutoStartEnabled(!paused && controller.errorMessage == nil)
         }
         .onChange(of: controller.isBuffering) { buffering in
             if !buffering {
@@ -782,6 +941,7 @@ struct PlayerCoreScreen: View {
             }
         }
         .onDisappear {
+            pipController.stopPipIfNeeded()
             watchRoomClient.leaveAndClose()
             restoreInitialBrightnessIfNeeded()
             doubleTapToastTask?.cancel()
@@ -789,6 +949,8 @@ struct PlayerCoreScreen: View {
             overlayAutoHideTask?.cancel()
             controller.shutdown()
         }
+        }
+        .ignoresSafeArea()
     }
 
     private func scheduleOverlayAutoHide() {
@@ -797,7 +959,7 @@ struct PlayerCoreScreen: View {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                if showOverlay && !isScreenLocked && !showTrackSheet && draggingProgress == nil && !controller.isPaused {
+                if showOverlay && !isScreenLocked && !showTrackSheet && !showSpeedSheet && draggingProgress == nil && !controller.isPaused {
                     withAnimation(LgMotion.fadeFast) {
                         showOverlay = false
                     }

@@ -11,6 +11,7 @@ struct PlayerGestureOverlay: UIViewRepresentable {
     var currentPositionProvider: () -> Double
     var durationProvider: () -> Double
     var longPressInitialSpeed: Double
+    var baseSpeed: Double = 1.0
 
     var onSingleTap: () -> Void
     var onToggleUnlockButton: () -> Void
@@ -40,6 +41,7 @@ struct PlayerGestureOverlay: UIViewRepresentable {
 
     func updateUIView(_ uiView: GestureSurfaceView, context: Context) {
         context.coordinator.parent = self
+        context.coordinator.syncBaseSpeed(baseSpeed)
         uiView.coordinator = context.coordinator
     }
 
@@ -255,6 +257,11 @@ struct PlayerGestureOverlay: UIViewRepresentable {
 
         init(parent: PlayerGestureOverlay) {
             self.parent = parent
+            self.speedSession.setBaseSpeed(parent.baseSpeed)
+        }
+
+        func syncBaseSpeed(_ speed: Double) {
+            speedSession.setBaseSpeed(speed)
         }
 
         func handleSingleTap() {

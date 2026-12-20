@@ -94,26 +94,48 @@ final class MpvMetalLayerView: UIView {
     }
 }
 
+final class MpvMetalHostContainerView: UIView {
+    let metalView = MpvMetalLayerView(frame: .zero)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        clipsToBounds = true
+        metalView.frame = bounds
+        metalView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(metalView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
 struct MpvVideoViewRepresentable: UIViewRepresentable {
     var renderPreset: PlayerRenderPreset = .preset8
     var lockDrawableAfterFirstFrame: Bool = false
+    var pipController: MpvPipController? = nil
     var onLayoutStats: ((Int, CGSize, CGSize, CGFloat, CGFloat) -> Void)? = nil
     let onLayerReady: (CAMetalLayer) -> Void
 
-    func makeUIView(context: Context) -> MpvMetalLayerView {
-        let view = MpvMetalLayerView(frame: .zero)
+    func makeUIView(context: Context) -> MpvMetalHostContainerView {
+        let host = MpvMetalHostContainerView(frame: .zero)
+        let view = host.metalView
         view.renderPreset = renderPreset
         view.lockDrawableAfterFirstFrame = lockDrawableAfterFirstFrame
         view.onLayoutStats = onLayoutStats
         DispatchQueue.main.async {
+            pipController?.attach(hostContainerView: host, metalView: view)
             onLayerReady(view.metalLayer)
         }
-        return view
+        return host
     }
 
-    func updateUIView(_ uiView: MpvMetalLayerView, context: Context) {
-        uiView.renderPreset = renderPreset
-        uiView.lockDrawableAfterFirstFrame = lockDrawableAfterFirstFrame
-        uiView.onLayoutStats = onLayoutStats
+    func updateUIView(_ uiView: MpvMetalHostContainerView, context: Context) {
+        let view = uiView.metalView
+        view.renderPreset = renderPreset
+        view.lockDrawableAfterFirstFrame = lockDrawableAfterFirstFrame
+        view.onLayoutStats = onLayoutStats
+        pipController?.attach(hostContainerView: uiView, metalView: view)
     }
 }

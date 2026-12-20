@@ -273,6 +273,10 @@ struct SettingsScreenContent: View {
     let isConnected: Bool
     let routes: [SettingsRouteRowUi]
     let diskCacheMB: Double
+    var decodeModeText: String = "硬解"
+    var subtitlePrefText: String = "优先中文"
+    var longPressSpeedText: String = "2.0x"
+    var doubleTapSeekText: String = "10 秒"
     var playerMaxCacheText: String = "已禁用"
     var localProxyEnabled: Bool = true
     var showDiagnostics: Bool = false
@@ -280,11 +284,17 @@ struct SettingsScreenContent: View {
     var imageNetworkCount: Int = 0
     var worstPerMinutePath: String = ""
     var worstPerMinuteCount: Int = 0
+    var versionName: String = "0.5.1"
     var scrollToTopToken: Int = 0
 
     var onManageServers: () -> Void = {}
     var onSelectRoute: (Int) -> Void = { _ in }
+    var onClickDecodeMode: () -> Void = {}
+    var onClickSubtitlePref: () -> Void = {}
+    var onClickLongPressSpeed: () -> Void = {}
+    var onClickDoubleTapSeek: () -> Void = {}
     var onRefreshDiagnostics: () -> Void = {}
+    var onClickDiagnostics: () -> Void = {}
     var onClickPlayerMaxCache: () -> Void = {}
     var onToggleLocalProxy: () -> Void = {}
     var onClearDiskCache: () -> Void = {}
@@ -328,7 +338,48 @@ struct SettingsScreenContent: View {
                                 }
                             }
 
-                            // 诊断信息（仅在 E2E 模式下显示）
+                            // 播放设置（1:1 同步安卓 SettingsScreen.kt）
+                            LgGroupedSection(header: "播放") {
+                                LgGroupedRow(
+                                    title: "解码方式",
+                                    leadingSystemImage: "cpu",
+                                    trailing: .chevron(value: decodeModeText),
+                                    onClick: onClickDecodeMode
+                                )
+                                .accessibilityIdentifier("settings_decode_row")
+                                LgGroupedRow(
+                                    title: "字幕",
+                                    leadingSystemImage: "captions.bubble",
+                                    trailing: .chevron(value: subtitlePrefText),
+                                    onClick: onClickSubtitlePref
+                                )
+                                .accessibilityIdentifier("settings_subtitle_row")
+                                LgGroupedRow(
+                                    title: "长按倍速",
+                                    leadingSystemImage: "forward.fill",
+                                    trailing: .chevron(value: longPressSpeedText),
+                                    onClick: onClickLongPressSpeed
+                                )
+                                .accessibilityIdentifier("settings_speed_row")
+                                LgGroupedRow(
+                                    title: "双击快进 / 快退",
+                                    leadingSystemImage: "goforward.10",
+                                    trailing: .chevron(value: doubleTapSeekText),
+                                    onClick: onClickDoubleTapSeek
+                                )
+                                .accessibilityIdentifier("settings_double_tap_row")
+                                LgGroupedRow(
+                                    title: "最大缓存",
+                                    subtitle: "按 Wi-Fi / 移动网络预缓存，退出播放自动清除",
+                                    leadingSystemImage: "internaldrive",
+                                    trailing: .chevron(value: playerMaxCacheText),
+                                    showDivider: false,
+                                    onClick: onClickPlayerMaxCache
+                                )
+                                .accessibilityIdentifier("settings_max_cache_row")
+                            }
+
+                            // 诊断信息（仅在 E2E 模式下直接展开，常规模式在下方“缓存与诊断”点击查看）
                             if showDiagnostics {
                                 LgGroupedSection(header: "诊断信息（请求计数）") {
                                     LgGroupedRow(
@@ -357,8 +408,8 @@ struct SettingsScreenContent: View {
                                 }
                             }
 
-                            // 存储与账号
-                            LgGroupedSection(header: "缓存与账号") {
+                            // 缓存与诊断
+                            LgGroupedSection(header: "缓存与诊断") {
                                 LgGroupedRow(
                                     title: "本地流媒体中转",
                                     subtitle: localProxyEnabled ? "已开启（支持详情页预热与瞬时起播）" : "已关闭（mpv 直连源站，适合对比测速）",
@@ -371,18 +422,27 @@ struct SettingsScreenContent: View {
                                 )
                                 .accessibilityIdentifier("settings_local_proxy_row")
                                 LgGroupedRow(
-                                    title: "最大缓存",
-                                    subtitle: "按 Wi-Fi / 移动网络预缓存，退出播放自动清除",
-                                    leadingSystemImage: "internaldrive",
-                                    trailing: .chevron(value: playerMaxCacheText),
-                                    onClick: onClickPlayerMaxCache
-                                )
-                                .accessibilityIdentifier("settings_max_cache_row")
-                                LgGroupedRow(
                                     title: "清空图片磁盘缓存",
                                     subtitle: String(format: "已用 %.1f MB", diskCacheMB),
                                     leadingSystemImage: "trash",
                                     onClick: onClearDiskCache
+                                )
+                                LgGroupedRow(
+                                    title: "诊断信息",
+                                    leadingSystemImage: "waveform.path.ecg",
+                                    trailing: .chevron(value: nil),
+                                    showDivider: false,
+                                    onClick: onClickDiagnostics
+                                )
+                                .accessibilityIdentifier("settings_diagnostics_row")
+                            }
+
+                            // 账号与关于
+                            LgGroupedSection(header: "账号与关于") {
+                                LgGroupedRow(
+                                    title: "版本",
+                                    leadingSystemImage: "info.circle",
+                                    trailing: .value(text: "v\(versionName)", color: LgColors.label2)
                                 )
                                 LgGroupedRow(
                                     title: "退出当前账号",
@@ -417,22 +477,38 @@ struct SettingsPlaceholderScreen: View {
         apiCounts: [:], imageNetworkCount: 0, otherTopPaths: [], playbackInfoByReason: [:]
     )
     @State private var worstPerMinute: (path: String, count: Int) = ("", 0)
+    @State private var showDecodeSheet: Bool = false
+    @State private var showSubtitleSheet: Bool = false
+    @State private var showSpeedSheet: Bool = false
+    @State private var showDoubleTapSheet: Bool = false
     @State private var showMaxCacheSheet: Bool = false
+    @State private var showDiagnosticsSheet: Bool = false
+
+    @State private var decodeMode: DecodeModeOption = .hardware
+    @State private var subtitlePref: SubtitlePreference = .chinese
+    @State private var longPressSpeed: Double = SessionStore.defaultLongPressSpeed
+    @State private var doubleTapSeekSec: Int = SessionStore.defaultDoubleTapSeekSeconds
     @State private var maxCacheEnabled: Bool = false
     @State private var maxCacheWifiMb: Int = SessionStore.defaultPlayerMaxCacheWifiMb
     @State private var maxCacheMobileMb: Int = SessionStore.defaultPlayerMaxCacheMobileMb
     @State private var localProxyEnabled: Bool = true
+    @State private var playerDiagOverlayEnabled: Bool = false
 
     private var isE2EMode: Bool {
         CommandLine.arguments.contains("-e2e-reset")
             || ProcessInfo.processInfo.environment["LG_E2E_RESET"] == "1"
     }
 
-    private func reloadMaxCacheState() {
+    private func reloadPlaybackPrefs() {
+        decodeMode = env.sessionStore.decodeMode
+        subtitlePref = env.sessionStore.subtitlePreference
+        longPressSpeed = env.sessionStore.longPressSpeed
+        doubleTapSeekSec = env.sessionStore.doubleTapSeekSeconds
         maxCacheEnabled = env.sessionStore.isPlayerMaxCacheEnabled
         maxCacheWifiMb = env.sessionStore.playerMaxCacheWifiMb
         maxCacheMobileMb = env.sessionStore.playerMaxCacheMobileMb
         localProxyEnabled = env.sessionStore.isLocalProxyEnabled
+        playerDiagOverlayEnabled = env.sessionStore.isDiagnosticsEnabled
     }
 
     private var playerMaxCacheSummary: String {
@@ -443,7 +519,6 @@ struct SettingsPlaceholderScreen: View {
     }
 
     private func reloadDiagnostics() {
-        guard isE2EMode else { return }
         let sid = env.apiClient.activeServerId()
         snapshot = env.requestCounter.snapshot(serverId: sid)
         worstPerMinute = env.requestCounter.maxRequestsInOneMinute(serverId: sid)
@@ -468,6 +543,10 @@ struct SettingsPlaceholderScreen: View {
                 isConnected: active?.hasValidSession == true,
                 routes: routes,
                 diskCacheMB: Double(LgImageCache.shared.currentDiskUsageBytes()) / (1024 * 1024),
+                decodeModeText: decodeMode.label,
+                subtitlePrefText: subtitlePref.label,
+                longPressSpeedText: MpvPipPolicy.formatSpeedValue(longPressSpeed),
+                doubleTapSeekText: "\(doubleTapSeekSec) 秒",
                 playerMaxCacheText: playerMaxCacheSummary,
                 localProxyEnabled: localProxyEnabled,
                 showDiagnostics: isE2EMode,
@@ -475,6 +554,7 @@ struct SettingsPlaceholderScreen: View {
                 imageNetworkCount: snapshot.imageNetworkCount,
                 worstPerMinutePath: worstPerMinute.path,
                 worstPerMinuteCount: worstPerMinute.count,
+                versionName: env.sessionStore.appVersion,
                 scrollToTopToken: env.scrollToTopToken[.settings, default: 0],
                 onManageServers: { env.navPath.append(.manageServers) },
                 onSelectRoute: { idx in
@@ -488,9 +568,30 @@ struct SettingsPlaceholderScreen: View {
                     env.activeServerVersion += 1
                     env.bannerState.show("已切换线路", tone: .success)
                 },
+                onClickDecodeMode: {
+                    reloadPlaybackPrefs()
+                    showDecodeSheet = true
+                },
+                onClickSubtitlePref: {
+                    reloadPlaybackPrefs()
+                    showSubtitleSheet = true
+                },
+                onClickLongPressSpeed: {
+                    reloadPlaybackPrefs()
+                    showSpeedSheet = true
+                },
+                onClickDoubleTapSeek: {
+                    reloadPlaybackPrefs()
+                    showDoubleTapSheet = true
+                },
                 onRefreshDiagnostics: { reloadDiagnostics() },
+                onClickDiagnostics: {
+                    reloadDiagnostics()
+                    reloadPlaybackPrefs()
+                    showDiagnosticsSheet = true
+                },
                 onClickPlayerMaxCache: {
-                    reloadMaxCacheState()
+                    reloadPlaybackPrefs()
                     showMaxCacheSheet = true
                 },
                 onToggleLocalProxy: {
@@ -509,10 +610,159 @@ struct SettingsPlaceholderScreen: View {
             )
 
             LgBottomSheet(
+                isPresented: $showDecodeSheet,
+                title: "解码方式",
+                fitContent: true,
+                maxHeightRatio: 0.86
+            ) {
+                LgGroupedSection {
+                    ForEach(Array(DecodeModeOption.allCases.enumerated()), id: \.element.rawValue) { idx, mode in
+                        let selected = mode == decodeMode
+                        LgGroupedRow(
+                            title: mode.label,
+                            trailing: selected ? .value(text: "当前", color: LgColors.tint) : .none,
+                            showDivider: idx < DecodeModeOption.allCases.count - 1,
+                            onClick: {
+                                decodeMode = mode
+                                env.sessionStore.decodeMode = mode
+                                showDecodeSheet = false
+                            }
+                        )
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+            }
+
+            LgBottomSheet(
+                isPresented: $showSubtitleSheet,
+                title: "字幕偏好",
+                fitContent: true,
+                maxHeightRatio: 0.86
+            ) {
+                LgGroupedSection {
+                    ForEach(Array(SubtitlePreference.allCases.enumerated()), id: \.element.rawValue) { idx, pref in
+                        let selected = pref == subtitlePref
+                        LgGroupedRow(
+                            title: pref.label,
+                            trailing: selected ? .value(text: "当前", color: LgColors.tint) : .none,
+                            showDivider: idx < SubtitlePreference.allCases.count - 1,
+                            onClick: {
+                                subtitlePref = pref
+                                env.sessionStore.subtitlePreference = pref
+                                showSubtitleSheet = false
+                            }
+                        )
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+            }
+
+            LgBottomSheet(
+                isPresented: $showSpeedSheet,
+                title: "长按倍速",
+                fitContent: true,
+                maxHeightRatio: 0.86
+            ) {
+                LgGroupedSection {
+                    ForEach(Array(SessionStore.allowedLongPressSpeeds.enumerated()), id: \.element) { idx, spd in
+                        let selected = abs(spd - longPressSpeed) < 0.01
+                        LgGroupedRow(
+                            title: MpvPipPolicy.formatSpeedValue(spd),
+                            trailing: selected ? .value(text: "当前", color: LgColors.tint) : .none,
+                            showDivider: idx < SessionStore.allowedLongPressSpeeds.count - 1,
+                            onClick: {
+                                longPressSpeed = spd
+                                env.sessionStore.longPressSpeed = spd
+                                showSpeedSheet = false
+                            }
+                        )
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+            }
+
+            LgBottomSheet(
+                isPresented: $showDoubleTapSheet,
+                title: "双击快进 / 快退",
+                fitContent: true,
+                maxHeightRatio: 0.86
+            ) {
+                LgGroupedSection {
+                    ForEach(Array(SessionStore.allowedDoubleTapSeekSeconds.enumerated()), id: \.element) { idx, sec in
+                        let selected = sec == doubleTapSeekSec
+                        LgGroupedRow(
+                            title: "\(sec) 秒",
+                            trailing: selected ? .value(text: "当前", color: LgColors.tint) : .none,
+                            showDivider: idx < SessionStore.allowedDoubleTapSeekSeconds.count - 1,
+                            onClick: {
+                                doubleTapSeekSec = sec
+                                env.sessionStore.doubleTapSeekSeconds = sec
+                                showDoubleTapSheet = false
+                            }
+                        )
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+            }
+
+            LgBottomSheet(
+                isPresented: $showDiagnosticsSheet,
+                title: "诊断信息",
+                fitContent: true,
+                maxHeightRatio: 0.86
+            ) {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        LgGroupedSection(header: "播放页") {
+                            LgGroupedRow(
+                                title: "播放页诊断浮层",
+                                subtitle: "开启后播放视频时默认显示解码/帧率/缓存信息",
+                                trailing: .toggle(isOn: Binding(
+                                    get: { playerDiagOverlayEnabled },
+                                    set: { next in
+                                        playerDiagOverlayEnabled = next
+                                        env.sessionStore.isDiagnosticsEnabled = next
+                                    }
+                                )),
+                                showDivider: false
+                            )
+                        }
+                        LgGroupedSection(header: "本次会话请求计数") {
+                            LgGroupedRow(
+                                title: "API 请求总数",
+                                trailing: .value(text: "\(snapshot.totalApiCount)")
+                            )
+                            LgGroupedRow(
+                                title: "图片网络请求数",
+                                trailing: .value(text: "\(snapshot.imageNetworkCount)")
+                            )
+                            LgGroupedRow(
+                                title: "单接口 1 分钟峰值",
+                                subtitle: worstPerMinute.path.isEmpty ? "无" : worstPerMinute.path,
+                                trailing: .value(text: "\(worstPerMinute.count)")
+                            )
+                            LgGroupedRow(
+                                title: "刷新统计",
+                                leadingSystemImage: "arrow.clockwise",
+                                showDivider: false,
+                                onClick: { reloadDiagnostics() }
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                }
+            }
+
+            LgBottomSheet(
                 isPresented: $showMaxCacheSheet,
                 title: "播放器最大缓存",
                 fitContent: true,
-                maxHeightRatio: 0.78
+                maxHeightRatio: 0.86
             ) {
                 PlayerMaxCacheSheetContent(
                     enabled: $maxCacheEnabled,
@@ -535,12 +785,12 @@ struct SettingsPlaceholderScreen: View {
         }
         .onAppear {
             reloadDiagnostics()
-            reloadMaxCacheState()
+            reloadPlaybackPrefs()
         }
         .onChange(of: env.selectedTab) { tab in
             if tab == .settings {
                 reloadDiagnostics()
-                reloadMaxCacheState()
+                reloadPlaybackPrefs()
             }
         }
     }
