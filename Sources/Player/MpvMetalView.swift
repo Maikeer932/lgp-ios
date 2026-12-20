@@ -125,7 +125,7 @@ struct MpvVideoViewRepresentable: UIViewRepresentable {
         view.lockDrawableAfterFirstFrame = lockDrawableAfterFirstFrame
         view.onLayoutStats = onLayoutStats
         DispatchQueue.main.async {
-            pipController?.attach(hostContainerView: host, metalView: view)
+            pipController?.bindViews(hostContainerView: host, metalView: view)
             onLayerReady(view.metalLayer)
         }
         return host
@@ -136,6 +136,6 @@ struct MpvVideoViewRepresentable: UIViewRepresentable {
         view.renderPreset = renderPreset
         view.lockDrawableAfterFirstFrame = lockDrawableAfterFirstFrame
         view.onLayoutStats = onLayoutStats
-        pipController?.attach(hostContainerView: uiView, metalView: view)
+        pipController?.bindViews(hostContainerView: uiView, metalView: view)
     }
 }

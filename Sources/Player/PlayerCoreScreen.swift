@@ -680,75 +680,73 @@ struct PlayerCoreScreen: View {
                 .padding(.vertical, 6)
             }
 
-            // S5：字幕与音轨切换弹窗（居中自适应完整显示）
+            // S5：字幕与音轨切换弹窗（居中自适应紧凑显示）
             LgBottomSheet(
                 isPresented: $showTrackSheet,
                 title: controller.audioTracks.count > 1 ? "字幕与音轨" : "字幕",
                 fitContent: true,
-                maxHeightRatio: 0.86
+                maxHeightRatio: 0.68
             ) {
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 14) {
-                        LgGroupedSection(header: controller.audioTracks.count > 1 ? "字幕" : nil) {
-                            let isSubOff = (controller.activeSubtitleId == "no" || controller.activeSubtitleId.isEmpty)
+                VStack(alignment: .leading, spacing: 12) {
+                    LgGroupedSection(header: controller.audioTracks.count > 1 ? "字幕" : nil) {
+                        let isSubOff = (controller.activeSubtitleId == "no" || controller.activeSubtitleId.isEmpty)
+                        LgGroupedRow(
+                            title: "关闭字幕",
+                            leadingSystemImage: isSubOff ? "checkmark.circle.fill" : "nosign",
+                            leadingIconTint: isSubOff ? LgColors.tint : nil,
+                            titleColor: isSubOff ? LgColors.tint : nil,
+                            trailing: isSubOff ? .value(text: "✓", color: LgColors.tint) : .none,
+                            showDivider: !controller.subtitleTracks.isEmpty,
+                            onClick: {
+                                controller.selectSubtitleTrack(id: nil)
+                                showTrackSheet = false
+                            }
+                        )
+                        .accessibilityIdentifier("player_subtitle_off_button")
+                        ForEach(Array(controller.subtitleTracks.enumerated()), id: \.element.id) { idx, track in
+                            let isSelected = track.isSelected || controller.activeSubtitleId == String(track.id)
                             LgGroupedRow(
-                                title: "关闭字幕",
-                                leadingSystemImage: isSubOff ? "checkmark.circle.fill" : "nosign",
-                                leadingIconTint: isSubOff ? LgColors.tint : nil,
-                                titleColor: isSubOff ? LgColors.tint : nil,
-                                trailing: isSubOff ? .value(text: "✓", color: LgColors.tint) : .none,
-                                showDivider: !controller.subtitleTracks.isEmpty,
+                                title: track.displayLabel(),
+                                leadingSystemImage: isSelected ? "checkmark.circle.fill" : "captions.bubble",
+                                leadingIconTint: isSelected ? LgColors.tint : nil,
+                                titleColor: isSelected ? LgColors.tint : nil,
+                                trailing: isSelected ? .value(text: "✓", color: LgColors.tint) : .none,
+                                showDivider: idx < controller.subtitleTracks.count - 1,
                                 onClick: {
-                                    controller.selectSubtitleTrack(id: nil)
+                                    controller.selectSubtitleTrack(id: track.id)
                                     showTrackSheet = false
                                 }
                             )
-                            .accessibilityIdentifier("player_subtitle_off_button")
-                            ForEach(Array(controller.subtitleTracks.enumerated()), id: \.element.id) { idx, track in
-                                let isSelected = track.isSelected || controller.activeSubtitleId == String(track.id)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    if controller.subtitleTracks.isEmpty {
+                        Text("当前影片暂无可用字幕")
+                            .lgTextStyle(LgType.footnote)
+                            .foregroundColor(LgColors.label2)
+                            .padding(.horizontal, 16)
+                    }
+                    if controller.audioTracks.count > 1 {
+                        LgGroupedSection(header: "音轨") {
+                            ForEach(Array(controller.audioTracks.enumerated()), id: \.element.id) { idx, track in
                                 LgGroupedRow(
                                     title: track.displayLabel(),
-                                    leadingSystemImage: isSelected ? "checkmark.circle.fill" : "captions.bubble",
-                                    leadingIconTint: isSelected ? LgColors.tint : nil,
-                                    titleColor: isSelected ? LgColors.tint : nil,
-                                    trailing: isSelected ? .value(text: "✓", color: LgColors.tint) : .none,
-                                    showDivider: idx < controller.subtitleTracks.count - 1,
+                                    leadingSystemImage: track.isSelected ? "checkmark.circle.fill" : "waveform",
+                                    leadingIconTint: track.isSelected ? LgColors.tint : nil,
+                                    titleColor: track.isSelected ? LgColors.tint : nil,
+                                    trailing: track.isSelected ? .value(text: "✓", color: LgColors.tint) : .none,
+                                    showDivider: idx < controller.audioTracks.count - 1,
                                     onClick: {
-                                        controller.selectSubtitleTrack(id: track.id)
+                                        controller.selectAudioTrack(id: track.id)
                                         showTrackSheet = false
                                     }
                                 )
                             }
                         }
-                        .padding(.horizontal, 16)
-                        if controller.subtitleTracks.isEmpty {
-                            Text("当前影片暂无可用字幕")
-                                .lgTextStyle(LgType.footnote)
-                                .foregroundColor(LgColors.label2)
-                                .padding(.horizontal, 20)
-                        }
-                        if controller.audioTracks.count > 1 {
-                            LgGroupedSection(header: "音轨") {
-                                ForEach(Array(controller.audioTracks.enumerated()), id: \.element.id) { idx, track in
-                                    LgGroupedRow(
-                                        title: track.displayLabel(),
-                                        leadingSystemImage: track.isSelected ? "checkmark.circle.fill" : "waveform",
-                                        leadingIconTint: track.isSelected ? LgColors.tint : nil,
-                                        titleColor: track.isSelected ? LgColors.tint : nil,
-                                        trailing: track.isSelected ? .value(text: "✓", color: LgColors.tint) : .none,
-                                        showDivider: idx < controller.audioTracks.count - 1,
-                                        onClick: {
-                                            controller.selectAudioTrack(id: track.id)
-                                            showTrackSheet = false
-                                        }
-                                    )
-                                }
-                            }
-                            .padding(.horizontal, 16)
-                        }
+                        .padding(.horizontal, 12)
                     }
-                    .padding(.vertical, 8)
                 }
+                .padding(.vertical, 4)
             }
 
             // 问题 D.2 + M1-P5：播放诊断浮层（三指单击或长按左上角标题 2 秒切换；不显示 URL 和 token）
@@ -896,6 +894,10 @@ struct PlayerCoreScreen: View {
                     videoHeight: controller.videoHeight,
                     fullscreenAspect: computedFullscreenAspect
                 )
+                pipController.setAutoStartEnabled(!controller.isPaused && controller.errorMessage == nil)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    pipController.prepareIfReady()
+                }
                 evaluateMemberSync()
             }
         }

@@ -1,3 +1,4 @@
+import AVFoundation
 import AVKit
 import CoreGraphics
 import Foundation
@@ -63,8 +64,8 @@ enum MpvPipPolicy {
 }
 
 /// 基于 iOS 15+ `AVPictureInPictureVideoCallViewController` 的 libmpv Metal 画中画控制器：
-/// - 直接承载 `MpvMetalLayerView`，0 转码/0 重连，完整支持 MKV/MP4/ASS 字幕/固定倍速/填满屏幕裁切；
-/// - 原生支持 iOS 双指捏合放大缩小、自由拖动与切后台自动进小窗。
+/// - 严格懒加载：仅在宿主视图已进 UIWindow 且首帧就绪 / 用户触发时初始化，避免进入播放页闪退；
+/// - 直接承载 `MpvMetalLayerView`，支持 MKV/MP4/ASS 字幕/固定倍速/填满屏幕裁切与双指捏合缩放。
 @MainActor
 final class MpvPipController: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
     @Published private(set) var isPipSupported: Bool = AVPictureInPictureController.isPictureInPictureSupported()
@@ -74,30 +75,46 @@ final class MpvPipController: NSObject, ObservableObject, AVPictureInPictureCont
     private var pipCallVC: AVPictureInPictureVideoCallViewController?
     private weak var hostContainerView: UIView?
     private weak var metalView: MpvMetalLayerView?
+    private var latestPreferredSize: CGSize = CGSize(width: 1000, height: 563)
+    private var autoStartDesired: Bool = false
 
-    func attach(hostContainerView: UIView, metalView: MpvMetalLayerView) {
+    func bindViews(hostContainerView: UIView, metalView: MpvMetalLayerView) {
         self.hostContainerView = hostContainerView
         self.metalView = metalView
+        isPipSupported = AVPictureInPictureController.isPictureInPictureSupported()
+    }
+
+    /// 仅在 hostContainerView.window != nil 时安全创建 AVPictureInPictureController。
+    @discardableResult
+    func prepareIfReady() -> Bool {
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             isPipSupported = false
-            return
+            return false
         }
-        isPipSupported = true
+        if pipController != nil {
+            return true
+        }
+        guard let host = hostContainerView, host.window != nil, metalView != nil else {
+            return false
+        }
 
-        if pipController == nil {
-            let callVC = AVPictureInPictureVideoCallViewController()
-            callVC.view.backgroundColor = .black
-            callVC.preferredContentSize = CGSize(width: 1000, height: 563)
-            let source = AVPictureInPictureController.ContentSource(
-                activeVideoCallSourceView: hostContainerView,
-                contentViewController: callVC
-            )
-            let ctrl = AVPictureInPictureController(contentSource: source)
-            ctrl.delegate = self
-            ctrl.canStartPictureInPictureAutomaticallyFromInline = true
-            self.pipCallVC = callVC
-            self.pipController = ctrl
-        }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay])
+        try? session.setActive(true)
+
+        let callVC = AVPictureInPictureVideoCallViewController()
+        callVC.view.backgroundColor = .black
+        callVC.preferredContentSize = latestPreferredSize
+        let source = AVPictureInPictureController.ContentSource(
+            activeVideoCallSourceView: host,
+            contentViewController: callVC
+        )
+        let ctrl = AVPictureInPictureController(contentSource: source)
+        ctrl.delegate = self
+        ctrl.canStartPictureInPictureAutomaticallyFromInline = autoStartDesired
+        self.pipCallVC = callVC
+        self.pipController = ctrl
+        return true
     }
 
     func updatePreferredContentSize(
@@ -112,21 +129,32 @@ final class MpvPipController: NSObject, ObservableObject, AVPictureInPictureCont
             videoHeight: videoHeight,
             fullscreenAspect: fullscreenAspect
         )
+        latestPreferredSize = size
         if let callVC = pipCallVC, callVC.preferredContentSize != size {
             callVC.preferredContentSize = size
         }
     }
 
     func setAutoStartEnabled(_ enabled: Bool) {
+        autoStartDesired = enabled
         pipController?.canStartPictureInPictureAutomaticallyFromInline = enabled
     }
 
     func togglePip() {
-        guard let ctrl = pipController else { return }
+        let ready = prepareIfReady()
+        guard ready, let ctrl = pipController else { return }
         if ctrl.isPictureInPictureActive {
             ctrl.stopPictureInPicture()
         } else if ctrl.isPictureInPicturePossible {
             ctrl.startPictureInPicture()
+        } else {
+            // 首次刚创建 AVPictureInPictureController 时，等 0.15s 让系统完成 isPictureInPicturePossible 就绪
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self, let c = self.pipController else { return }
+                if !c.isPictureInPictureActive && c.isPictureInPicturePossible {
+                    c.startPictureInPicture()
+                }
+            }
         }
     }
 
@@ -135,6 +163,9 @@ final class MpvPipController: NSObject, ObservableObject, AVPictureInPictureCont
             ctrl.stopPictureInPicture()
         }
         restoreMetalViewToHost()
+        pipController?.delegate = nil
+        pipController = nil
+        pipCallVC = nil
         isPipActive = false
     }
 

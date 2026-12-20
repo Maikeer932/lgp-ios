@@ -713,49 +713,47 @@ struct SettingsPlaceholderScreen: View {
                 isPresented: $showDiagnosticsSheet,
                 title: "诊断信息",
                 fitContent: true,
-                maxHeightRatio: 0.86
+                maxHeightRatio: 0.68
             ) {
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        LgGroupedSection(header: "播放页") {
-                            LgGroupedRow(
-                                title: "播放页诊断浮层",
-                                subtitle: "开启后播放视频时默认显示解码/帧率/缓存信息",
-                                trailing: .toggle(isOn: Binding(
-                                    get: { playerDiagOverlayEnabled },
-                                    set: { next in
-                                        playerDiagOverlayEnabled = next
-                                        env.sessionStore.isDiagnosticsEnabled = next
-                                    }
-                                )),
-                                showDivider: false
-                            )
-                        }
-                        LgGroupedSection(header: "本次会话请求计数") {
-                            LgGroupedRow(
-                                title: "API 请求总数",
-                                trailing: .value(text: "\(snapshot.totalApiCount)")
-                            )
-                            LgGroupedRow(
-                                title: "图片网络请求数",
-                                trailing: .value(text: "\(snapshot.imageNetworkCount)")
-                            )
-                            LgGroupedRow(
-                                title: "单接口 1 分钟峰值",
-                                subtitle: worstPerMinute.path.isEmpty ? "无" : worstPerMinute.path,
-                                trailing: .value(text: "\(worstPerMinute.count)")
-                            )
-                            LgGroupedRow(
-                                title: "刷新统计",
-                                leadingSystemImage: "arrow.clockwise",
-                                showDivider: false,
-                                onClick: { reloadDiagnostics() }
-                            )
-                        }
+                VStack(alignment: .leading, spacing: 10) {
+                    LgGroupedSection(header: "播放页") {
+                        LgGroupedRow(
+                            title: "播放页诊断浮层",
+                            subtitle: "开启后播放视频时默认显示解码/帧率/缓存信息",
+                            trailing: .toggle(isOn: Binding(
+                                get: { playerDiagOverlayEnabled },
+                                set: { next in
+                                    playerDiagOverlayEnabled = next
+                                    env.sessionStore.isDiagnosticsEnabled = next
+                                }
+                            )),
+                            showDivider: false
+                        )
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 6)
+                    LgGroupedSection(header: "本次会话请求计数") {
+                        LgGroupedRow(
+                            title: "API 请求总数",
+                            trailing: .value(text: "\(snapshot.totalApiCount)")
+                        )
+                        LgGroupedRow(
+                            title: "图片网络请求数",
+                            trailing: .value(text: "\(snapshot.imageNetworkCount)")
+                        )
+                        LgGroupedRow(
+                            title: "单接口 1 分钟峰值",
+                            subtitle: worstPerMinute.path.isEmpty ? "无" : worstPerMinute.path,
+                            trailing: .value(text: "\(worstPerMinute.count)")
+                        )
+                        LgGroupedRow(
+                            title: "刷新统计",
+                            leadingSystemImage: "arrow.clockwise",
+                            showDivider: false,
+                            onClick: { reloadDiagnostics() }
+                        )
+                    }
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
             }
 
             LgBottomSheet(
@@ -812,55 +810,53 @@ private struct PlayerMaxCacheSheetContent: View {
     ]
 
     var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 16) {
-                LgGroupedSection {
-                    LgGroupedRow(
-                        title: "启用播放器最大缓存",
-                        subtitle: "开启后按网络类型预缓存视频，退出播放后自动清除",
-                        trailing: .toggle(isOn: Binding(
-                            get: { enabled },
-                            set: { onToggleEnabled($0) }
-                        )),
-                        showDivider: false
-                    )
-                }
-
-                if enabled {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Wi-Fi 网络最大缓存")
-                            .lgTextStyle(LgType.caption1.withWeight(.medium))
-                            .foregroundColor(LgColors.label2)
-                        LazyVGrid(columns: columns, spacing: 8) {
-                            ForEach(SessionStore.allowedPlayerMaxCacheMb, id: \.self) { mb in
-                                cacheOptionChip(mb: mb, selected: mb == wifiMb) {
-                                    onSelectWifiMb(mb)
-                                }
-                            }
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("移动网络最大缓存")
-                            .lgTextStyle(LgType.caption1.withWeight(.medium))
-                            .foregroundColor(LgColors.label2)
-                        LazyVGrid(columns: columns, spacing: 8) {
-                            ForEach(SessionStore.allowedPlayerMaxCacheMb, id: \.self) { mb in
-                                cacheOptionChip(mb: mb, selected: mb == mobileMb) {
-                                    onSelectMobileMb(mb)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Text("缓存仅在当前播放期间有效，退出播放页后将自动彻底删除，不会长期占用手机存储。")
-                    .lgTextStyle(LgType.caption2)
-                    .foregroundColor(LgColors.label3)
+        VStack(alignment: .leading, spacing: 12) {
+            LgGroupedSection {
+                LgGroupedRow(
+                    title: "启用播放器最大缓存",
+                    subtitle: "开启后按网络类型预缓存视频，退出播放后自动清除",
+                    trailing: .toggle(isOn: Binding(
+                        get: { enabled },
+                        set: { onToggleEnabled($0) }
+                    )),
+                    showDivider: false
+                )
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+
+            if enabled {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Wi-Fi 网络最大缓存")
+                        .lgTextStyle(LgType.caption1.withWeight(.medium))
+                        .foregroundColor(LgColors.label2)
+                    LazyVGrid(columns: columns, spacing: 8) {
+                        ForEach(SessionStore.allowedPlayerMaxCacheMb, id: \.self) { mb in
+                            cacheOptionChip(mb: mb, selected: mb == wifiMb) {
+                                onSelectWifiMb(mb)
+                            }
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("移动网络最大缓存")
+                        .lgTextStyle(LgType.caption1.withWeight(.medium))
+                        .foregroundColor(LgColors.label2)
+                    LazyVGrid(columns: columns, spacing: 8) {
+                        ForEach(SessionStore.allowedPlayerMaxCacheMb, id: \.self) { mb in
+                            cacheOptionChip(mb: mb, selected: mb == mobileMb) {
+                                onSelectMobileMb(mb)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text("缓存仅在当前播放期间有效，退出播放页后将自动彻底删除，不会长期占用手机存储。")
+                .lgTextStyle(LgType.caption2)
+                .foregroundColor(LgColors.label3)
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4)
     }
 
     private func cacheOptionChip(mb: Int, selected: Bool, action: @escaping () -> Void) -> some View {
