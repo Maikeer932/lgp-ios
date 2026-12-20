@@ -311,7 +311,7 @@ final class MpvPlayerController: ObservableObject {
             isSeekingInFlight = true
             seekSettleTimeoutTask?.cancel()
             seekSettleTimeoutTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
                 guard !Task.isCancelled, let self, !self.isShuttingDown else { return }
                 self.isSeekingInFlight = false
                 // 兜底恢复稳态预读：避免 seek 期间短暂断网导致 playback-restart 延迟时长期卡在 readahead=0

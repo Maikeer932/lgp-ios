@@ -133,6 +133,7 @@ struct PlayerCoreScreen: View {
             // R2：统一手势层（单击、双击左/中/右、长按倍速及左右拖切档、横向拖 seek、左亮度、右音量、锁屏屏蔽）
             PlayerGestureOverlay(
                 isLocked: isScreenLocked,
+                isOverlayVisible: showOverlay,
                 currentPositionProvider: { controller.positionSeconds },
                 durationProvider: { controller.durationSeconds },
                 longPressInitialSpeed: sessionStore.longPressSpeed,
@@ -400,38 +401,33 @@ struct PlayerCoreScreen: View {
                                 }
                             )
                         }
-                        // 固定倍速胶囊按钮（对齐安卓 0.5.8+：1.0x 显示“倍速”，非 1.0x 高亮显示当前档位）
+                        // 固定倍速圆形液态玻璃按钮（与锁屏/字幕/比例/画中画完全同款 40×40 液态玻璃圆钮）
                         let speedHighlighted = MpvPipPolicy.isCustomFixedSpeed(fixedBaseSpeed)
-                        Button {
-                            if isRestrictedMemberNow {
-                                showAspectToast("由房主控制播放倍速")
-                                return
+                        let compactSpeedText: String = {
+                            if !speedHighlighted { return "1x" }
+                            if abs(fixedBaseSpeed - fixedBaseSpeed.rounded()) < 0.01 {
+                                return String(format: "%.0fx", fixedBaseSpeed)
                             }
-                            showSpeedSheet = true
-                            overlayAutoHideTask?.cancel()
-                        } label: {
-                            Text(MpvPipPolicy.formatFixedSpeedButtonLabel(fixedBaseSpeed))
-                                .lgTextStyle(
-                                    LgType.footnote.withWeight(speedHighlighted ? .semibold : .medium),
-                                    tabularNums: true
-                                )
-                                .foregroundColor(speedHighlighted ? LgColors.tint : .white)
-                                .padding(.horizontal, 12)
-                                .frame(height: 36)
-                                .background(
-                                    speedHighlighted ? LgColors.tint.opacity(0.22) : Color.black.opacity(0.50),
-                                    in: Capsule(style: .continuous)
-                                )
-                                .overlay(
-                                    Capsule(style: .continuous)
-                                        .strokeBorder(
-                                            speedHighlighted ? LgColors.tint.opacity(0.65) : Color.white.opacity(0.20),
-                                            lineWidth: 1
-                                        )
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("player_speed_button")
+                            return MpvPipPolicy.formatSpeedValue(fixedBaseSpeed)
+                        }()
+                        Text(compactSpeedText)
+                            .font(.system(size: compactSpeedText.count >= 4 ? 11 : 13, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundColor(speedHighlighted ? LgColors.tint : .white)
+                            .frame(width: 40, height: 40)
+                            .lgLiquidGlassButton(
+                                shape: Circle(),
+                                fill: LgLiquidGlassDefaults.darkScrimFill,
+                                useMaterial: false
+                            ) {
+                                if isRestrictedMemberNow {
+                                    showAspectToast("由房主控制播放倍速")
+                                    return
+                                }
+                                showSpeedSheet = true
+                                overlayAutoHideTask?.cancel()
+                            }
+                            .accessibilityIdentifier("player_speed_button")
 
                         LgLiquidGlassIconButton(
                             systemName: "lock.open",
@@ -493,6 +489,19 @@ struct PlayerCoreScreen: View {
                                     videoHeight: controller.videoHeight,
                                     fullscreenAspect: currentScreenFullscreenAspect
                                 )
+                                pipController.onPipActiveChanged = { active in
+                                    if active {
+                                        if !isPortraitMode {
+                                            isPortraitMode = true
+                                            onToggleOrientation?(true)
+                                        }
+                                    } else {
+                                        if isPortraitMode {
+                                            isPortraitMode = false
+                                            onToggleOrientation?(false)
+                                        }
+                                    }
+                                }
                                 pipController.togglePip()
                                 scheduleOverlayAutoHide()
                             }
@@ -529,6 +538,7 @@ struct PlayerCoreScreen: View {
                         Text(TimeTicks.formatSeconds(Int64(draggingProgress ?? controller.positionSeconds)))
                             .lgTextStyle(LgType.caption1, tabularNums: true)
                             .foregroundColor(.white)
+                            .frame(minWidth: 48, alignment: .trailing)
 
                         // P1：全宽可点可拖的高热区进度条（三段轨道：未缓冲 16% / 已缓冲 55% / 已播放 96%）
                         let displayPos = draggingProgress ?? controller.positionSeconds
@@ -683,73 +693,85 @@ struct PlayerCoreScreen: View {
                 .padding(.vertical, 6)
             }
 
-            // S5：字幕与音轨切换弹窗（居中自适应紧凑显示）
+            // S5：字幕与音轨切换弹窗（单层玻璃卡片，无嵌套边框）
             LgBottomSheet(
                 isPresented: $showTrackSheet,
                 title: controller.audioTracks.count > 1 ? "字幕与音轨" : "字幕",
                 fitContent: true,
                 maxHeightRatio: 0.68
             ) {
-                VStack(alignment: .leading, spacing: 12) {
-                    LgGroupedSection(header: controller.audioTracks.count > 1 ? "字幕" : nil) {
-                        let isSubOff = (controller.activeSubtitleId == "no" || controller.activeSubtitleId.isEmpty)
+                VStack(alignment: .leading, spacing: 0) {
+                    if controller.audioTracks.count > 1 {
+                        Text("字幕")
+                            .lgTextStyle(LgType.caption1.withWeight(.medium))
+                            .foregroundColor(LgColors.label2)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 8)
+                            .padding(.bottom, 4)
+                    }
+                    let isSubOff = (controller.activeSubtitleId == "no" || controller.activeSubtitleId.isEmpty)
+                    LgGroupedRow(
+                        title: "关闭字幕",
+                        leadingSystemImage: isSubOff ? "checkmark.circle.fill" : "nosign",
+                        leadingIconTint: isSubOff ? LgColors.tint : nil,
+                        titleColor: isSubOff ? LgColors.tint : nil,
+                        trailing: isSubOff ? .value(text: "✓", color: LgColors.tint) : .none,
+                        showDivider: !controller.subtitleTracks.isEmpty,
+                        onClick: {
+                            controller.selectSubtitleTrack(id: nil)
+                            showTrackSheet = false
+                        }
+                    )
+                    .accessibilityIdentifier("player_subtitle_off_button")
+                    ForEach(Array(controller.subtitleTracks.enumerated()), id: \.element.id) { idx, track in
+                        let isSelected = track.isSelected || controller.activeSubtitleId == String(track.id)
                         LgGroupedRow(
-                            title: "关闭字幕",
-                            leadingSystemImage: isSubOff ? "checkmark.circle.fill" : "nosign",
-                            leadingIconTint: isSubOff ? LgColors.tint : nil,
-                            titleColor: isSubOff ? LgColors.tint : nil,
-                            trailing: isSubOff ? .value(text: "✓", color: LgColors.tint) : .none,
-                            showDivider: !controller.subtitleTracks.isEmpty,
+                            title: track.displayLabel(),
+                            leadingSystemImage: isSelected ? "checkmark.circle.fill" : "captions.bubble",
+                            leadingIconTint: isSelected ? LgColors.tint : nil,
+                            titleColor: isSelected ? LgColors.tint : nil,
+                            trailing: isSelected ? .value(text: "✓", color: LgColors.tint) : .none,
+                            showDivider: idx < controller.subtitleTracks.count - 1,
                             onClick: {
-                                controller.selectSubtitleTrack(id: nil)
+                                controller.selectSubtitleTrack(id: track.id)
                                 showTrackSheet = false
                             }
                         )
-                        .accessibilityIdentifier("player_subtitle_off_button")
-                        ForEach(Array(controller.subtitleTracks.enumerated()), id: \.element.id) { idx, track in
-                            let isSelected = track.isSelected || controller.activeSubtitleId == String(track.id)
-                            LgGroupedRow(
-                                title: track.displayLabel(),
-                                leadingSystemImage: isSelected ? "checkmark.circle.fill" : "captions.bubble",
-                                leadingIconTint: isSelected ? LgColors.tint : nil,
-                                titleColor: isSelected ? LgColors.tint : nil,
-                                trailing: isSelected ? .value(text: "✓", color: LgColors.tint) : .none,
-                                showDivider: idx < controller.subtitleTracks.count - 1,
-                                onClick: {
-                                    controller.selectSubtitleTrack(id: track.id)
-                                    showTrackSheet = false
-                                }
-                            )
-                        }
                     }
-                    .padding(.horizontal, 12)
                     if controller.subtitleTracks.isEmpty {
                         Text("当前影片暂无可用字幕")
                             .lgTextStyle(LgType.footnote)
                             .foregroundColor(LgColors.label2)
                             .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
                     }
                     if controller.audioTracks.count > 1 {
-                        LgGroupedSection(header: "音轨") {
-                            ForEach(Array(controller.audioTracks.enumerated()), id: \.element.id) { idx, track in
-                                LgGroupedRow(
-                                    title: track.displayLabel(),
-                                    leadingSystemImage: track.isSelected ? "checkmark.circle.fill" : "waveform",
-                                    leadingIconTint: track.isSelected ? LgColors.tint : nil,
-                                    titleColor: track.isSelected ? LgColors.tint : nil,
-                                    trailing: track.isSelected ? .value(text: "✓", color: LgColors.tint) : .none,
-                                    showDivider: idx < controller.audioTracks.count - 1,
-                                    onClick: {
-                                        controller.selectAudioTrack(id: track.id)
-                                        showTrackSheet = false
-                                    }
-                                )
-                            }
+                        Rectangle()
+                            .fill(LgColors.separator)
+                            .frame(height: LgSpacing.hairline)
+                            .padding(.vertical, 4)
+                        Text("音轨")
+                            .lgTextStyle(LgType.caption1.withWeight(.medium))
+                            .foregroundColor(LgColors.label2)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 4)
+                            .padding(.bottom, 4)
+                        ForEach(Array(controller.audioTracks.enumerated()), id: \.element.id) { idx, track in
+                            LgGroupedRow(
+                                title: track.displayLabel(),
+                                leadingSystemImage: track.isSelected ? "checkmark.circle.fill" : "waveform",
+                                leadingIconTint: track.isSelected ? LgColors.tint : nil,
+                                titleColor: track.isSelected ? LgColors.tint : nil,
+                                trailing: track.isSelected ? .value(text: "✓", color: LgColors.tint) : .none,
+                                showDivider: idx < controller.audioTracks.count - 1,
+                                onClick: {
+                                    controller.selectAudioTrack(id: track.id)
+                                    showTrackSheet = false
+                                }
+                            )
                         }
-                        .padding(.horizontal, 12)
                     }
                 }
-                .padding(.vertical, 4)
             }
 
             // 问题 D.2 + M1-P5：播放诊断浮层（三指单击或长按左上角标题 2 秒切换；不显示 URL 和 token）
@@ -897,6 +919,19 @@ struct PlayerCoreScreen: View {
                     videoHeight: controller.videoHeight,
                     fullscreenAspect: currentScreenFullscreenAspect
                 )
+                pipController.onPipActiveChanged = { active in
+                    if active {
+                        if !isPortraitMode {
+                            isPortraitMode = true
+                            onToggleOrientation?(true)
+                        }
+                    } else {
+                        if isPortraitMode {
+                            isPortraitMode = false
+                            onToggleOrientation?(false)
+                        }
+                    }
+                }
                 pipController.setAutoStartEnabled(!controller.isPaused && controller.errorMessage == nil)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                     pipController.prepareIfReady()
@@ -1231,7 +1266,7 @@ private struct PlayerSeekBar: View {
             .animation(.easeOut(duration: 0.14), value: isDragging)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .contentShape(Rectangle())
-            .gesture(
+            .highPriorityGesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { g in
                         isDragging = true

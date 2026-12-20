@@ -86,9 +86,13 @@ struct LgBottomSheet<Content: View>: View {
                             .padding(.leading, 16)
                             .padding(.trailing, 10)
                             .padding(.top, 12)
-                            .padding(.bottom, 8)
+                            .padding(.bottom, 10)
+
+                            Rectangle()
+                                .fill(LgColors.separator)
+                                .frame(height: LgSpacing.hairline)
                         } else {
-                            Spacer().frame(height: 10)
+                            Spacer().frame(height: 6)
                         }
 
                         if needsScroll {

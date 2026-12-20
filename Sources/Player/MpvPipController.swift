@@ -70,6 +70,7 @@ enum MpvPipPolicy {
 final class MpvPipController: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
     @Published private(set) var isPipSupported: Bool = AVPictureInPictureController.isPictureInPictureSupported()
     @Published private(set) var isPipActive: Bool = false
+    var onPipActiveChanged: ((Bool) -> Void)? = nil
 
     private var pipController: AVPictureInPictureController?
     private var pipCallVC: AVPictureInPictureVideoCallViewController?
@@ -208,6 +209,7 @@ final class MpvPipController: NSObject, ObservableObject, AVPictureInPictureCont
         Task { @MainActor in
             self.isPipActive = true
             self.moveMetalViewToPip()
+            self.onPipActiveChanged?(true)
         }
     }
 
@@ -235,6 +237,7 @@ final class MpvPipController: NSObject, ObservableObject, AVPictureInPictureCont
         Task { @MainActor in
             self.isPipActive = false
             self.restoreMetalViewToHost()
+            self.onPipActiveChanged?(false)
         }
     }
 
@@ -244,6 +247,7 @@ final class MpvPipController: NSObject, ObservableObject, AVPictureInPictureCont
     ) {
         Task { @MainActor in
             self.restoreMetalViewToHost()
+            self.onPipActiveChanged?(false)
             completionHandler(true)
         }
     }

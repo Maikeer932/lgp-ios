@@ -8,6 +8,7 @@ import UIKit
 /// 横向拖动预览+松手 seek、左半屏亮度、右半屏音量、三指单击诊断、锁屏屏蔽。
 struct PlayerGestureOverlay: UIViewRepresentable {
     var isLocked: Bool
+    var isOverlayVisible: Bool = false
     var currentPositionProvider: () -> Double
     var durationProvider: () -> Double
     var longPressInitialSpeed: Double
@@ -212,6 +213,14 @@ struct PlayerGestureOverlay: UIViewRepresentable {
             if isLocked {
                 // 锁屏时仅允许单击显隐解锁按钮与三指诊断
                 return gestureRecognizer === singleTapRecognizer || gestureRecognizer === threeFingerTapRecognizer
+            }
+            if gestureRecognizer === panRecognizer || gestureRecognizer === longPressRecognizer {
+                if coordinator?.parent.isOverlayVisible == true {
+                    let loc = gestureRecognizer.location(in: self)
+                    if loc.y > bounds.height - 96 {
+                        return false
+                    }
+                }
             }
             if gestureRecognizer === panRecognizer {
                 if coordinator?.isLongPressActive == true {

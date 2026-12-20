@@ -613,9 +613,9 @@ struct SettingsPlaceholderScreen: View {
                 isPresented: $showDecodeSheet,
                 title: "解码方式",
                 fitContent: true,
-                maxHeightRatio: 0.86
+                maxHeightRatio: 0.68
             ) {
-                LgGroupedSection {
+                VStack(spacing: 0) {
                     ForEach(Array(DecodeModeOption.allCases.enumerated()), id: \.element.rawValue) { idx, mode in
                         let selected = mode == decodeMode
                         LgGroupedRow(
@@ -630,17 +630,15 @@ struct SettingsPlaceholderScreen: View {
                         )
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
             }
 
             LgBottomSheet(
                 isPresented: $showSubtitleSheet,
                 title: "字幕偏好",
                 fitContent: true,
-                maxHeightRatio: 0.86
+                maxHeightRatio: 0.68
             ) {
-                LgGroupedSection {
+                VStack(spacing: 0) {
                     ForEach(Array(SubtitlePreference.allCases.enumerated()), id: \.element.rawValue) { idx, pref in
                         let selected = pref == subtitlePref
                         LgGroupedRow(
@@ -655,17 +653,15 @@ struct SettingsPlaceholderScreen: View {
                         )
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
             }
 
             LgBottomSheet(
                 isPresented: $showSpeedSheet,
                 title: "长按倍速",
                 fitContent: true,
-                maxHeightRatio: 0.86
+                maxHeightRatio: 0.68
             ) {
-                LgGroupedSection {
+                VStack(spacing: 0) {
                     ForEach(Array(SessionStore.allowedLongPressSpeeds.enumerated()), id: \.element) { idx, spd in
                         let selected = abs(spd - longPressSpeed) < 0.01
                         LgGroupedRow(
@@ -680,17 +676,15 @@ struct SettingsPlaceholderScreen: View {
                         )
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
             }
 
             LgBottomSheet(
                 isPresented: $showDoubleTapSheet,
                 title: "双击快进 / 快退",
                 fitContent: true,
-                maxHeightRatio: 0.86
+                maxHeightRatio: 0.68
             ) {
-                LgGroupedSection {
+                VStack(spacing: 0) {
                     ForEach(Array(SessionStore.allowedDoubleTapSeekSeconds.enumerated()), id: \.element) { idx, sec in
                         let selected = sec == doubleTapSeekSec
                         LgGroupedRow(
@@ -705,8 +699,6 @@ struct SettingsPlaceholderScreen: View {
                         )
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
             }
 
             LgBottomSheet(
