@@ -5,7 +5,17 @@ enum LgSheetDetent {
     case full
 }
 
-/// 居中自适应玻璃弹出弹窗（紧凑精致，内容少时紧贴高度、超长时自动内部滚动）。
+private struct LgPopupContentHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 {
+            value = next
+        }
+    }
+}
+
+/// 居中紧凑玻璃弹出弹窗：精确按内容高度包裹（绝无底部大片空白），超出上限时才自动启用内部滚动。
 /// 保留原有参数签名以零破坏兼容所有设置页、播放页与截图调用点。
 struct LgBottomSheet<Content: View>: View {
     @Binding var isPresented: Bool
@@ -21,6 +31,7 @@ struct LgBottomSheet<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     @Environment(\.lgDecorativeMotionEnabled) private var motionEnabled
+    @State private var measuredContentHeight: CGFloat = 0
 
     var body: some View {
         if isPresented {
@@ -30,7 +41,8 @@ struct LgBottomSheet<Content: View>: View {
                     ? min(max(proxy.size.width * 0.42, 300), 360)
                     : min(max(proxy.size.width - 56, 260), 330)
                 let heightRatio: CGFloat = isLandscape ? 0.72 : min(maxHeightRatio, 0.66)
-                let dialogMaxHeight = max(proxy.size.height * heightRatio, 200)
+                let maxContentHeight = max(proxy.size.height * heightRatio - 64, 140)
+                let needsScroll = measuredContentHeight > maxContentHeight
                 let dialogShape = RoundedRectangle(cornerRadius: topCornerRadius, style: .continuous)
 
                 ZStack {
@@ -79,18 +91,19 @@ struct LgBottomSheet<Content: View>: View {
                             Spacer().frame(height: 10)
                         }
 
-                        // 内容放得下时紧凑贴合高度，不撑大弹窗；超出上限时自动切换滚动
-                        ViewThatFits(in: .vertical) {
-                            content()
-                                .fixedSize(horizontal: false, vertical: true)
+                        if needsScroll {
                             ScrollView(.vertical, showsIndicators: false) {
-                                content()
+                                measuredBody
                             }
+                            .frame(height: maxContentHeight)
+                            .padding(.bottom, 10)
+                        } else {
+                            measuredBody
+                                .padding(.bottom, 10)
                         }
-                        .padding(.bottom, 10)
                     }
                     .frame(width: dialogWidth, alignment: .leading)
-                    .frame(maxHeight: dialogMaxHeight, alignment: .top)
+                    .fixedSize(horizontal: false, vertical: true)
                     .lgNativeGlass(
                         in: dialogShape,
                         tint: LgColors.glassSheetBg,
@@ -103,10 +116,24 @@ struct LgBottomSheet<Content: View>: View {
                     .shadow(color: Color.black.opacity(0.45), radius: 20, x: 0, y: 10)
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height)
+                .onPreferenceChange(LgPopupContentHeightKey.self) { h in
+                    if abs(h - measuredContentHeight) > 1 {
+                        measuredContentHeight = h
+                    }
+                }
             }
             .ignoresSafeArea()
             .transition(.opacity.combined(with: .scale(scale: 0.95)))
         }
+    }
+
+    private var measuredBody: some View {
+        content()
+            .background(
+                GeometryReader { contentGeo in
+                    Color.clear.preference(key: LgPopupContentHeightKey.self, value: contentGeo.size.height)
+                }
+            )
     }
 
     private func dismiss() {

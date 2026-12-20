@@ -81,14 +81,12 @@ final class MpvPipController: NSObject, ObservableObject, AVPictureInPictureCont
     func bindViews(hostContainerView: UIView, metalView: MpvMetalLayerView) {
         self.hostContainerView = hostContainerView
         self.metalView = metalView
-        isPipSupported = AVPictureInPictureController.isPictureInPictureSupported()
     }
 
     /// 仅在 hostContainerView.window != nil 时安全创建 AVPictureInPictureController。
     @discardableResult
     func prepareIfReady() -> Bool {
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
-            isPipSupported = false
             return false
         }
         if pipController != nil {

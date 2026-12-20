@@ -100,11 +100,14 @@ struct PlayerCoreScreen: View {
         self.onBack = onBack
     }
 
+    private var currentScreenFullscreenAspect: Double {
+        let bounds = UIScreen.main.bounds
+        let longSide = max(bounds.width, bounds.height)
+        let shortSide = max(1, min(bounds.width, bounds.height))
+        return Double(longSide / shortSide)
+    }
+
     var body: some View {
-        GeometryReader { screenGeo in
-        let screenLong = max(screenGeo.size.width, screenGeo.size.height)
-        let screenShort = max(1, min(screenGeo.size.width, screenGeo.size.height))
-        let computedFullscreenAspect = Double(screenLong / screenShort)
         ZStack {
             Color.black.ignoresSafeArea()
 
@@ -469,7 +472,7 @@ struct PlayerCoreScreen: View {
                                 aspectMode: next,
                                 videoWidth: controller.videoWidth,
                                 videoHeight: controller.videoHeight,
-                                fullscreenAspect: computedFullscreenAspect
+                                fullscreenAspect: currentScreenFullscreenAspect
                             )
                             showAspectToast("画面比例：\(next.label)")
                             scheduleOverlayAutoHide()
@@ -488,7 +491,7 @@ struct PlayerCoreScreen: View {
                                     aspectMode: controller.aspectMode,
                                     videoWidth: controller.videoWidth,
                                     videoHeight: controller.videoHeight,
-                                    fullscreenAspect: computedFullscreenAspect
+                                    fullscreenAspect: currentScreenFullscreenAspect
                                 )
                                 pipController.togglePip()
                                 scheduleOverlayAutoHide()
@@ -887,12 +890,12 @@ struct PlayerCoreScreen: View {
                 } else if !isRestrictedMemberNow && MpvPipPolicy.isCustomFixedSpeed(fixedBaseSpeed) {
                     controller.setPlaybackSpeed(fixedBaseSpeed)
                 }
-                lastFullscreenAspect = computedFullscreenAspect
+                lastFullscreenAspect = currentScreenFullscreenAspect
                 pipController.updatePreferredContentSize(
                     aspectMode: controller.aspectMode,
                     videoWidth: controller.videoWidth,
                     videoHeight: controller.videoHeight,
-                    fullscreenAspect: computedFullscreenAspect
+                    fullscreenAspect: currentScreenFullscreenAspect
                 )
                 pipController.setAutoStartEnabled(!controller.isPaused && controller.errorMessage == nil)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
@@ -902,12 +905,12 @@ struct PlayerCoreScreen: View {
             }
         }
         .onChange(of: controller.videoWidth) { _ in
-            lastFullscreenAspect = computedFullscreenAspect
+            lastFullscreenAspect = currentScreenFullscreenAspect
             pipController.updatePreferredContentSize(
                 aspectMode: controller.aspectMode,
                 videoWidth: controller.videoWidth,
                 videoHeight: controller.videoHeight,
-                fullscreenAspect: computedFullscreenAspect
+                fullscreenAspect: currentScreenFullscreenAspect
             )
         }
         .onChange(of: controller.isPaused) { paused in
@@ -951,8 +954,6 @@ struct PlayerCoreScreen: View {
             overlayAutoHideTask?.cancel()
             controller.shutdown()
         }
-        }
-        .ignoresSafeArea()
     }
 
     private func scheduleOverlayAutoHide() {
