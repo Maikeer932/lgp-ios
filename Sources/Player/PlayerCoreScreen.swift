@@ -357,248 +357,9 @@ struct PlayerCoreScreen: View {
 
             if showOverlay && !isScreenLocked {
                 VStack {
-                    // 顶栏（独立玻璃容器，避免 iOS 26 GlassEffectContainer 覆盖全屏拦截中央手势）
-                    LgGlassContainer(spacing: 12) {
-                        HStack(spacing: 12) {
-                        LgLiquidGlassIconButton(
-                            systemName: "chevron.left",
-                            size: 40,
-                            iconSize: 18,
-                            iconTint: .white,
-                            darkScrim: true,
-                            useMaterial: false
-                        ) {
-                            exitPlayer()
-                        }
-                        .accessibilityIdentifier("player_back_button")
-                        Text(controller.title)
-                            .lgTextStyle(LgType.headline)
-                            .foregroundColor(.white)
-                            .lineLimit(1)
-                            .onLongPressGesture(minimumDuration: 2.0) {
-                                withAnimation(LgMotion.fadeFast) {
-                                    showDiagOverlay.toggle()
-                                }
-                            }
-                        Spacer()
-                        if watchPartyActive {
-                            WatchPartyTopPill(
-                                snapshot: watchRoomClient.snapshot,
-                                chatExpanded: chatExpanded,
-                                hasUnreadChat: hasUnreadChat,
-                                onClickMembers: {
-                                    showMembersSheet = true
-                                    scheduleOverlayAutoHide()
-                                },
-                                onToggleChat: {
-                                    withAnimation(LgMotion.fadeFast) {
-                                        chatExpanded.toggle()
-                                        if chatExpanded {
-                                            hasUnreadChat = false
-                                            floatingBubbles.removeAll()
-                                        }
-                                    }
-                                }
-                            )
-                        }
-                        // 固定倍速圆形液态玻璃按钮（与锁屏/字幕/比例/画中画完全同款 40×40 液态玻璃圆钮）
-                        let speedHighlighted = MpvPipPolicy.isCustomFixedSpeed(fixedBaseSpeed)
-                        let compactSpeedText: String = {
-                            if !speedHighlighted { return "1x" }
-                            if abs(fixedBaseSpeed - fixedBaseSpeed.rounded()) < 0.01 {
-                                return String(format: "%.0fx", fixedBaseSpeed)
-                            }
-                            return MpvPipPolicy.formatSpeedValue(fixedBaseSpeed)
-                        }()
-                        Text(compactSpeedText)
-                            .font(.system(size: compactSpeedText.count >= 4 ? 11 : 13, weight: .semibold))
-                            .monospacedDigit()
-                            .foregroundColor(speedHighlighted ? LgColors.tint : .white)
-                            .frame(width: 40, height: 40)
-                            .lgLiquidGlassButton(
-                                shape: Circle(),
-                                fill: LgLiquidGlassDefaults.darkScrimFill,
-                                useMaterial: false
-                            ) {
-                                if isRestrictedMemberNow {
-                                    showAspectToast("由房主控制播放倍速")
-                                    return
-                                }
-                                showSpeedSheet = true
-                                overlayAutoHideTask?.cancel()
-                            }
-                            .accessibilityIdentifier("player_speed_button")
-
-                        LgLiquidGlassIconButton(
-                            systemName: "lock.open",
-                            size: 40,
-                            iconSize: 17,
-                            iconTint: .white,
-                            darkScrim: true,
-                            useMaterial: false
-                        ) {
-                            withAnimation(LgMotion.fadeFast) {
-                                isScreenLocked = true
-                                showOverlay = false
-                                showUnlockButton = true
-                            }
-                        }
-                        .accessibilityIdentifier("player_lock_button")
-                        LgLiquidGlassIconButton(
-                            systemName: "captions.bubble",
-                            size: 40,
-                            iconSize: 18,
-                            iconTint: .white,
-                            darkScrim: true,
-                            useMaterial: false
-                        ) {
-                            showTrackSheet = true
-                        }
-                        .accessibilityIdentifier("player_tracks_button")
-                        LgLiquidGlassIconButton(
-                            systemName: "aspectratio",
-                            size: 40,
-                            iconSize: 18,
-                            iconTint: .white,
-                            darkScrim: true,
-                            useMaterial: false
-                        ) {
-                            let next = controller.cycleAspectMode()
-                            pipController.updatePreferredContentSize(
-                                aspectMode: next,
-                                videoWidth: controller.videoWidth,
-                                videoHeight: controller.videoHeight,
-                                fullscreenAspect: currentScreenFullscreenAspect
-                            )
-                            showAspectToast("画面比例：\(next.label)")
-                            scheduleOverlayAutoHide()
-                        }
-                        .accessibilityIdentifier("player_aspect_button")
-                        if pipController.isPipSupported {
-                            LgLiquidGlassIconButton(
-                                systemName: pipController.isPipActive ? "pip.exit" : "pip.enter",
-                                size: 40,
-                                iconSize: 18,
-                                iconTint: .white,
-                                darkScrim: true,
-                                useMaterial: false
-                            ) {
-                                pipController.updatePreferredContentSize(
-                                    aspectMode: controller.aspectMode,
-                                    videoWidth: controller.videoWidth,
-                                    videoHeight: controller.videoHeight,
-                                    fullscreenAspect: currentScreenFullscreenAspect
-                                )
-                                pipController.onPipActiveChanged = { active in
-                                    if active {
-                                        if !isPortraitMode {
-                                            isPortraitMode = true
-                                            onToggleOrientation?(true)
-                                        }
-                                    } else {
-                                        if isPortraitMode {
-                                            isPortraitMode = false
-                                            onToggleOrientation?(false)
-                                        }
-                                    }
-                                }
-                                pipController.togglePip()
-                                scheduleOverlayAutoHide()
-                            }
-                            .accessibilityIdentifier("player_pip_button")
-                        }
-                        }
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 16)
-
+                    topControlsBar
                     Spacer(minLength: 0)
-
-                    // 底栏：播放/暂停 + 进度条 + 时间（独立玻璃容器）
-                    LgGlassContainer(spacing: 12) {
-                        HStack(spacing: 12) {
-                        LgLiquidGlassIconButton(
-                            systemName: controller.isPaused ? "play.fill" : "pause.fill",
-                            size: 40,
-                            iconSize: 18,
-                            iconTint: .white,
-                            darkScrim: true,
-                            useMaterial: false
-                        ) {
-                            if isRestrictedMemberNow {
-                                showAspectToast("由房主控制播放进度")
-                                return
-                            }
-                            let nextPaused = !controller.isPaused
-                            controller.setPaused(nextPaused)
-                            emitHostState(reason: nextPaused ? "pause" : "play", explicitPaused: nextPaused)
-                            scheduleOverlayAutoHide()
-                        }
-
-                        Text(TimeTicks.formatSeconds(Int64(draggingProgress ?? controller.positionSeconds)))
-                            .lgTextStyle(LgType.caption1, tabularNums: true)
-                            .foregroundColor(.white)
-                            .frame(minWidth: 48, alignment: .trailing)
-
-                        // P1：全宽可点可拖的高热区进度条（三段轨道：未缓冲 16% / 已缓冲 55% / 已播放 96%）
-                        let displayPos = draggingProgress ?? controller.positionSeconds
-                        let rawBuffered = max(controller.bufferEndSeconds, controller.positionSeconds + max(0, controller.bufferAheadSeconds))
-                        let effectiveBuffered: Double = {
-                            let dur = max(controller.durationSeconds, 1)
-                            if let dragPos = draggingProgress {
-                                // 手指拖离已缓存区间时，缓冲条跟随手指位置，不显示旧位置残留
-                                if dragPos < controller.positionSeconds - 15.0 || dragPos > rawBuffered {
-                                    return min(dur, max(0, dragPos))
-                                }
-                            }
-                            return min(dur, max(rawBuffered, displayPos))
-                        }()
-                        PlayerSeekBar(
-                            value: displayPos,
-                            bufferedSeconds: effectiveBuffered,
-                            duration: max(controller.durationSeconds, 1),
-                            onChanged: { newVal in
-                                if isRestrictedMemberNow { return }
-                                draggingProgress = newVal
-                                overlayAutoHideTask?.cancel()
-                            },
-                            onEnded: { target in
-                                if isRestrictedMemberNow {
-                                    draggingProgress = nil
-                                    showAspectToast("由房主控制播放进度")
-                                    return
-                                }
-                                draggingProgress = nil
-                                controller.seek(toSeconds: target)
-                                emitHostState(reason: "seek", explicitPos: target)
-                                scheduleOverlayAutoHide()
-                            }
-                        )
-                        .accessibilityIdentifier("player_seek_slider")
-
-                        Text(TimeTicks.formatSeconds(Int64(controller.durationSeconds)))
-                            .lgTextStyle(LgType.caption1, tabularNums: true)
-                            .foregroundColor(LgColors.label2)
-
-                        if onToggleOrientation != nil {
-                            LgLiquidGlassIconButton(
-                                systemName: isPortraitMode ? "rectangle.landscape.rotate" : "rectangle.portrait.rotate",
-                                size: 40,
-                                iconSize: 18,
-                                iconTint: .white,
-                                darkScrim: true,
-                                useMaterial: false
-                            ) {
-                                isPortraitMode.toggle()
-                                onToggleOrientation?(isPortraitMode)
-                                scheduleOverlayAutoHide()
-                            }
-                            .accessibilityIdentifier("player_orientation_button")
-                        }
-                        }
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 20)
+                    bottomControlsBar
                 }
                 .transition(.opacity)
             }
@@ -864,6 +625,260 @@ struct PlayerCoreScreen: View {
             overlayAutoHideTask?.cancel()
             controller.shutdown()
         }
+    }
+
+    @ViewBuilder
+    private var topControlsBar: some View {
+        LgGlassContainer(spacing: 12) {
+            HStack(spacing: 12) {
+                LgLiquidGlassIconButton(
+                    systemName: "chevron.left",
+                    size: 40,
+                    iconSize: 18,
+                    iconTint: .white,
+                    darkScrim: true,
+                    useMaterial: false
+                ) {
+                    exitPlayer()
+                }
+                .accessibilityIdentifier("player_back_button")
+
+                Text(controller.title)
+                    .lgTextStyle(LgType.headline)
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .onLongPressGesture(minimumDuration: 2.0) {
+                        withAnimation(LgMotion.fadeFast) {
+                            showDiagOverlay.toggle()
+                        }
+                    }
+
+                Spacer()
+
+                if watchPartyActive {
+                    WatchPartyTopPill(
+                        snapshot: watchRoomClient.snapshot,
+                        chatExpanded: chatExpanded,
+                        hasUnreadChat: hasUnreadChat,
+                        onClickMembers: {
+                            showMembersSheet = true
+                            scheduleOverlayAutoHide()
+                        },
+                        onToggleChat: {
+                            withAnimation(LgMotion.fadeFast) {
+                                chatExpanded.toggle()
+                                if chatExpanded {
+                                    hasUnreadChat = false
+                                    floatingBubbles.removeAll()
+                                }
+                            }
+                        }
+                    )
+                }
+
+                speedCircleButton
+
+                LgLiquidGlassIconButton(
+                    systemName: "lock.open",
+                    size: 40,
+                    iconSize: 17,
+                    iconTint: .white,
+                    darkScrim: true,
+                    useMaterial: false
+                ) {
+                    withAnimation(LgMotion.fadeFast) {
+                        isScreenLocked = true
+                        showOverlay = false
+                        showUnlockButton = true
+                    }
+                }
+                .accessibilityIdentifier("player_lock_button")
+
+                LgLiquidGlassIconButton(
+                    systemName: "captions.bubble",
+                    size: 40,
+                    iconSize: 18,
+                    iconTint: .white,
+                    darkScrim: true,
+                    useMaterial: false
+                ) {
+                    showTrackSheet = true
+                }
+                .accessibilityIdentifier("player_tracks_button")
+
+                LgLiquidGlassIconButton(
+                    systemName: "aspectratio",
+                    size: 40,
+                    iconSize: 18,
+                    iconTint: .white,
+                    darkScrim: true,
+                    useMaterial: false
+                ) {
+                    let next = controller.cycleAspectMode()
+                    pipController.updatePreferredContentSize(
+                        aspectMode: next,
+                        videoWidth: controller.videoWidth,
+                        videoHeight: controller.videoHeight,
+                        fullscreenAspect: currentScreenFullscreenAspect
+                    )
+                    showAspectToast("画面比例：\(next.label)")
+                    scheduleOverlayAutoHide()
+                }
+                .accessibilityIdentifier("player_aspect_button")
+
+                if pipController.isPipSupported {
+                    LgLiquidGlassIconButton(
+                        systemName: pipController.isPipActive ? "pip.exit" : "pip.enter",
+                        size: 40,
+                        iconSize: 18,
+                        iconTint: .white,
+                        darkScrim: true,
+                        useMaterial: false
+                    ) {
+                        pipController.updatePreferredContentSize(
+                            aspectMode: controller.aspectMode,
+                            videoWidth: controller.videoWidth,
+                            videoHeight: controller.videoHeight,
+                            fullscreenAspect: currentScreenFullscreenAspect
+                        )
+                        pipController.onPipActiveChanged = { active in
+                            if active {
+                                if !isPortraitMode {
+                                    isPortraitMode = true
+                                    onToggleOrientation?(true)
+                                }
+                            } else {
+                                if isPortraitMode {
+                                    isPortraitMode = false
+                                    onToggleOrientation?(false)
+                                }
+                            }
+                        }
+                        pipController.togglePip()
+                        scheduleOverlayAutoHide()
+                    }
+                    .accessibilityIdentifier("player_pip_button")
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 16)
+    }
+
+    @ViewBuilder
+    private var speedCircleButton: some View {
+        let speedHighlighted = MpvPipPolicy.isCustomFixedSpeed(fixedBaseSpeed)
+        let compactSpeedText: String = {
+            if !speedHighlighted { return "1x" }
+            if abs(fixedBaseSpeed - fixedBaseSpeed.rounded()) < 0.01 {
+                return String(format: "%.0fx", fixedBaseSpeed)
+            }
+            return MpvPipPolicy.formatSpeedValue(fixedBaseSpeed)
+        }()
+        Text(compactSpeedText)
+            .font(.system(size: compactSpeedText.count >= 4 ? 11 : 13, weight: .semibold))
+            .monospacedDigit()
+            .foregroundColor(speedHighlighted ? LgColors.tint : .white)
+            .frame(width: 40, height: 40)
+            .lgLiquidGlassButton(
+                shape: Circle(),
+                fill: LgLiquidGlassDefaults.darkScrimFill,
+                useMaterial: false
+            ) {
+                if isRestrictedMemberNow {
+                    showAspectToast("由房主控制播放倍速")
+                    return
+                }
+                showSpeedSheet = true
+                overlayAutoHideTask?.cancel()
+            }
+            .accessibilityIdentifier("player_speed_button")
+    }
+
+    @ViewBuilder
+    private var bottomControlsBar: some View {
+        let displayPos = draggingProgress ?? controller.positionSeconds
+        let rawBuffered = max(controller.bufferEndSeconds, controller.positionSeconds + max(0, controller.bufferAheadSeconds))
+        let dur = max(controller.durationSeconds, 1)
+        let effectiveBuffered: Double = {
+            if let dragPos = draggingProgress {
+                if dragPos < controller.positionSeconds - 15.0 || dragPos > rawBuffered {
+                    return min(dur, max(0, dragPos))
+                }
+            }
+            return min(dur, max(rawBuffered, displayPos))
+        }()
+        LgGlassContainer(spacing: 12) {
+            HStack(spacing: 12) {
+                LgLiquidGlassIconButton(
+                    systemName: controller.isPaused ? "play.fill" : "pause.fill",
+                    size: 40,
+                    iconSize: 18,
+                    iconTint: .white,
+                    darkScrim: true,
+                    useMaterial: false
+                ) {
+                    if isRestrictedMemberNow {
+                        showAspectToast("由房主控制播放进度")
+                        return
+                    }
+                    let nextPaused = !controller.isPaused
+                    controller.setPaused(nextPaused)
+                    emitHostState(reason: nextPaused ? "pause" : "play", explicitPaused: nextPaused)
+                    scheduleOverlayAutoHide()
+                }
+
+                Text(TimeTicks.formatSeconds(Int64(displayPos)))
+                    .lgTextStyle(LgType.caption1, tabularNums: true)
+                    .foregroundColor(.white)
+                    .frame(minWidth: 48, alignment: .trailing)
+
+                PlayerSeekBar(
+                    value: displayPos,
+                    bufferedSeconds: effectiveBuffered,
+                    duration: dur,
+                    onChanged: { newVal in
+                        if isRestrictedMemberNow { return }
+                        draggingProgress = newVal
+                        overlayAutoHideTask?.cancel()
+                    },
+                    onEnded: { target in
+                        if isRestrictedMemberNow {
+                            draggingProgress = nil
+                            showAspectToast("由房主控制播放进度")
+                            return
+                        }
+                        draggingProgress = nil
+                        controller.seek(toSeconds: target)
+                        emitHostState(reason: "seek", explicitPos: target)
+                        scheduleOverlayAutoHide()
+                    }
+                )
+                .accessibilityIdentifier("player_seek_slider")
+
+                Text(TimeTicks.formatSeconds(Int64(controller.durationSeconds)))
+                    .lgTextStyle(LgType.caption1, tabularNums: true)
+                    .foregroundColor(LgColors.label2)
+
+                if onToggleOrientation != nil {
+                    LgLiquidGlassIconButton(
+                        systemName: isPortraitMode ? "rectangle.landscape.rotate" : "rectangle.portrait.rotate",
+                        size: 40,
+                        iconSize: 18,
+                        iconTint: .white,
+                        darkScrim: true,
+                        useMaterial: false
+                    ) {
+                        isPortraitMode.toggle()
+                        onToggleOrientation?(isPortraitMode)
+                        scheduleOverlayAutoHide()
+                    }
+                    .accessibilityIdentifier("player_orientation_button")
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 20)
     }
 
     @ViewBuilder
