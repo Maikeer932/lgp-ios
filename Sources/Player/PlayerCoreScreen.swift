@@ -782,7 +782,7 @@ struct PlayerCoreScreen: View {
             .frame(width: 40, height: 40)
             .lgLiquidGlassButton(
                 shape: Circle(),
-                fill: LgLiquidGlassDefaults.darkScrimFill,
+                fill: LgLiquidGlassDefaults.darkFill,
                 useMaterial: false
             ) {
                 if isRestrictedMemberNow {
