@@ -48,7 +48,7 @@ struct CategoryScreen: View {
 
     var body: some View {
         ZStack {
-            LgAmbientBackdrop(preset: .home)
+            LgColors.bg.ignoresSafeArea()
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 16) {

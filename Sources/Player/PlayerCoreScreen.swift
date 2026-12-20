@@ -593,15 +593,7 @@ struct PlayerCoreScreen: View {
                 fullscreenAspect: currentScreenFullscreenAspect
             )
         }
-        .onChange(of: controlsAreBusy) { busy in
-            if busy {
-                overlayAutoHideTask?.cancel()
-            } else if showOverlay {
-                scheduleOverlayAutoHide()
-            }
-        }
         .onChange(of: controller.isPaused) { paused in
-            if !paused && showOverlay && !controlsAreBusy { scheduleOverlayAutoHide() }
             let allowAutoPip = !paused && controller.errorMessage == nil
             controller.autoPipEnabled = allowAutoPip
             pipController.setAutoStartEnabled(allowAutoPip)
@@ -649,10 +641,10 @@ struct PlayerCoreScreen: View {
     @ViewBuilder
     private var topControlsBar: some View {
         LgGlassContainer(spacing: 12) {
-            HStack(spacing: 8) {
+            HStack(spacing: 12) {
                 LgLiquidGlassIconButton(
                     systemName: "chevron.left",
-                    size: 44,
+                    size: 40,
                     iconSize: 18,
                     iconTint: .white,
                     darkScrim: true,
@@ -699,7 +691,7 @@ struct PlayerCoreScreen: View {
 
                 LgLiquidGlassIconButton(
                     systemName: "lock.open",
-                    size: 44,
+                    size: 40,
                     iconSize: 17,
                     iconTint: .white,
                     darkScrim: true,
@@ -715,7 +707,7 @@ struct PlayerCoreScreen: View {
 
                 LgLiquidGlassIconButton(
                     systemName: "captions.bubble",
-                    size: 44,
+                    size: 40,
                     iconSize: 18,
                     iconTint: .white,
                     darkScrim: true,
@@ -727,7 +719,7 @@ struct PlayerCoreScreen: View {
 
                 LgLiquidGlassIconButton(
                     systemName: "aspectratio",
-                    size: 44,
+                    size: 40,
                     iconSize: 18,
                     iconTint: .white,
                     darkScrim: true,
@@ -748,7 +740,7 @@ struct PlayerCoreScreen: View {
                 if pipController.isPipSupported {
                     LgLiquidGlassIconButton(
                         systemName: pipController.isPipActive ? "pip.exit" : "pip.enter",
-                        size: 44,
+                        size: 40,
                         iconSize: 18,
                         iconTint: .white,
                         darkScrim: true,
@@ -802,7 +794,7 @@ struct PlayerCoreScreen: View {
             .font(.system(size: compactSpeedText.count >= 4 ? 11 : 13, weight: .semibold))
             .monospacedDigit()
             .foregroundColor(speedHighlighted ? LgColors.tint : .white)
-            .frame(width: 44, height: 44)
+            .frame(width: 40, height: 40)
             .lgLiquidGlassButton(
                 shape: Circle(),
                 fill: LgLiquidGlassDefaults.darkFill,
@@ -835,7 +827,7 @@ struct PlayerCoreScreen: View {
             HStack(spacing: 12) {
                 LgLiquidGlassIconButton(
                     systemName: controller.isPaused ? "play.fill" : "pause.fill",
-                    size: 44,
+                    size: 40,
                     iconSize: 18,
                     iconTint: .white,
                     darkScrim: true,
@@ -886,7 +878,7 @@ struct PlayerCoreScreen: View {
                 if onToggleOrientation != nil {
                     LgLiquidGlassIconButton(
                         systemName: isPortraitMode ? "rectangle.landscape.rotate" : "rectangle.portrait.rotate",
-                        size: 44,
+                        size: 40,
                         iconSize: 18,
                         iconTint: .white,
                         darkScrim: true,
@@ -917,34 +909,30 @@ struct PlayerCoreScreen: View {
                 ForEach(PlaybackSpeedSession.presetSpeeds, id: \.self) { speed in
                     let selected = abs(speed - fixedBaseSpeed) < 0.01
                     Button {
-                        guard !isRestrictedMemberNow else {
-                            showSpeedSheet = false
-                            showAspectToast("由房主控制播放倍速")
-                            return
-                        }
                         fixedBaseSpeed = speed
                         currentPlaybackSpeed = speed
                         controller.setPlaybackSpeed(speed)
                         emitHostState(reason: "speed", explicitSpeed: speed)
                         showAspectToast("倍速 \(MpvPipPolicy.formatSpeedValue(speed))")
                         showSpeedSheet = false
+                        scheduleOverlayAutoHide()
                     } label: {
                         Text(MpvPipPolicy.formatSpeedValue(speed))
                             .lgTextStyle(
                                 LgType.subhead.withWeight(selected ? .semibold : .medium),
                                 tabularNums: true
                             )
-                            .foregroundColor(LgColors.label)
+                            .foregroundColor(selected ? LgColors.tint : LgColors.label)
                             .frame(maxWidth: .infinity)
                             .frame(height: 44)
                             .background(
-                                Color.white.opacity(selected ? 0.21 : 0.06),
+                                selected ? LgColors.tint.opacity(0.22) : Color.white.opacity(0.06),
                                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                                     .strokeBorder(
-                                        Color.white.opacity(selected ? 0.48 : 0.08),
+                                        selected ? LgColors.tint : Color.white.opacity(0.10),
                                         lineWidth: 1
                                     )
                             )
@@ -975,15 +963,33 @@ struct PlayerCoreScreen: View {
                         .padding(.bottom, 4)
                 }
                 let isSubOff = (controller.activeSubtitleId == "no" || controller.activeSubtitleId.isEmpty)
-                trackOption("关闭字幕", icon: "nosign", selected: isSubOff) {
-                    controller.selectSubtitleTrack(id: nil)
-                }
-                .accessibilityIdentifier("player_subtitle_off_button")
-                ForEach(controller.subtitleTracks, id: \.id) { track in
-                    let selected = !isSubOff && (Int(controller.activeSubtitleId).map { $0 == track.id } ?? track.isSelected)
-                    trackOption(track.displayLabel(), icon: "captions.bubble", selected: selected) {
-                        controller.selectSubtitleTrack(id: track.id)
+                LgGroupedRow(
+                    title: "关闭字幕",
+                    leadingSystemImage: isSubOff ? "checkmark.circle.fill" : "nosign",
+                    leadingIconTint: isSubOff ? LgColors.tint : nil,
+                    titleColor: isSubOff ? LgColors.tint : nil,
+                    trailing: isSubOff ? .value(text: "✓", color: LgColors.tint) : .none,
+                    showDivider: !controller.subtitleTracks.isEmpty,
+                    onClick: {
+                        controller.selectSubtitleTrack(id: nil)
+                        showTrackSheet = false
                     }
+                )
+                .accessibilityIdentifier("player_subtitle_off_button")
+                ForEach(Array(controller.subtitleTracks.enumerated()), id: \.element.id) { idx, track in
+                    let isSelected = track.isSelected || controller.activeSubtitleId == String(track.id)
+                    LgGroupedRow(
+                        title: track.displayLabel(),
+                        leadingSystemImage: isSelected ? "checkmark.circle.fill" : "captions.bubble",
+                        leadingIconTint: isSelected ? LgColors.tint : nil,
+                        titleColor: isSelected ? LgColors.tint : nil,
+                        trailing: isSelected ? .value(text: "✓", color: LgColors.tint) : .none,
+                        showDivider: idx < controller.subtitleTracks.count - 1,
+                        onClick: {
+                            controller.selectSubtitleTrack(id: track.id)
+                            showTrackSheet = false
+                        }
+                    )
                 }
                 if controller.subtitleTracks.isEmpty {
                     Text("当前影片暂无可用字幕")
@@ -1003,40 +1009,23 @@ struct PlayerCoreScreen: View {
                         .padding(.horizontal, 16)
                         .padding(.top, 4)
                         .padding(.bottom, 4)
-                    ForEach(controller.audioTracks, id: \.id) { track in
-                        trackOption(track.displayLabel(), icon: "waveform", selected: track.isSelected) {
-                            controller.selectAudioTrack(id: track.id)
-                        }
+                    ForEach(Array(controller.audioTracks.enumerated()), id: \.element.id) { idx, track in
+                        LgGroupedRow(
+                            title: track.displayLabel(),
+                            leadingSystemImage: track.isSelected ? "checkmark.circle.fill" : "waveform",
+                            leadingIconTint: track.isSelected ? LgColors.tint : nil,
+                            titleColor: track.isSelected ? LgColors.tint : nil,
+                            trailing: track.isSelected ? .value(text: "✓", color: LgColors.tint) : .none,
+                            showDivider: idx < controller.audioTracks.count - 1,
+                            onClick: {
+                                controller.selectAudioTrack(id: track.id)
+                                showTrackSheet = false
+                            }
+                        )
                     }
                 }
             }
-            .padding(.horizontal, 8)
         }
-    }
-
-    private func trackOption(_ label: String, icon: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                Image(systemName: icon).frame(width: 22).accessibilityHidden(true)
-                Text(label)
-                    .lgTextStyle(LgType.body)
-                    .multilineTextAlignment(.leading)
-                Spacer(minLength: 4)
-                if selected { Image(systemName: "checkmark").accessibilityHidden(true) }
-            }
-            .foregroundColor(LgColors.label)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, minHeight: 48)
-            .background(Color.white.opacity(selected ? 0.16 : 0), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private var controlsAreBusy: Bool {
-        showSpeedSheet || showTrackSheet || showMembersSheet || showHostLeaveConfirm || chatExpanded
     }
 
     private func scheduleOverlayAutoHide() {
@@ -1045,7 +1034,7 @@ struct PlayerCoreScreen: View {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                if showOverlay && !isScreenLocked && !controlsAreBusy && draggingProgress == nil && !controller.isPaused {
+                if showOverlay && !isScreenLocked && !showTrackSheet && !showSpeedSheet && draggingProgress == nil && !controller.isPaused {
                     withAnimation(LgMotion.fadeFast) {
                         showOverlay = false
                     }

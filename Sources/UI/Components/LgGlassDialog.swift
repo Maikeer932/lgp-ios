@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Shared confirmation card for security and destructive operations.
+/// 统一液态玻璃对话框（1:1 照抄安卓 LgGlassDialog.kt：仅用于发现新版本 & 删除观看记录）。
 struct LgGlassDialog<Content: View>: View {
     @Binding var isPresented: Bool
     let title: String
@@ -32,8 +32,6 @@ struct LgGlassDialog<Content: View>: View {
                     content: content
                 )
                 .padding(.horizontal, 24)
-                .accessibilityAddTraits(.isModal)
-                .accessibilityAction(.escape) { isPresented = false }
             }
             .transition(.opacity)
         }
@@ -57,10 +55,7 @@ struct LgGlassDialogCard<Content: View>: View {
                 .foregroundColor(LgColors.label)
 
             Spacer().frame(height: 12)
-            ViewThatFits(in: .vertical) {
-                content().fixedSize(horizontal: false, vertical: true)
-                ScrollView { content() }
-            }
+            content()
             Spacer().frame(height: 18)
 
             HStack(spacing: 10) {
@@ -73,16 +68,13 @@ struct LgGlassDialogCard<Content: View>: View {
                     )
                 }
                 if destructive {
-                    Button(role: .destructive, action: onConfirm) {
-                        Text(confirmText)
-                            .lgTextStyle(LgType.headline)
-                            .foregroundColor(LgColors.danger)
-                            .frame(maxWidth: .infinity, minHeight: 52)
-                            .background(LgColors.danger.opacity(0.14), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!confirmEnabled)
-                    .opacity(confirmEnabled ? 1 : 0.5)
+                    LgSecondaryButton(
+                        title: confirmText,
+                        enabled: confirmEnabled,
+                        cornerRadius: LgShapes.mRadius,
+                        useMaterial: false,
+                        action: onConfirm
+                    )
                 } else {
                     LgPrimaryButton(
                         title: confirmText,
@@ -96,7 +88,11 @@ struct LgGlassDialogCard<Content: View>: View {
         }
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(maxWidth: 380)
-        .modifier(LgModalSurface(radius: 28))
+        .lgGlassSurface(
+            shape: RoundedRectangle(cornerRadius: 24, style: .continuous),
+            fillColor: LgColors.glassSheetBg,
+            borderColor: Color.white.opacity(0.18),
+            useMaterial: true
+        )
     }
 }

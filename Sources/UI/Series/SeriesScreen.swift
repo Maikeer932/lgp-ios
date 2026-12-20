@@ -225,7 +225,7 @@ struct SeriesScreenContent: View {
                         }
                         .foregroundColor(.white)
                         .frame(maxWidth: .infinity)
-                        .frame(minHeight: 52)
+                        .frame(height: 48)
                         .background(
                             Capsule(style: .continuous)
                                 .fill(LgLiquidGlassDefaults.prominentFill)
@@ -239,7 +239,7 @@ struct SeriesScreenContent: View {
                             action: onPrimaryPlay
                         )
                         .accessibilityIdentifier("detail_play_button")
-                        .padding(.horizontal, 22)
+                        .padding(.horizontal, 36)
 
                         // P5：与电影详情页 1:1 一致的操作行（一起看 → 收藏 → 已看，等宽均分、水平 36pt 对齐）
                         LgGlassContainer(spacing: 8) {
@@ -261,7 +261,7 @@ struct SeriesScreenContent: View {
                                 )
                             }
                         }
-                        .padding(.horizontal, 22)
+                        .padding(.horizontal, 36)
                         .padding(.top, 10)
                     }
 
@@ -290,7 +290,6 @@ struct SeriesScreenContent: View {
                                 .foregroundColor(LgColors.label)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
-                                .frame(minHeight: 44)
                                 .lgLiquidGlassButton(
                                     shape: Capsule(style: .continuous),
                                     fill: LgLiquidGlassDefaults.clearFill,
@@ -302,28 +301,25 @@ struct SeriesScreenContent: View {
                         .padding(.horizontal, 16)
 
                         if seasons.count > 1 {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 10) {
-                                    ForEach(seasons, id: \.0) { seasonNum, label in
-                                        let selected = seasonNum == selectedSeason
-                                        Text(label)
-                                            .lgTextStyle(LgType.footnote.withWeight(selected ? .semibold : .regular))
-                                            .foregroundColor(selected ? .white : LgColors.label2)
-                                            .padding(.horizontal, 14)
-                                            .padding(.vertical, 7)
-                                            .frame(minHeight: 44)
-                                            .lgLiquidGlassButton(
-                                                shape: Capsule(style: .continuous),
-                                                fill: selected ? LgLiquidGlassDefaults.prominentFill : LgLiquidGlassDefaults.clearFill,
-                                                useMaterial: false
-                                            ) {
-                                                selectedSeason = seasonNum
-                                                onSelectSeason?(seasonNum)
-                                            }
-                                    }
+                            HStack(spacing: 10) {
+                                ForEach(seasons, id: \.0) { seasonNum, label in
+                                    let selected = seasonNum == selectedSeason
+                                    Text(label)
+                                        .lgTextStyle(LgType.footnote.withWeight(selected ? .semibold : .regular))
+                                        .foregroundColor(selected ? .white : LgColors.label2)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 7)
+                                        .lgLiquidGlassButton(
+                                            shape: Capsule(style: .continuous),
+                                            fill: selected ? LgLiquidGlassDefaults.prominentFill : LgLiquidGlassDefaults.clearFill,
+                                            useMaterial: false
+                                        ) {
+                                            selectedSeason = seasonNum
+                                            onSelectSeason?(seasonNum)
+                                        }
                                 }
-                                .padding(.horizontal, 16)
                             }
+                            .padding(.horizontal, 16)
                         }
 
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -545,7 +541,7 @@ struct SeriesScreenContent: View {
 
             LgLiquidGlassIconButton(
                 systemName: "chevron.left",
-                size: 44,
+                size: 42,
                 iconSize: 20,
                 iconTint: .white,
                 darkScrim: true,
@@ -599,10 +595,10 @@ struct SeriesScreenContent: View {
         }
         .foregroundColor(activeColor ?? Color.white.opacity(0.92))
         .frame(maxWidth: .infinity)
-        .frame(minHeight: 44)
+        .frame(height: 34)
         .lgLiquidGlassButton(
             shape: Capsule(style: .continuous),
-            fill: activeColor?.opacity(0.18) ?? LgLiquidGlassDefaults.clearFill,
+            fill: activeColor != nil ? activeColor!.opacity(0.18) : LgLiquidGlassDefaults.clearFill,
             useMaterial: false,
             action: action
         )

@@ -1,15 +1,7 @@
 import SwiftUI
 
-struct GroupRowPress: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .background(Color.white.opacity(configuration.isPressed ? 0.115 : 0))
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
-    }
-}
-
+/// 玻璃分组列表容器（1:1 照抄安卓 LgGroupedList.kt）。
 struct LgGroupedSection<Content: View>: View {
-    @Environment(\.accessibilityReduceTransparency) private var solid
     var header: String? = nil
     var footer: String? = nil
     var warmTint: Bool = false
@@ -34,21 +26,12 @@ struct LgGroupedSection<Content: View>: View {
                 content()
             }
             .frame(maxWidth: .infinity)
-            .background {
-                let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                if solid {
-                    shape.fill(LgColors.bgElevated)
-                } else {
-                    shape.fill(.ultraThinMaterial)
-                        .overlay(shape.fill(Color.white.opacity(0.045)))
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(LinearGradient(colors: [.white.opacity(0.23), .white.opacity(0.055), .white.opacity(0.14)], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.75)
-                    .allowsHitTesting(false)
-            }
+            .lgGlassSurface(
+                shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
+                fillColor: LgColors.glassFillGroup,
+                borderColor: LgColors.glassBorderSubtle,
+                useMaterial: false
+            )
 
             if let footer, !footer.isEmpty {
                 Text(footer)
@@ -93,8 +76,6 @@ struct LgGroupedRow: View {
         warmTint ? LgColors.warmLabel.opacity(0.50) : LgColors.label3
     }
 
-    @Environment(\.colorSchemeContrast) private var contrast
-
     private var dividerStartPadding: CGFloat {
         leadingSystemImage != nil ? 50 : 14
     }
@@ -106,13 +87,13 @@ struct LgGroupedRow: View {
                     Button(action: onClick) {
                         rowContent
                     }
-                    .buttonStyle(GroupRowPress())
+                    .buttonStyle(.plain)
                 } else {
                     rowContent
                 }
             }
 
-            if showDivider && contrast == .increased {
+            if showDivider {
                 Rectangle()
                     .fill(LgColors.glassSeparator)
                     .frame(height: 1)
@@ -137,24 +118,24 @@ struct LgGroupedRow: View {
                 Text(title)
                     .lgTextStyle(LgType.headline.withWeight(.medium))
                     .foregroundColor(primaryTextColor)
-                    .lineLimit(2)
+                    .lineLimit(1)
                     .truncationMode(.tail)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
                         .lgTextStyle(LgType.footnote)
                         .foregroundColor(secondaryTextColor)
-                        .lineLimit(2)
+                        .lineLimit(1)
                         .truncationMode(.middle)
                 }
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             trailingView
-                .fixedSize(horizontal: false, vertical: true)
+                .fixedSize(horizontal: true, vertical: false)
         }
         .frame(maxWidth: .infinity, minHeight: LgSpacing.groupedRowMinHeight)
         .padding(.horizontal, 14)
-        .padding(.vertical, 3)
+        .padding(.vertical, 12)
         .clipped()
         .contentShape(Rectangle())
     }
@@ -168,7 +149,7 @@ struct LgGroupedRow: View {
             Text(text)
                 .lgTextStyle(LgType.callout, tabularNums: true)
                 .foregroundColor(color ?? secondaryTextColor)
-                .lineLimit(2)
+                .lineLimit(1)
                 .padding(.leading, 10)
         case let .chevron(value, showOnlineDot):
             HStack(spacing: 0) {
@@ -187,7 +168,7 @@ struct LgGroupedRow: View {
                     Text(value)
                         .lgTextStyle(LgType.callout, tabularNums: true)
                         .foregroundColor(secondaryTextColor)
-                        .lineLimit(2)
+                        .lineLimit(1)
                         .padding(.trailing, 6)
                 }
                 Image(systemName: "chevron.right")
@@ -197,7 +178,6 @@ struct LgGroupedRow: View {
             .padding(.leading, 10)
         case let .toggle(isOn, enabled):
             LgSwitch(isOn: isOn, enabled: enabled)
-                .accessibilityLabel(title)
                 .padding(.leading, 12)
         }
     }
