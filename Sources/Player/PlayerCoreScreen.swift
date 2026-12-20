@@ -60,6 +60,7 @@ struct PlayerCoreScreen: View {
         title: String,
         resumeTicks: Int64 = 0,
         e2ePlaySeq: Int = 0,
+        tapUptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
         createWatchRoom: Bool = false,
         joinWatchRoomCode: String? = nil,
         initialPaused: Bool = false,
@@ -87,7 +88,8 @@ struct PlayerCoreScreen: View {
                 title: title,
                 resumeTicks: resumeTicks,
                 isJoiningWatchRoom: (joinWatchRoomCode?.isEmpty == false),
-                e2ePlaySeq: e2ePlaySeq
+                e2ePlaySeq: e2ePlaySeq,
+                tapUptime: tapUptime
             )
         )
         _watchRoomClient = StateObject(

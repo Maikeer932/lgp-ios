@@ -1054,9 +1054,13 @@ final class LocalStreamProxy: @unchecked Sendable {
         }
         let totalToSend: Int64 = targetEnd - reqStart + 1
 
-        // 2) 探测短期区间缓存是否命中起始位置
+        // 续播前的非零区间探测：只取已完整到达的区间，不为文件中段等待头部下载。
+        let readyHead = reqStart > 0 && reqEnd != nil && totalToSend <= 1536 * 1024
+            ? activeHeadPrewarm(for: session.itemId)?.readyRange(
+                session: session, start: reqStart, end: targetEnd, total: total
+            ) : nil
         let probeMax = Int(min(totalToSend, Int64(2 * 1024 * 1024)))
-        if let firstChunk = readFromAnyCache(cacheKey: session.cacheKey, offset: reqStart, maxLength: probeMax),
+        if let firstChunk = readyHead ?? readFromAnyCache(cacheKey: session.cacheKey, offset: reqStart, maxLength: probeMax),
            !firstChunk.isEmpty {
             var cachedChunks: [Data] = []
             var cursor = reqStart
@@ -1101,7 +1105,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                 }
                 if firstByteMs < 0 {
                     firstByteMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - reqStartTime) * 1000.0).rounded()))
-                    recordFirstByteSuccess(session: session)
+                    recordFirstByteSuccess(session: session, reqStart: reqStart)
                 }
                 sentFromCache += Int64(slice.count)
             }
@@ -1907,7 +1911,17 @@ private final class UpstreamChunkRelay: NSObject, URLSessionDataDelegate, @unche
     }
 }
 
-/// S3：流式头部 2MB 预热下载器；支持在下载尚未完成时由 LocalStreamProxy 直接接管已到达与后续流式字节，零额外上游请求。
+enum BufferedHeadRange {
+    static func read(_ data: Data, start: Int64, end: Int64, total: Int64,
+                     headEnd: Int64, contentRange: String?) -> Data? {
+        guard start > 0, end >= start, end < total, end <= headEnd,
+              end < Int64(data.count),
+              contentRange == "bytes 0-\(min(headEnd, total - 1))/\(total)" else { return nil }
+        return data.subdata(in: Int(start)..<Int(end + 1))
+    }
+}
+
+/// 流式头部预热下载器，支持播放时接管已到达与后续字节。
 private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let itemId: String
     private let streamURL: URL
@@ -1918,6 +1932,7 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
 
     private let lock = NSLock()
     private var buffer = Data()
+    private var headContentRange: String?
     private var totalLength: Int64?
     private var etag: String?
     private var lastModified: String?
@@ -2010,6 +2025,16 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
         lock.lock()
         defer { lock.unlock() }
         return (finished, failed, buffer.count)
+    }
+
+    func readyRange(session: LocalStreamProxy.SessionConfig, start: Int64, end: Int64, total: Int64) -> Data? {
+        guard end <= headEndInclusive, session.isGallery, session.itemId == itemId,
+              session.upstreamURL.absoluteString == redirectCacheKey, session.headers == headers else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !cancelled, !failed, !finished else { return nil }
+        return BufferedHeadRange.read(buffer, start: start, end: end, total: total,
+                                      headEnd: headEndInclusive, contentRange: headContentRange)
     }
 
     func waitForMetadata(timeoutMs: Int = 6500) async -> Int64? {
@@ -2115,6 +2140,10 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
         let respLastMod = http.value(forHTTPHeaderField: "Last-Modified")
 
         lock.lock()
+        if http.statusCode == 206,
+           (http.value(forHTTPHeaderField: "Content-Encoding") ?? "identity").lowercased() == "identity" {
+            headContentRange = http.value(forHTTPHeaderField: "Content-Range")
+        }
         if let parsedTotal, parsedTotal > 0 {
             totalLength = parsedTotal
         }

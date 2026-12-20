@@ -61,50 +61,50 @@ final class PlaybackPrewarmer: @unchecked Sendable {
 
     let redirectCache = RedirectUrlCache()
 
-    /// S3：PlaybackInfo 拿到后直接触发并行头/尾/续播区间预读（不再发 bytes=0-0 探测）。
-    var onDirectStreamPrewarmed: ((_ itemId: String, _ streamURL: URL, _ redirectCacheKey: String, _ headers: [String: String], _ totalLength: Int64?, _ etag: String?, _ lastModified: String?, _ resumeTicks: Int64, _ runTimeTicks: Int64, _ container: String?) -> Void)?
-
-    private struct CachedInfo {
+    private struct Key: Equatable {
         let itemId: String
         let serverId: String
-        let info: PlaybackInfoResponse
-        let cachedAt: Date
-    }
+        let userId: String
+        let baseURL: String
+        let token: String
 
-    private let lock = NSLock()
-    private var activeDetailTask: Task<PlaybackInfoResponse?, Never>?
-    private var activeDetailItemId: String?
-    private var cachedInfos: [String: CachedInfo] = [:]
-    private var prewarmStartUptimeByItem: [String: TimeInterval] = [:]
-
-    private init() {
-        // 单流 1.5MB 头部预热：进详情页仅通过 LocalStreamProxy 发起 1 条头部预读流（不预读尾部与续播区），
-        // 点播放瞬间由 InFlightHeadPrewarm 无缝接管，保持 0.1-0.4s 冷起播且绝不与正片争抢带宽。
-        onDirectStreamPrewarmed = { itemId, streamURL, redirectCacheKey, headers, knownTotal, etag, lastModified, resumeTicks, _, container in
-            LocalStreamProxy.shared.prewarmHead(
-                itemId: itemId,
-                streamURL: streamURL,
-                redirectCacheKey: redirectCacheKey,
-                headers: headers,
-                totalLength: knownTotal,
-                etag: etag,
-                lastModified: lastModified,
-                container: container,
-                isResume: resumeTicks > 0
-            )
+        init(_ itemId: String, _ server: ServerProfile) {
+            self.itemId = itemId
+            serverId = server.id
+            userId = server.userId
+            baseURL = server.activeUrl
+            token = server.accessToken
         }
     }
 
-    /// S3：查询该影片详情页预热开始至今的毫秒数（无记录返回 -1）。
-    func prewarmAgeMs(for itemId: String) -> Int {
-        lock.lock()
-        let started = prewarmStartUptimeByItem[itemId]
-        lock.unlock()
-        guard let started, started > 0 else { return -1 }
-        return max(0, Int(((ProcessInfo.processInfo.systemUptime - started) * 1000.0).rounded()))
+    private struct Entry {
+        let key: Key
+        let started: TimeInterval
+        let metadata: Task<PlaybackInfoResponse?, Never>
+        let delayedHead: Task<Void, Never>
+
+        func cancel() {
+            delayedHead.cancel()
+            metadata.cancel()
+        }
     }
 
-    /// 进入详情页调用：仅画廊服预取 PlaybackInfo，拿到后立即并行预读头/尾（彻底去掉 bytes=0-0 探测）。
+    private let lock = NSLock()
+    private var entry: Entry?
+    private let now: () -> TimeInterval
+    private let lifetime: TimeInterval = 90
+
+    init(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.now = now
+    }
+
+    func prewarmAgeMs(for itemId: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry, entry.key.itemId == itemId else { return -1 }
+        return max(0, Int(((now() - entry.started) * 1000).rounded()))
+    }
+
     func prewarmDetail(
         itemId: String,
         apiClient: EmbyApiClient,
@@ -114,130 +114,108 @@ final class PlaybackPrewarmer: @unchecked Sendable {
     ) {
         guard !itemId.isEmpty else { return }
         guard let active = sessionStore.activeServer, active.isGallery, active.hasValidSession else { return }
-        let serverId = active.id
-        let userId = active.userId
-        let activeUrl = active.activeUrl
-        let token = active.accessToken
         let authHeader = sessionStore.currentAuthHeader()
-        let cacheKey = "\(serverId)::\(itemId)"
-
-        lock.lock()
-        if activeDetailItemId == itemId && activeDetailTask != nil {
-            lock.unlock()
-            return
-        }
-        activeDetailTask?.cancel()
-        activeDetailItemId = itemId
-        prewarmStartUptimeByItem[itemId] = ProcessInfo.processInfo.systemUptime
-        let task = Task<PlaybackInfoResponse?, Never> { [weak self] in
-            guard let self else { return nil }
-            do {
-                let info = try await apiClient.getPlaybackInfo(
-                    userId: userId,
-                    itemId: itemId,
-                    reason: .prefetch
-                )
-                guard !Task.isCancelled else { return nil }
-                self.lock.lock()
-                self.cachedInfos[cacheKey] = CachedInfo(
-                    itemId: itemId,
-                    serverId: serverId,
-                    info: info,
-                    cachedAt: Date()
-                )
-                self.lock.unlock()
-
-                if let source = info.mediaSources.first {
-                    let resolved = PlaybackStreamResolver.resolve(
-                        baseUrl: activeUrl,
-                        itemId: itemId,
-                        mediaSource: source,
-                        playSessionId: info.playSessionId,
-                        token: token,
-                        startTimeTicks: 0
-                    )
-                    if !resolved.isTranscoding, let streamURL = URL(string: resolved.url), !Task.isCancelled {
-                        // 延迟 1.6s 再拉 1.5MB 头部：快速划过详情页不浪费冷回源，
-                        // 同时让服务端 gallery_emby 的 6MB [head-prefetch] 先完成再命中缓存，避免两端撞车。
-                        try? await Task.sleep(nanoseconds: 1_600_000_000)
-                        guard !Task.isCancelled else { return info }
-                        let headers = ["X-Emby-Authorization": authHeader]
-                        let knownTotal = (source.size ?? 0) > 0 ? source.size : nil
-                        let container = source.container ?? (source.path as NSString?)?.pathExtension
-                        let hook = self.onDirectStreamPrewarmed
-                        hook?(
-                            itemId,
-                            streamURL,
-                            resolved.url,
-                            headers,
-                            knownTotal,
-                            nil,
-                            nil,
-                            resumeTicks,
-                            source.runTimeTicks ?? runTimeTicks,
-                            container
-                        )
-                    }
-                }
-                return info
-            } catch {
-                return nil
-            }
-        }
-        activeDetailTask = task
-        lock.unlock()
+        begin(itemId: itemId, server: active, fetch: {
+            try await apiClient.getPlaybackInfo(userId: active.userId, itemId: itemId, reason: .prefetch)
+        }, prewarmHead: { info in
+            guard let source = info.mediaSources.first else { return }
+            let resolved = PlaybackStreamResolver.resolve(
+                baseUrl: active.activeUrl,
+                itemId: itemId,
+                mediaSource: source,
+                playSessionId: info.playSessionId,
+                token: active.accessToken,
+                startTimeTicks: 0
+            )
+            guard !resolved.isTranscoding, let url = URL(string: resolved.url), !Task.isCancelled else { return }
+            LocalStreamProxy.shared.prewarmHead(
+                itemId: itemId,
+                streamURL: url,
+                redirectCacheKey: resolved.url,
+                headers: ["X-Emby-Authorization": authHeader],
+                totalLength: (source.size ?? 0) > 0 ? source.size : nil,
+                etag: nil,
+                lastModified: nil,
+                container: source.container ?? (source.path as NSString?)?.pathExtension,
+                isResume: resumeTicks > 0
+            )
+        })
     }
 
-    /// 离开详情页时取消该条目的预取。
+    // Only the speculative read is delayed. Playback takes ownership of metadata immediately.
+    func begin(
+        itemId: String,
+        server: ServerProfile,
+        fetch: @escaping () async throws -> PlaybackInfoResponse,
+        prewarmHead: @escaping (PlaybackInfoResponse) -> Void
+    ) {
+        let key = Key(itemId, server)
+        lock.lock()
+        defer { lock.unlock() }
+        let started = now()
+        if let entry, entry.key == key, started - entry.started < lifetime { return }
+        entry?.cancel()
+        let metadata = Task<PlaybackInfoResponse?, Never> {
+            guard !Task.isCancelled else { return nil }
+            return try? await fetch()
+        }
+        let delayedHead = Task<Void, Never> { [weak self] in
+            guard let info = await metadata.value else {
+                self?.discardFailed(metadata)
+                return
+            }
+            guard !Task.isCancelled else { return }
+            do { try await Task.sleep(nanoseconds: 1_600_000_000) } catch { return }
+            guard !Task.isCancelled else { return }
+            prewarmHead(info)
+        }
+        entry = Entry(key: key, started: started, metadata: metadata, delayedHead: delayedHead)
+    }
+
+    private func discardFailed(_ request: Task<PlaybackInfoResponse?, Never>) {
+        lock.lock()
+        defer { lock.unlock() }
+        if entry?.metadata == request { entry = nil }
+    }
+
     func cancelDetailPrewarm(itemId: String) {
         lock.lock()
-        if activeDetailItemId == itemId {
-            activeDetailTask?.cancel()
-            activeDetailTask = nil
-            activeDetailItemId = nil
+        defer { lock.unlock() }
+        if entry?.key.itemId == itemId {
+            entry?.cancel()
+            entry = nil
         }
-        lock.unlock()
     }
 
-    /// 任何一次真正开始播放时，作废其他条目的旧预取缓存。
     func invalidateAllOnPlaybackStart(exceptItemId: String) {
         LocalStreamProxy.shared.cancelPrewarms(exceptItemId: exceptItemId)
         lock.lock()
-        if activeDetailItemId != exceptItemId {
-            activeDetailTask?.cancel()
-            activeDetailTask = nil
-            activeDetailItemId = nil
+        defer { lock.unlock() }
+        if entry?.key.itemId != exceptItemId {
+            entry?.cancel()
+            entry = nil
         }
-        cachedInfos = cachedInfos.filter { $0.value.itemId == exceptItemId }
-        prewarmStartUptimeByItem = prewarmStartUptimeByItem.filter { $0.key == exceptItemId }
-        lock.unlock()
     }
 
-    /// 点播放时调用：如果当前影片的 PlaybackInfo 已预取完成或正在路上，直接复用（一次播放只发 1 次 PlaybackInfo）。
-    func consumePrewarmedPlayback(itemId: String, serverId: String) async -> PlaybackInfoResponse? {
-        let cacheKey = "\(serverId)::\(itemId)"
+    private func take(_ key: Key) -> Task<PlaybackInfoResponse?, Never>? {
         lock.lock()
-        if let hit = cachedInfos.removeValue(forKey: cacheKey),
-           Date().timeIntervalSince(hit.cachedAt) < 90.0 {
-            if activeDetailItemId == itemId {
-                activeDetailTask?.cancel()
-                activeDetailTask = nil
-                activeDetailItemId = nil
-            }
-            lock.unlock()
-            return hit.info
+        defer { lock.unlock() }
+        guard let current = entry, current.key.itemId == key.itemId else { return nil }
+        entry = nil
+        current.delayedHead.cancel()
+        guard current.key == key, now() - current.started < lifetime else {
+            current.metadata.cancel()
+            return nil
         }
-        let inFlight = (activeDetailItemId == itemId) ? activeDetailTask : nil
-        lock.unlock()
+        return current.metadata
+    }
 
-        if let inFlight {
-            let info = await inFlight.value
-            lock.lock()
-            cachedInfos.removeValue(forKey: cacheKey)
-            lock.unlock()
-            return info
-        }
-        return nil
+    func consumePrewarmedPlayback(itemId: String, server: ServerProfile) async -> PlaybackInfoResponse? {
+        guard let metadata = take(Key(itemId, server)) else { return nil }
+        return await withTaskCancellationHandler(operation: {
+            let info = await metadata.value
+            return Task.isCancelled ? nil : info
+        }, onCancel: { metadata.cancel() })
     }
 
     static func parseTotalLength(from response: HTTPURLResponse) -> Int64? {

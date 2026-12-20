@@ -56,6 +56,7 @@ struct EmbyItemPreview: Hashable, Sendable {
 
 /// 播放器独立全屏弹出请求（不进 NavigationStack，由 AppEnvironment + PlayerFullScreenPresenter 统一驱动）。
 struct PlaybackLaunchRequest: Identifiable, Equatable {
+    let tapUptime = ProcessInfo.processInfo.systemUptime
     let id = UUID()
     let itemId: String
     let title: String

@@ -298,6 +298,7 @@ struct PlayerFullScreenPresenter: UIViewControllerRepresentable {
                 title: request.title,
                 resumeTicks: request.resumeTicks,
                 e2ePlaySeq: request.e2ePlaySeq,
+                tapUptime: request.tapUptime,
                 createWatchRoom: request.createWatchRoom,
                 joinWatchRoomCode: request.joinWatchRoomCode,
                 initialPaused: request.initialPaused,

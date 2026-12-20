@@ -153,6 +153,16 @@ final class MpvPlayerController: ObservableObject {
     private var lastDiagUiPublishTime: TimeInterval = 0
 
     private let progressPolicy = ProgressReportPolicy()
+    private typealias Probe = (port: UInt16, probe: LocalStreamProxy.ProxyProbeResult, probeMs: Int)
+    private struct PreparedStart {
+        let server: ServerProfile
+        let info: PlaybackInfoResponse
+        let probe: Probe?
+    }
+    private var startupTask: Task<PreparedStart, Error>?
+    private var prefetchUsed = false
+    private var metadataReadyMs = -1
+    private var proxyByteMs = -1
     private var progressTimerTask: Task<Void, Never>?
     private var transcodeSeekTask: Task<Void, Never>?
     private var subtitleDownloadTask: Task<Void, Never>?
@@ -170,7 +180,8 @@ final class MpvPlayerController: ObservableObject {
         title: String,
         resumeTicks: Int64 = 0,
         isJoiningWatchRoom: Bool = false,
-        e2ePlaySeq: Int = 0
+        e2ePlaySeq: Int = 0,
+        tapUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) {
         self.apiClient = apiClient
         self.sessionStore = sessionStore
@@ -181,7 +192,7 @@ final class MpvPlayerController: ObservableObject {
         self.e2ePlaySeq = e2ePlaySeq
         self.activeRenderPreset = PlayerRenderPreset.effectiveForNewSession
         self.aspectMode = VideoAspectMode.fromId(sessionStore.videoAspectModeId)
-        self.tapBeginTime = ProcessInfo.processInfo.systemUptime
+        self.tapBeginTime = tapUptime
 
         // 仅在真正进入后台时暂停播放（不用 willResignActive，避免下拉状态栏/控制中心/通知中心时误暂停）
         backgroundObserver = NotificationCenter.default.addObserver(
@@ -220,6 +231,14 @@ final class MpvPlayerController: ObservableObject {
         if tapBeginTime <= 0 { tapBeginTime = startupBeginTime }
         stagePresentDoneMs = elapsedMsSinceStartup()
         PlaybackErrorReporter.shared.resetForNewPlayback()
+        // 首次播放只启动一份准备任务，与 mpv 初始化并行。重试仍强制刷新。
+        if let server = sessionStore.activeServer, server.hasValidSession {
+            PlaybackPrewarmer.shared.invalidateAllOnPlaybackStart(exceptItemId: itemId)
+            startupTask = Task(priority: .userInitiated) { [weak self] in
+                guard let self else { throw CancellationError() }
+                return try await self.prepareStart(server)
+            }
+        }
         configureAudioSession()
         updateIdleTimer()
 
@@ -243,6 +262,10 @@ final class MpvPlayerController: ObservableObject {
         lastPrewarmAgeMs = -1
         didReportFailureForCurrentSession = false
         didReportFallbackForCurrentSession = false
+        cancelStartup()
+        prefetchUsed = false
+        metadataReadyMs = -1
+        proxyByteMs = -1
         stageLoadfileSentMs = -1
         stageFirstByteMs = -1
         stageFileLoadedMs = -1
@@ -491,7 +514,9 @@ final class MpvPlayerController: ObservableObject {
         let resumeFlag = initialResumeTicks > 0 ? 1 : 0
         let msg = "item=\(itemId) tap=0 presentDone=\(stagePresentDoneMs) loadfile=\(stageLoadfileSentMs) firstByte=\(stageFirstByteMs) firstFrame=\(stageFirstFrameMs) proxy=\(proxyFlag) fallback=\(fallbackFlag) resume=\(resumeFlag) proxyProbe=\(lastProxyProbeResult) probeMs=\(lastProxyProbeMs) prewarm=\(lastPrewarmState) prewarmAgeMs=\(lastPrewarmAgeMs)"
         let snap = PlaybackErrorReporter.shared.snapshotLines()
-        var stackLines: [String] = [buildPStageLine(), buildProxySummaryLine()]
+        // RESTART 是内核恢复事件。单列真实代理回调，不把 FILE_LOADED 当成网络首字节。
+        let stages = "STARTUP prefetched=\(prefetchUsed ? 1 : 0) metadataMs=\(metadataReadyMs) proxyByteMs=\(proxyByteMs) restartMs=\(stageFirstFrameMs)"
+        var stackLines: [String] = [buildPStageLine(), stages, buildProxySummaryLine()]
         stackLines.append(contentsOf: snap.proxyReqs.suffix(6))
         stackLines.append(contentsOf: snap.openTraces.suffix(6))
         PlaybackErrorReporter.shared.uploadTestTimingAsync(
@@ -612,6 +637,7 @@ final class MpvPlayerController: ObservableObject {
     func shutdown() {
         guard !isShuttingDown else { return }
         isShuttingDown = true
+        cancelStartup()
         UIApplication.shared.isIdleTimerDisabled = false
         LocalStreamProxy.shared.abortActiveUpstreams(clearSessions: true)
         PlaybackPrewarmer.shared.cancelDetailPrewarm(itemId: itemId)
@@ -692,6 +718,41 @@ final class MpvPlayerController: ObservableObject {
 
     // MARK: - 起播流程（§6.1）
 
+    private func cancelStartup() {
+        startupTask?.cancel()
+        startupTask = nil
+    }
+
+    private func matchesSession(_ server: ServerProfile) -> Bool {
+        guard let current = sessionStore.activeServer else { return false }
+        return current.id == server.id && current.userId == server.userId
+            && current.activeUrl == server.activeUrl && current.accessToken == server.accessToken
+    }
+
+    private func prepareStart(_ server: ServerProfile) async throws -> PreparedStart {
+        try Task.checkCancellation()
+        let info: PlaybackInfoResponse
+        if let hit = await PlaybackPrewarmer.shared.consumePrewarmedPlayback(itemId: itemId, server: server) {
+            prefetchUsed = true
+            info = hit
+        } else {
+            try Task.checkCancellation()
+            guard matchesSession(server) else { throw CancellationError() }
+            info = try await apiClient.getPlaybackInfo(userId: server.userId, itemId: itemId, reason: .startPlayback)
+        }
+        try Task.checkCancellation()
+        guard matchesSession(server) else { throw CancellationError() }
+        metadataReadyMs = elapsedMsSinceStartup()
+        var probe: Probe?
+        if sessionStore.isLocalProxyEnabled, let source = info.mediaSources.first,
+           source.supportsDirectPlay || source.supportsDirectStream {
+            probe = await LocalStreamProxy.shared.ensureReachableListening(probeTimeoutMs: 300)
+        }
+        try Task.checkCancellation()
+        guard matchesSession(server) else { throw CancellationError() }
+        return PreparedStart(server: server, info: info, probe: probe)
+    }
+
     private func startPlayback(forceFresh: Bool, reason: PlaybackInfoReason) async {
         guard let active = sessionStore.activeServer, active.hasValidSession else {
             isLoading = false
@@ -709,30 +770,25 @@ final class MpvPlayerController: ObservableObject {
         progressPolicy.reset()
 
         do {
-            let t0 = ProcessInfo.processInfo.systemUptime
             let pwSnap = LocalStreamProxy.shared.prewarmStatus(for: itemId)
             lastPrewarmState = pwSnap.state
             lastPrewarmAgeMs = pwSnap.ageMs
-            PlaybackPrewarmer.shared.invalidateAllOnPlaybackStart(exceptItemId: itemId)
             let info: PlaybackInfoResponse
-            if forceFresh {
-                info = try await apiClient.getPlaybackInfo(
-                    userId: active.userId,
-                    itemId: itemId,
-                    reason: reason
-                )
-            } else if let prewarmed = await PlaybackPrewarmer.shared.consumePrewarmedPlayback(itemId: itemId, serverId: active.id) {
-                info = prewarmed
+            var earlyProbe: Probe?
+            if !forceFresh, let task = startupTask {
+                defer { startupTask = nil }
+                let prepared = try await task.value
+                guard matchesSession(prepared.server) else { throw CancellationError() }
+                info = prepared.info
+                earlyProbe = prepared.probe
             } else {
-                info = try await apiClient.getPlaybackInfo(
-                    userId: active.userId,
-                    itemId: itemId,
-                    reason: reason
-                )
+                PlaybackPrewarmer.shared.invalidateAllOnPlaybackStart(exceptItemId: itemId)
+                info = try await apiClient.getPlaybackInfo(userId: active.userId, itemId: itemId, reason: reason)
+                metadataReadyMs = elapsedMsSinceStartup()
             }
-            let tInfo = ProcessInfo.processInfo.systemUptime - t0
-            E2ETraceBuffer.record(String(format: "mpv.infoDone(%@,%.2fs)", itemId, tInfo))
             guard !isShuttingDown else { return }
+            guard matchesSession(active) else { throw CancellationError() }
+            E2ETraceBuffer.record(String(format: "mpv.infoDone(%@,%.2fs)", itemId, Double(metadataReadyMs) / 1000))
             guard let source = info.mediaSources.first else {
                 isLoading = false
                 errorMessage = "未找到可用的播放源"
@@ -772,7 +828,16 @@ final class MpvPlayerController: ObservableObject {
             var usingProxy = false
             var effectivePlayURL: String? = nil
             if useLocalProxy, let upstreamURL = URL(string: resolved.url) {
-                let probeOutcome = await LocalStreamProxy.shared.ensureReachableListening(probeTimeoutMs: 300)
+                let probeOutcome: Probe
+                let listener = LocalStreamProxy.shared.listenerStatus()
+                if let earlyProbe, earlyProbe.probe == .fail ||
+                    (listener.state == "ready" && listener.port == earlyProbe.port) {
+                    probeOutcome = earlyProbe
+                } else {
+                    probeOutcome = await LocalStreamProxy.shared.ensureReachableListening(probeTimeoutMs: 300)
+                }
+                guard !isShuttingDown else { return }
+                guard matchesSession(active) else { throw CancellationError() }
                 let status = LocalStreamProxy.shared.listenerStatus()
                 lastProxyStateSnapshot = status.state
                 lastProxyPortSnapshot = probeOutcome.port
@@ -819,7 +884,9 @@ final class MpvPlayerController: ObservableObject {
                         },
                         onFirstByte: { [weak self] in
                             Task { @MainActor in
-                                self?.markFirstByteReceived()
+                                guard let self, !self.isShuttingDown else { return }
+                                if self.proxyByteMs < 0 { self.proxyByteMs = self.elapsedMsSinceStartup() }
+                                self.markFirstByteReceived()
                             }
                         },
                         onRangeFirstByte: { [weak self] _, isNewUpstream in
@@ -839,6 +906,7 @@ final class MpvPlayerController: ObservableObject {
                 lastProxyProbeMs = 0
                 E2ETraceBuffer.recordPlayerDiag("[E2E] PROXY state=bypass port=0 probe=bypass probeMs=0")
             }
+            guard !isShuttingDown else { return }
             let finalPlayURL: String
             if let urlStr = effectivePlayURL {
                 finalPlayURL = urlStr
@@ -894,7 +962,12 @@ final class MpvPlayerController: ObservableObject {
             if !extSubs.isEmpty {
                 startExternalSubtitleDownloads(extSubs)
             }
+        } catch is CancellationError {
+            guard !isShuttingDown else { return }
+            isLoading = false
+            errorMessage = "播放已取消，请重新播放"
         } catch let err as ApiError {
+            guard !isShuttingDown else { return }
             isLoading = false
             if err.statusCode == 401 {
                 errorMessage = "登录状态已失效，请重新登录"
@@ -904,6 +977,7 @@ final class MpvPlayerController: ObservableObject {
                 errorMessage = err.serverMessage.isEmpty ? "网络异常，点击重试" : err.serverMessage
             }
         } catch {
+            guard !isShuttingDown else { return }
             isLoading = false
             errorMessage = "网络异常，点击重试"
         }
@@ -974,6 +1048,7 @@ final class MpvPlayerController: ObservableObject {
             guard let self else { return }
             guard let handle = mpv_create() else {
                 Task { @MainActor [weak self] in
+                    self?.cancelStartup()
                     self?.isLoading = false
                     self?.errorMessage = "播放器内核初始化失败"
                 }
@@ -1089,6 +1164,7 @@ final class MpvPlayerController: ObservableObject {
                 mpv_terminate_destroy(handle)
                 MpvLifecycleTracker.decrement()
                 Task { @MainActor [weak self] in
+                    self?.cancelStartup()
                     self?.isLoading = false
                     self?.errorMessage = "播放器内核启动失败 (\(initStatus))"
                 }
@@ -1100,15 +1176,16 @@ final class MpvPlayerController: ObservableObject {
                 self.stageMpvCreatedMs = self.elapsedMsSinceStartup()
             }
 
-            // 问题 C：读回真正生效的缓存参数并打进日志
-            let effMaxBytes = Self.getStringOnQueue(handle: handle, name: "demuxer-max-bytes") ?? "?"
-            let effReadahead = Self.getStringOnQueue(handle: handle, name: "demuxer-readahead-secs") ?? "?"
-            let effCache = Self.getStringOnQueue(handle: handle, name: "cache") ?? "?"
-            let effCacheSecs = Self.getStringOnQueue(handle: handle, name: "cache-secs") ?? "?"
-            let effBackBytes = Self.getStringOnQueue(handle: handle, name: "demuxer-max-back-bytes") ?? "?"
-            let effStreamBuf = Self.getStringOnQueue(handle: handle, name: "stream-buffer-size") ?? "?"
-            let effHwdecInit = Self.getStringOnQueue(handle: handle, name: "hwdec") ?? "?"
+            // 生产环境在播放恢复后读取诊断参数，起播前仅为 E2E 留存初始化值。
             if E2ETraceBuffer.isEnabled {
+                // 问题 C：读回真正生效的缓存参数并打进日志
+                let effMaxBytes = Self.getStringOnQueue(handle: handle, name: "demuxer-max-bytes") ?? "?"
+                let effReadahead = Self.getStringOnQueue(handle: handle, name: "demuxer-readahead-secs") ?? "?"
+                let effCache = Self.getStringOnQueue(handle: handle, name: "cache") ?? "?"
+                let effCacheSecs = Self.getStringOnQueue(handle: handle, name: "cache-secs") ?? "?"
+                let effBackBytes = Self.getStringOnQueue(handle: handle, name: "demuxer-max-back-bytes") ?? "?"
+                let effStreamBuf = Self.getStringOnQueue(handle: handle, name: "stream-buffer-size") ?? "?"
+                let effHwdecInit = Self.getStringOnQueue(handle: handle, name: "hwdec") ?? "?"
                 Task { @MainActor [weak self] in
                     self?.cachedInitMpvOpts = (
                         cache: effCache,
@@ -1119,11 +1196,11 @@ final class MpvPlayerController: ObservableObject {
                         hwdec: effHwdecInit
                     )
                 }
+                NSLog(
+                    "[Player] mpv_opts demuxer-max-bytes=%@ demuxer-readahead-secs=%@ cache=%@ cache-secs=%@ demuxer-max-back-bytes=%@ stream-buffer-size=%@",
+                    effMaxBytes, effReadahead, effCache, effCacheSecs, effBackBytes, effStreamBuf
+                )
             }
-            NSLog(
-                "[Player] mpv_opts demuxer-max-bytes=%@ demuxer-readahead-secs=%@ cache=%@ cache-secs=%@ demuxer-max-back-bytes=%@ stream-buffer-size=%@",
-                effMaxBytes, effReadahead, effCache, effCacheSecs, effBackBytes, effStreamBuf
-            )
 
             // 全部用 observe_property 异步事件推送，杜绝主线程主动同步 get_property
             mpv_observe_property(handle, 1, "time-pos", MPV_FORMAT_DOUBLE)
