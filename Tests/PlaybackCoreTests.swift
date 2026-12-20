@@ -213,5 +213,38 @@ final class PlaybackCoreTests: XCTestCase {
         XCTAssertEqual(MpvPipPolicy.formatFixedSpeedButtonLabel(1.5), "1.5x")
         XCTAssertEqual(MpvPipPolicy.formatFixedSpeedButtonLabel(0.75), "0.75x")
         XCTAssertEqual(MpvPipPolicy.formatFixedSpeedButtonLabel(2.0), "2.0x")
+
+        // iOS 系统把 PiP 窗口钳制在 16:9 时，.fill 模式需要额外 video-zoom 补齐 19.5:9 全屏裁切幅度
+        let zoomWhenClamped169 = MpvPipPolicy.computePipExtraVideoZoom(
+            aspectMode: .fill,
+            videoWidth: 1920,
+            videoHeight: 1080,
+            fullscreenAspect: 852.0 / 393.0,
+            pipContainerWidth: 320,
+            pipContainerHeight: 180
+        )
+        XCTAssertEqual(zoomWhenClamped169, log2((852.0 / 393.0) / (16.0 / 9.0)), accuracy: 0.005)
+
+        // 若系统 PiP 窗口本身已是全屏比例，则不再叠加额外缩放
+        let zoomWhenMatched = MpvPipPolicy.computePipExtraVideoZoom(
+            aspectMode: .fill,
+            videoWidth: 1920,
+            videoHeight: 1080,
+            fullscreenAspect: 852.0 / 393.0,
+            pipContainerWidth: 852,
+            pipContainerHeight: 393
+        )
+        XCTAssertEqual(zoomWhenMatched, 0.0, accuracy: 0.001)
+
+        // 非 .fill 模式不叠加额外缩放
+        let zoomWhenFit = MpvPipPolicy.computePipExtraVideoZoom(
+            aspectMode: .fit,
+            videoWidth: 1920,
+            videoHeight: 1080,
+            fullscreenAspect: 852.0 / 393.0,
+            pipContainerWidth: 320,
+            pipContainerHeight: 180
+        )
+        XCTAssertEqual(zoomWhenFit, 0.0, accuracy: 0.001)
     }
 }

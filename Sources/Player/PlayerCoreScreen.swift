@@ -123,6 +123,9 @@ struct PlayerCoreScreen: View {
                         scale: scale,
                         nativeScale: nativeScale
                     )
+                    if pipController.isPipActive {
+                        pipController.handlePipContainerBoundsChanged(bounds)
+                    }
                 },
                 onLayerReady: { layer in
                     controller.attachLayerAndStart(layer)
@@ -555,6 +558,9 @@ struct PlayerCoreScreen: View {
                     videoHeight: controller.videoHeight,
                     fullscreenAspect: currentScreenFullscreenAspect
                 )
+                pipController.onPipExtraZoomChanged = { zoom in
+                    controller.setPipVideoZoom(zoom)
+                }
                 pipController.onPipActiveChanged = { active in
                     controller.isPictureInPictureActive = active
                     if active {
@@ -746,6 +752,9 @@ struct PlayerCoreScreen: View {
                             videoHeight: controller.videoHeight,
                             fullscreenAspect: currentScreenFullscreenAspect
                         )
+                        pipController.onPipExtraZoomChanged = { zoom in
+                            controller.setPipVideoZoom(zoom)
+                        }
                         pipController.onPipActiveChanged = { active in
                             controller.isPictureInPictureActive = active
                             if active {

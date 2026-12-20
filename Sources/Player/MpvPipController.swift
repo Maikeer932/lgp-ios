@@ -61,6 +61,45 @@ enum MpvPipPolicy {
     static func formatFixedSpeedButtonLabel(_ speed: Double) -> String {
         isCustomFixedSpeed(speed) ? formatSpeedValue(speed) : "倍速"
     }
+
+    /// 计算画中画窗口内需要额外叠加的 libmpv `video-zoom`（log2 线性缩放倍率）。
+    /// iOS 系统经常会把 PiP 窗口比例钳制在约 16:9（窄于 iPhone 19.5:9 全屏），
+    /// 此时单靠 `panscan=1.0` 对 16:9 视频几乎零裁切，会导致角落水印漏出；
+    /// 通过补齐 `fullscreenAspect / max(pipRatio, videoRatio)` 的缩放倍率，
+    /// 让画中画在 `.fill` 模式下无论系统窗口是什么比例，都保持与全屏一致的边缘裁切幅度。
+    static func computePipExtraVideoZoom(
+        aspectMode: VideoAspectMode,
+        videoWidth: Int,
+        videoHeight: Int,
+        fullscreenAspect: Double,
+        pipContainerWidth: Double,
+        pipContainerHeight: Double
+    ) -> Double {
+        guard aspectMode == .fill else { return 0.0 }
+        guard fullscreenAspect.isFinite, fullscreenAspect > 0.5 else { return 0.0 }
+        guard pipContainerWidth > 1.0, pipContainerHeight > 1.0 else { return 0.0 }
+        let videoRatio: Double = {
+            if videoWidth > 0 && videoHeight > 0 {
+                return Double(videoWidth) / Double(videoHeight)
+            }
+            return 16.0 / 9.0
+        }()
+        let pipRatio = pipContainerWidth / pipContainerHeight
+        guard pipRatio.isFinite, pipRatio > 0.1 else { return 0.0 }
+
+        var neededScale: Double = 1.0
+        if fullscreenAspect > videoRatio + 0.01 {
+            if pipRatio < fullscreenAspect - 0.01 {
+                neededScale = fullscreenAspect / max(pipRatio, videoRatio)
+            }
+        } else if fullscreenAspect < videoRatio - 0.01 {
+            if pipRatio > fullscreenAspect + 0.01 {
+                neededScale = min(pipRatio, videoRatio) / fullscreenAspect
+            }
+        }
+        guard neededScale > 1.005 else { return 0.0 }
+        return min(max(log2(neededScale), 0.0), 1.0)
+    }
 }
 
 /// 基于 iOS 15+ `AVPictureInPictureVideoCallViewController` 的 libmpv Metal 画中画控制器：
@@ -71,12 +110,18 @@ final class MpvPipController: NSObject, ObservableObject, AVPictureInPictureCont
     @Published private(set) var isPipSupported: Bool = AVPictureInPictureController.isPictureInPictureSupported()
     @Published private(set) var isPipActive: Bool = false
     var onPipActiveChanged: ((Bool) -> Void)? = nil
+    var onPipExtraZoomChanged: ((Double) -> Void)? = nil
 
     private var pipController: AVPictureInPictureController?
     private var pipCallVC: AVPictureInPictureVideoCallViewController?
     private weak var hostContainerView: UIView?
     private weak var metalView: MpvMetalLayerView?
     private var latestPreferredSize: CGSize = CGSize(width: 1000, height: 563)
+    private var latestAspectMode: VideoAspectMode = .fit
+    private var latestVideoWidth: Int = 0
+    private var latestVideoHeight: Int = 0
+    private var latestFullscreenAspect: Double = 0.0
+    private var lastAppliedPipExtraZoom: Double = 0.0
     private var autoStartDesired: Bool = false
 
     func bindViews(hostContainerView: UIView, metalView: MpvMetalLayerView) {
@@ -122,6 +167,10 @@ final class MpvPipController: NSObject, ObservableObject, AVPictureInPictureCont
         videoHeight: Int,
         fullscreenAspect: Double
     ) {
+        latestAspectMode = aspectMode
+        latestVideoWidth = videoWidth
+        latestVideoHeight = videoHeight
+        latestFullscreenAspect = fullscreenAspect
         let size = MpvPipPolicy.computePreferredContentSize(
             aspectMode: aspectMode,
             videoWidth: videoWidth,
@@ -132,6 +181,34 @@ final class MpvPipController: NSObject, ObservableObject, AVPictureInPictureCont
         if let callVC = pipCallVC, callVC.preferredContentSize != size {
             callVC.preferredContentSize = size
         }
+        if isPipActive, let bounds = pipCallVC?.view.bounds.size {
+            syncPipExtraZoom(containerSize: bounds)
+        }
+    }
+
+    func handlePipContainerBoundsChanged(_ size: CGSize) {
+        guard isPipActive else { return }
+        syncPipExtraZoom(containerSize: size)
+    }
+
+    private func syncPipExtraZoom(containerSize: CGSize) {
+        let zoom = MpvPipPolicy.computePipExtraVideoZoom(
+            aspectMode: latestAspectMode,
+            videoWidth: latestVideoWidth,
+            videoHeight: latestVideoHeight,
+            fullscreenAspect: latestFullscreenAspect,
+            pipContainerWidth: Double(containerSize.width),
+            pipContainerHeight: Double(containerSize.height)
+        )
+        applyPipExtraZoom(zoom)
+    }
+
+    private func applyPipExtraZoom(_ zoom: Double) {
+        if abs(zoom - lastAppliedPipExtraZoom) < 0.002 {
+            return
+        }
+        lastAppliedPipExtraZoom = zoom
+        onPipExtraZoomChanged?(zoom)
     }
 
     func setAutoStartEnabled(_ enabled: Bool) {
@@ -178,9 +255,15 @@ final class MpvPipController: NSObject, ObservableObject, AVPictureInPictureCont
             callView.setNeedsLayout()
             callView.layoutIfNeeded()
         }
+        syncPipExtraZoom(containerSize: callView.bounds.size)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isPipActive, let size = self.pipCallVC?.view.bounds.size else { return }
+            self.syncPipExtraZoom(containerSize: size)
+        }
     }
 
     private func restoreMetalViewToHost() {
+        applyPipExtraZoom(0.0)
         guard let metalView, let host = hostContainerView else { return }
         if metalView.superview !== host {
             metalView.removeFromSuperview()

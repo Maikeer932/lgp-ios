@@ -385,12 +385,27 @@ final class MpvPlayerController: ObservableObject {
         }
         guard let handle = mpv, !isShuttingDown else { return }
         let props = mode.mpvProperties
+        let resetZoom = !isPictureInPictureActive
         mpvCommandQueue.async {
             Self.assertNotMainThread("apply_aspect_mode")
             Self.setStringAsyncOnQueue(handle: handle, name: "keepaspect", value: props.keepaspect)
             Self.setStringAsyncOnQueue(handle: handle, name: "panscan", value: props.panscan)
             Self.setStringAsyncOnQueue(handle: handle, name: "video-aspect-override", value: props.aspectOverride)
             Self.setStringAsyncOnQueue(handle: handle, name: "video-unscaled", value: props.unscaled)
+            if resetZoom {
+                Self.setStringAsyncOnQueue(handle: handle, name: "video-zoom", value: "0.0")
+            }
+        }
+    }
+
+    /// 画中画模式下的额外 `video-zoom` 补偿（退出画中画自动归零）。
+    func setPipVideoZoom(_ zoom: Double) {
+        let clamped = zoom.isFinite ? min(max(zoom, 0.0), 1.0) : 0.0
+        guard let handle = mpv, !isShuttingDown else { return }
+        let valStr = String(format: "%.4f", clamped)
+        mpvCommandQueue.async {
+            Self.assertNotMainThread("set_pip_video_zoom")
+            Self.setStringAsyncOnQueue(handle: handle, name: "video-zoom", value: valStr)
         }
     }
 
