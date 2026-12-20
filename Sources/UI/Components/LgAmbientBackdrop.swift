@@ -169,6 +169,10 @@ struct LgAmbientBackdrop: View {
                 }
 
                 ambientOverlayCanvas
+
+                if preset == .settings || (preset == .home && imageURL == nil) {
+                    LgCinemaArtwork(warm: preset == .settings)
+                }
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()

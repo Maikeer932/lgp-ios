@@ -33,11 +33,12 @@ struct LgSegmentedControl: View {
 
                 ZStack(alignment: .leading) {
                     Capsule(style: .continuous)
-                        .fill(LgColors.fill)
+                        .fill(Color.white.opacity(0.10))
 
                     if segmentWidth > 0 {
                         Capsule(style: .continuous)
-                            .fill(LgColors.bgElevated2)
+                            .fill(Color.white.opacity(0.20))
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.20), lineWidth: 0.75))
                             .frame(width: segmentWidth, height: 38)
                             .offset(x: 3 + CGFloat(safeSelected) * segmentWidth)
                             .animation(motionEnabled ? LgMotion.springSnappy : nil, value: safeSelected)
@@ -65,6 +66,7 @@ struct LgSegmentedControl: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
                         }
                     }
                     .padding(3)

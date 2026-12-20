@@ -288,30 +288,23 @@ struct LgLiquidGlassButtonModifier<S: InsettableShape>: ViewModifier {
     private func nativeGlassBody(content: Content) -> some View {
         let drawGlass = (style == .glass)
         let hasColorTint = drawGlass && fillColor != LgLiquidGlassDefaults.clearFill && fillColor != LgLiquidGlassDefaults.darkFill
-        return content
-            .contentShape(shape)
-            .modifier(
-                LgConditionalNativeGlass(
-                    enabled: drawGlass,
-                    shape: shape,
-                    tint: hasColorTint ? fillColor : nil,
-                    interactive: enabled
+        return Button(action: action) {
+            content
+                .contentShape(shape)
+                .modifier(
+                    LgConditionalNativeGlass(
+                        enabled: drawGlass,
+                        shape: shape,
+                        tint: hasColorTint || fillColor == LgLiquidGlassDefaults.darkFill ? fillColor : nil,
+                        interactive: enabled
+                    )
                 )
-            )
-            .overlay {
-                LgPassthroughTouchObserver(
-                    enabled: enabled,
-                    onBegan: { _ in },
-                    onMoved: { _ in },
-                    onEnded: { shouldTrigger in
-                        if shouldTrigger && enabled {
-                            action()
-                        }
-                    }
-                )
-            }
-            .opacity(enabled ? 1.0 : 0.5)
-            .accessibilityAddTraits(.isButton)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.5)
     }
 
     private func legacyGlassBody(content: Content) -> some View {

@@ -7,7 +7,7 @@ struct LgActionSheetItem: Identifiable {
     let action: () -> Void
 }
 
-/// 仿 iOS 底部操作表（1:1 照抄安卓 LgActionSheet.kt）。
+/// Reuse sheet layout for long action lists and compact heights.
 struct LgActionSheet: View {
     @Binding var isPresented: Bool
     var title: String? = nil
@@ -18,24 +18,15 @@ struct LgActionSheet: View {
     @Environment(\.lgDecorativeMotionEnabled) private var motionEnabled
 
     var body: some View {
-        if isPresented {
-            ZStack(alignment: .bottom) {
-                LgColors.modalScrim
-                    .ignoresSafeArea()
-                    .onTapGesture { dismiss() }
-
-                LgActionSheetContent(
-                    title: title,
-                    message: message,
-                    actions: actions,
-                    cancelLabel: cancelLabel,
-                    onDismiss: dismiss
-                )
-                .padding(.horizontal, LgSpacing.s12)
-                .padding(.bottom, LgSpacing.s12)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-            .animation(motionEnabled ? LgMotion.springStandard : LgMotion.fadeFast, value: isPresented)
+        LgBottomSheet(isPresented: $isPresented, fitContent: true) {
+            LgActionSheetContent(
+                title: title,
+                message: message,
+                actions: actions,
+                cancelLabel: cancelLabel,
+                onDismiss: dismiss
+            )
+            .padding(.horizontal, LgSpacing.s12)
         }
     }
 
@@ -76,7 +67,7 @@ struct LgActionSheetContent: View {
                     .padding(.vertical, LgSpacing.s12)
 
                     Rectangle()
-                        .fill(LgColors.separator)
+                        .fill(Color.white.opacity(0.08))
                         .frame(height: LgSpacing.hairline)
                 }
 
@@ -97,12 +88,12 @@ struct LgActionSheetContent: View {
 
                     if index < actions.count - 1 {
                         Rectangle()
-                            .fill(LgColors.separator)
+                            .fill(Color.white.opacity(0.08))
                             .frame(height: LgSpacing.hairline)
                     }
                 }
             }
-            .background(LgColors.bgElevated)
+            .background(Color.white.opacity(0.065))
             .clipShape(LgShapes.m)
 
             Text(cancelLabel)

@@ -11,6 +11,8 @@ final class RoomsLobbyViewModel: ObservableObject {
     @Published var errorMsg: String? = nil
     @Published var accessDeniedMsg: String? = nil
 
+    @Published var loginExpired = false
+
     /// 返回 false 表示遇到 401/403/426 应停止 10 秒自动轮询。
     func fetchLobby(apiClient: EmbyApiClient, sessionStore: SessionStore, showSpinner: Bool) async -> Bool {
         guard let active = sessionStore.activeServer, active.hasValidSession else {
@@ -29,8 +31,7 @@ final class RoomsLobbyViewModel: ObservableObject {
         if showSpinner {
             isRefreshing = true
         }
-        errorMsg = nil
-        accessDeniedMsg = nil
+
         defer {
             initialLoading = false
             isRefreshing = false
@@ -38,6 +39,10 @@ final class RoomsLobbyViewModel: ObservableObject {
 
         do {
             let fetched = try await apiClient.getWatchRooms()
+            guard !Task.isCancelled else { return false }
+            errorMsg = nil
+            accessDeniedMsg = nil
+            loginExpired = false
             rooms = fetched
             let missingIds = fetched.map(\.itemId).filter { !$0.isEmpty && itemsById[$0] == nil }
             if !missingIds.isEmpty {
@@ -49,6 +54,9 @@ final class RoomsLobbyViewModel: ObservableObject {
             }
             return true
         } catch let err as ApiError {
+            guard !Task.isCancelled else { return false }
+            accessDeniedMsg = nil
+            loginExpired = err.statusCode == 401
             if err.statusCode == 403 || err.statusCode == 426 {
                 accessDeniedMsg = err.serverMessage.isEmpty ? "暂时无法使用一起看" : err.serverMessage
                 return false
@@ -60,6 +68,7 @@ final class RoomsLobbyViewModel: ObservableObject {
             errorMsg = err.serverMessage.isEmpty ? "加载房间列表失败" : err.serverMessage
             return true
         } catch {
+            guard !Task.isCancelled else { return false }
             errorMsg = "网络异常，请稍后重试"
             return true
         }
@@ -83,7 +92,7 @@ struct RoomsPlaceholderScreen: View {
                     Spacer()
                     LgLiquidGlassIconButton(
                         systemName: "arrow.clockwise",
-                        size: 38,
+                        size: 44,
                         iconSize: 16,
                         iconTint: LgColors.label
                     ) {
@@ -106,6 +115,18 @@ struct RoomsPlaceholderScreen: View {
                         description: denied,
                         systemImage: "person.2.slash"
                     )
+                    .padding(.bottom, 100)
+                    Spacer()
+                } else if vm.loginExpired {
+                    Spacer()
+                    LgEmptyState(
+                        title: "登录已失效",
+                        description: "重新登录后才能查看和加入房间",
+                        systemImage: "person.crop.circle.badge.exclamationmark"
+                    )
+                    LgPrimaryButton(title: "重新登录", fullWidth: false) {
+                        env.navPath.append(.login(serverId: ServerProfile.galleryServerId))
+                    }
                     .padding(.bottom, 100)
                     Spacer()
                 } else if let err = vm.errorMsg, vm.rooms.isEmpty {
@@ -133,6 +154,18 @@ struct RoomsPlaceholderScreen: View {
                             .padding(.top, 120)
                             .padding(.bottom, 120)
                         } else {
+                            if let error = vm.errorMsg {
+                                LgGroupedSection {
+                                    LgGroupedRow(
+                                        title: "房间列表未更新，点此重试",
+                                        subtitle: error,
+                                        leadingSystemImage: "arrow.clockwise",
+                                        showDivider: false,
+                                        onClick: { refreshNonce += 1 }
+                                    )
+                                }
+                                .padding(.horizontal, 16)
+                            }
                             LazyVStack(spacing: 12) {
                                 ForEach(vm.rooms) { room in
                                     let item = vm.itemsById[room.itemId]
@@ -161,6 +194,7 @@ struct RoomsPlaceholderScreen: View {
                                         memberCount: room.memberCount,
                                         progressText: progressText
                                     ) {
+                                        guard vm.errorMsg == nil else { return }
                                         env.openPlayer(
                                             itemId: room.itemId,
                                             title: title,
@@ -175,6 +209,8 @@ struct RoomsPlaceholderScreen: View {
                                 }
                             }
                             .padding(.horizontal, 16)
+                            .disabled(vm.errorMsg != nil)
+                            .opacity(vm.errorMsg == nil ? 1 : 0.55)
                             .padding(.top, 4)
                             .padding(.bottom, 128)
                         }
@@ -273,10 +309,10 @@ struct SettingsScreenContent: View {
     let isConnected: Bool
     let routes: [SettingsRouteRowUi]
     let diskCacheMB: Double
-    var decodeModeText: String = "硬解"
-    var subtitlePrefText: String = "优先中文"
-    var longPressSpeedText: String = "2.0x"
-    var doubleTapSeekText: String = "10 秒"
+    var decodeMode: DecodeModeOption = .hardware
+    var subtitlePref: SubtitlePreference = .chinese
+    var longPressSpeed: Double = SessionStore.defaultLongPressSpeed
+    var doubleTapSeekSec: Int = SessionStore.defaultDoubleTapSeekSeconds
     var playerMaxCacheText: String = "已禁用"
     var localProxyEnabled: Bool = true
     var showDiagnostics: Bool = false
@@ -289,16 +325,65 @@ struct SettingsScreenContent: View {
 
     var onManageServers: () -> Void = {}
     var onSelectRoute: (Int) -> Void = { _ in }
-    var onClickDecodeMode: () -> Void = {}
-    var onClickSubtitlePref: () -> Void = {}
-    var onClickLongPressSpeed: () -> Void = {}
-    var onClickDoubleTapSeek: () -> Void = {}
+    var onDecode: (DecodeModeOption) -> Void = { _ in }
+    var onSubtitle: (SubtitlePreference) -> Void = { _ in }
+    var onSpeed: (Double) -> Void = { _ in }
+    var onSeek: (Int) -> Void = { _ in }
     var onRefreshDiagnostics: () -> Void = {}
     var onClickDiagnostics: () -> Void = {}
     var onClickPlayerMaxCache: () -> Void = {}
-    var onToggleLocalProxy: () -> Void = {}
+    var onToggleLocalProxy: (Bool) -> Void = { _ in }
     var onClearDiskCache: () -> Void = {}
     var onLogout: () -> Void = {}
+    @State private var confirmClear = false
+    @State private var confirmLogout = false
+
+    private func selectionRow<Value: Hashable>(
+        _ title: String, icon: String, value: Value, options: [Value],
+        text: @escaping (Value) -> String, select: @escaping (Value) -> Void
+    ) -> some View {
+        Menu {
+            Picker(title, selection: Binding(get: { value }, set: select)) {
+                ForEach(options, id: \.self) { item in
+                    Text(text(item)).tag(item)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            LgGroupedRow(
+                title: title,
+                leadingSystemImage: icon,
+                trailing: .chevron(value: text(value))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(title))
+        .accessibilityValue(Text(text(value)))
+    }
+
+    @State private var showSubtitlePreview = false
+
+    private var playbackChoices: some View {
+        Group {
+            selectionRow("解码方式", icon: "cpu", value: decodeMode, options: DecodeModeOption.allCases,
+                         text: { $0.label }, select: onDecode)
+                .accessibilityIdentifier("settings_decode_row")
+            LgGroupedRow(title: "字幕", leadingSystemImage: "captions.bubble",
+                trailing: .chevron(value: subtitlePref.label),
+                onClick: { showSubtitlePreview = true })
+                .accessibilityIdentifier("settings_subtitle_row")
+                .fullScreenCover(isPresented: $showSubtitlePreview) {
+                    LgSubtitlePreview(initial: subtitlePref, onSelect: onSubtitle)
+                }
+            selectionRow("长按倍速", icon: "forward.fill", value: longPressSpeed, options: SessionStore.allowedLongPressSpeeds,
+                         text: { MpvPipPolicy.formatSpeedValue($0) }, select: onSpeed)
+                .accessibilityIdentifier("settings_speed_row")
+            selectionRow("双击快进 / 快退", icon: "goforward.10", value: doubleTapSeekSec, options: SessionStore.allowedDoubleTapSeekSeconds,
+                         text: { "\($0) 秒" }, select: onSeek)
+                .accessibilityIdentifier("settings_double_tap_row")
+        }
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -338,36 +423,8 @@ struct SettingsScreenContent: View {
                                 }
                             }
 
-                            // 播放设置（1:1 同步安卓 SettingsScreen.kt）
                             LgGroupedSection(header: "播放") {
-                                LgGroupedRow(
-                                    title: "解码方式",
-                                    leadingSystemImage: "cpu",
-                                    trailing: .chevron(value: decodeModeText),
-                                    onClick: onClickDecodeMode
-                                )
-                                .accessibilityIdentifier("settings_decode_row")
-                                LgGroupedRow(
-                                    title: "字幕",
-                                    leadingSystemImage: "captions.bubble",
-                                    trailing: .chevron(value: subtitlePrefText),
-                                    onClick: onClickSubtitlePref
-                                )
-                                .accessibilityIdentifier("settings_subtitle_row")
-                                LgGroupedRow(
-                                    title: "长按倍速",
-                                    leadingSystemImage: "forward.fill",
-                                    trailing: .chevron(value: longPressSpeedText),
-                                    onClick: onClickLongPressSpeed
-                                )
-                                .accessibilityIdentifier("settings_speed_row")
-                                LgGroupedRow(
-                                    title: "双击快进 / 快退",
-                                    leadingSystemImage: "goforward.10",
-                                    trailing: .chevron(value: doubleTapSeekText),
-                                    onClick: onClickDoubleTapSeek
-                                )
-                                .accessibilityIdentifier("settings_double_tap_row")
+                                playbackChoices
                                 LgGroupedRow(
                                     title: "最大缓存",
                                     subtitle: "按 Wi-Fi / 移动网络预缓存，退出播放自动清除",
@@ -412,21 +469,28 @@ struct SettingsScreenContent: View {
                             LgGroupedSection(header: "缓存与诊断") {
                                 LgGroupedRow(
                                     title: "本地流媒体中转",
-                                    subtitle: localProxyEnabled ? "已开启（支持详情页预热与瞬时起播）" : "已关闭（mpv 直连源站，适合对比测速）",
+                                    subtitle: localProxyEnabled ? "支持预热与瞬时起播" : "直连源站 · 下次播放生效",
                                     leadingSystemImage: "arrow.triangle.branch",
-                                    trailing: .value(
-                                        text: localProxyEnabled ? "开启" : "直连",
-                                        color: localProxyEnabled ? LgColors.label : LgColors.label2
-                                    ),
-                                    onClick: onToggleLocalProxy
+                                    trailing: .toggle(isOn: Binding(
+                                        get: { localProxyEnabled },
+                                        set: { next in
+                                            if next != localProxyEnabled { onToggleLocalProxy(next) }
+                                        }
+                                    ))
                                 )
                                 .accessibilityIdentifier("settings_local_proxy_row")
                                 LgGroupedRow(
-                                    title: "清空图片磁盘缓存",
-                                    subtitle: String(format: "已用 %.1f MB", diskCacheMB),
+                                    title: "清理缓存",
+                                    subtitle: String(format: "图片缓存占用 %.1f MB", diskCacheMB),
                                     leadingSystemImage: "trash",
-                                    onClick: onClearDiskCache
+                                    onClick: { confirmClear = true }
                                 )
+                                .alert("清理缓存？", isPresented: $confirmClear) {
+                                    Button("取消", role: .cancel) {}
+                                    Button("清理", role: .destructive, action: onClearDiskCache)
+                                } message: {
+                                    Text("将清理图片缓存、视频片段缓存和播放预热的重定向缓存。")
+                                }
                                 LgGroupedRow(
                                     title: "诊断信息",
                                     leadingSystemImage: "waveform.path.ecg",
@@ -448,8 +512,14 @@ struct SettingsScreenContent: View {
                                     title: "退出当前账号",
                                     leadingSystemImage: "rectangle.portrait.and.arrow.right",
                                     showDivider: false,
-                                    onClick: onLogout
+                                    onClick: { confirmLogout = true }
                                 )
+                                .alert("退出当前账号？", isPresented: $confirmLogout) {
+                                    Button("取消", role: .cancel) {}
+                                    Button("退出", role: .destructive, action: onLogout)
+                                } message: {
+                                    Text("仅退出当前服务器的账号，其他服务器不受影响。")
+                                }
                                 .accessibilityIdentifier("settings_logout_button")
                             }
                         }
@@ -477,10 +547,6 @@ struct SettingsPlaceholderScreen: View {
         apiCounts: [:], imageNetworkCount: 0, otherTopPaths: [], playbackInfoByReason: [:]
     )
     @State private var worstPerMinute: (path: String, count: Int) = ("", 0)
-    @State private var showDecodeSheet: Bool = false
-    @State private var showSubtitleSheet: Bool = false
-    @State private var showSpeedSheet: Bool = false
-    @State private var showDoubleTapSheet: Bool = false
     @State private var showMaxCacheSheet: Bool = false
     @State private var showDiagnosticsSheet: Bool = false
 
@@ -543,10 +609,10 @@ struct SettingsPlaceholderScreen: View {
                 isConnected: active?.hasValidSession == true,
                 routes: routes,
                 diskCacheMB: Double(LgImageCache.shared.currentDiskUsageBytes()) / (1024 * 1024),
-                decodeModeText: decodeMode.label,
-                subtitlePrefText: subtitlePref.label,
-                longPressSpeedText: MpvPipPolicy.formatSpeedValue(longPressSpeed),
-                doubleTapSeekText: "\(doubleTapSeekSec) 秒",
+                decodeMode: decodeMode,
+                subtitlePref: subtitlePref,
+                longPressSpeed: longPressSpeed,
+                doubleTapSeekSec: doubleTapSeekSec,
                 playerMaxCacheText: playerMaxCacheSummary,
                 localProxyEnabled: localProxyEnabled,
                 showDiagnostics: isE2EMode,
@@ -568,21 +634,21 @@ struct SettingsPlaceholderScreen: View {
                     env.activeServerVersion += 1
                     env.bannerState.show("已切换线路", tone: .success)
                 },
-                onClickDecodeMode: {
-                    reloadPlaybackPrefs()
-                    showDecodeSheet = true
+                onDecode: { mode in
+                    decodeMode = mode
+                    env.sessionStore.decodeMode = mode
                 },
-                onClickSubtitlePref: {
-                    reloadPlaybackPrefs()
-                    showSubtitleSheet = true
+                onSubtitle: { preference in
+                    subtitlePref = preference
+                    env.sessionStore.subtitlePreference = preference
                 },
-                onClickLongPressSpeed: {
-                    reloadPlaybackPrefs()
-                    showSpeedSheet = true
+                onSpeed: { speed in
+                    longPressSpeed = speed
+                    env.sessionStore.longPressSpeed = speed
                 },
-                onClickDoubleTapSeek: {
-                    reloadPlaybackPrefs()
-                    showDoubleTapSheet = true
+                onSeek: { seconds in
+                    doubleTapSeekSec = seconds
+                    env.sessionStore.doubleTapSeekSeconds = seconds
                 },
                 onRefreshDiagnostics: { reloadDiagnostics() },
                 onClickDiagnostics: {
@@ -594,8 +660,7 @@ struct SettingsPlaceholderScreen: View {
                     reloadPlaybackPrefs()
                     showMaxCacheSheet = true
                 },
-                onToggleLocalProxy: {
-                    let next = !env.sessionStore.isLocalProxyEnabled
+                onToggleLocalProxy: { next in
                     env.sessionStore.isLocalProxyEnabled = next
                     localProxyEnabled = next
                     env.bannerState.show(next ? "已开启本地中转（支持预热秒播）" : "已切为直连模式（下次播放生效）", tone: .success)
@@ -604,102 +669,10 @@ struct SettingsPlaceholderScreen: View {
                     LgImageCache.shared.clearAll()
                     ShortTermRangeCache.shared.clearAll()
                     PlaybackPrewarmer.shared.redirectCache.clearAll()
-                    env.bannerState.show("已清空全部缓存", tone: .success)
+                    env.bannerState.show("已发起缓存清理", tone: .success)
                 },
                 onLogout: { env.logoutActiveServer() }
             )
-
-            LgBottomSheet(
-                isPresented: $showDecodeSheet,
-                title: nil,
-                fitContent: true,
-                maxHeightRatio: 0.68
-            ) {
-                VStack(spacing: 0) {
-                    ForEach(Array(DecodeModeOption.allCases.enumerated()), id: \.element.rawValue) { idx, mode in
-                        let selected = mode == decodeMode
-                        LgGroupedRow(
-                            title: mode.label,
-                            trailing: selected ? .value(text: "当前", color: LgColors.tint) : .none,
-                            showDivider: idx < DecodeModeOption.allCases.count - 1,
-                            onClick: {
-                                decodeMode = mode
-                                env.sessionStore.decodeMode = mode
-                                showDecodeSheet = false
-                            }
-                        )
-                    }
-                }
-            }
-
-            LgBottomSheet(
-                isPresented: $showSubtitleSheet,
-                title: nil,
-                fitContent: true,
-                maxHeightRatio: 0.68
-            ) {
-                VStack(spacing: 0) {
-                    ForEach(Array(SubtitlePreference.allCases.enumerated()), id: \.element.rawValue) { idx, pref in
-                        let selected = pref == subtitlePref
-                        LgGroupedRow(
-                            title: pref.label,
-                            trailing: selected ? .value(text: "当前", color: LgColors.tint) : .none,
-                            showDivider: idx < SubtitlePreference.allCases.count - 1,
-                            onClick: {
-                                subtitlePref = pref
-                                env.sessionStore.subtitlePreference = pref
-                                showSubtitleSheet = false
-                            }
-                        )
-                    }
-                }
-            }
-
-            LgBottomSheet(
-                isPresented: $showSpeedSheet,
-                title: nil,
-                fitContent: true,
-                maxHeightRatio: 0.68
-            ) {
-                VStack(spacing: 0) {
-                    ForEach(Array(SessionStore.allowedLongPressSpeeds.enumerated()), id: \.element) { idx, spd in
-                        let selected = abs(spd - longPressSpeed) < 0.01
-                        LgGroupedRow(
-                            title: MpvPipPolicy.formatSpeedValue(spd),
-                            trailing: selected ? .value(text: "当前", color: LgColors.tint) : .none,
-                            showDivider: idx < SessionStore.allowedLongPressSpeeds.count - 1,
-                            onClick: {
-                                longPressSpeed = spd
-                                env.sessionStore.longPressSpeed = spd
-                                showSpeedSheet = false
-                            }
-                        )
-                    }
-                }
-            }
-
-            LgBottomSheet(
-                isPresented: $showDoubleTapSheet,
-                title: nil,
-                fitContent: true,
-                maxHeightRatio: 0.68
-            ) {
-                VStack(spacing: 0) {
-                    ForEach(Array(SessionStore.allowedDoubleTapSeekSeconds.enumerated()), id: \.element) { idx, sec in
-                        let selected = sec == doubleTapSeekSec
-                        LgGroupedRow(
-                            title: "\(sec) 秒",
-                            trailing: selected ? .value(text: "当前", color: LgColors.tint) : .none,
-                            showDivider: idx < SessionStore.allowedDoubleTapSeekSeconds.count - 1,
-                            onClick: {
-                                doubleTapSeekSec = sec
-                                env.sessionStore.doubleTapSeekSeconds = sec
-                                showDoubleTapSheet = false
-                            }
-                        )
-                    }
-                }
-            }
 
             LgBottomSheet(
                 isPresented: $showDiagnosticsSheet,
@@ -855,16 +828,17 @@ private struct PlayerMaxCacheSheetContent: View {
         Button(action: action) {
             Text(SessionStore.formatPlayerCacheMb(mb))
                 .lgTextStyle(LgType.subhead.withWeight(selected ? .semibold : .regular), tabularNums: true)
-                .foregroundColor(selected ? LgColors.tint : LgColors.label)
+                .foregroundColor(LgColors.label)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 9)
-                .background(selected ? LgColors.tint.opacity(0.22) : Color.white.opacity(0.06))
+                .frame(minHeight: 44)
+                .background(selected ? Color.white.opacity(0.22) : Color.white.opacity(0.06))
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(selected ? LgColors.tint.opacity(0.65) : Color.white.opacity(0.14), lineWidth: 1)
+                        .strokeBorder(selected ? Color.white.opacity(0.54) : Color.clear, lineWidth: 1)
                 )
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

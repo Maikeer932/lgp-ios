@@ -46,9 +46,8 @@ struct ServerSwitchSheetContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             // 服务器分组列表（较多时可滚动）
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 0) {
-                    ForEach(Array(servers.enumerated()), id: \.element.id) { idx, server in
+            LgGroupedSection {
+                    ForEach(servers) { server in
                         Button {
                             onSelect(server)
                         } label: {
@@ -82,26 +81,10 @@ struct ServerSwitchSheetContent: View {
                             .padding(.vertical, 12)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(GroupRowPress())
 
-                        if idx < servers.count - 1 {
-                            Rectangle()
-                                .fill(LgColors.glassSeparator)
-                                .frame(height: 1)
-                                .padding(.leading, 64)
-                                .padding(.trailing, 14)
-                        }
                     }
-                }
             }
-            .frame(maxHeight: 280)
-            .fixedSize(horizontal: false, vertical: true)
-            .lgGlassSurface(
-                shape: RoundedRectangle(cornerRadius: 20, style: .continuous),
-                fillColor: LgColors.glassFillGroup,
-                borderColor: LgColors.glassBorderSubtle,
-                useMaterial: false
-            )
 
             // 添加 Emby 服务器按钮
             HStack(spacing: 8) {

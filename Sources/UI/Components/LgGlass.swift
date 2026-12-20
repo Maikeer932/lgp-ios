@@ -27,6 +27,7 @@ struct LgNativeGlassModifier<S: InsettableShape>: ViewModifier {
     let fallbackFill: Color
     let fallbackBorder: Color
     let fallbackUseMaterial: Bool
+    @Environment(\.accessibilityReduceTransparency) private var solid
 
     private var directionalBorderGradient: LinearGradient {
         let baseAlpha = Double(UIColor(fallbackBorder).cgColor.alpha)
@@ -47,7 +48,10 @@ struct LgNativeGlassModifier<S: InsettableShape>: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
+        if solid {
+            content.background(shape.fill(LgColors.bgElevated))
+                .overlay(shape.strokeBorder(Color.white.opacity(0.18), lineWidth: 1).allowsHitTesting(false))
+        } else if #available(iOS 26.0, *) {
             content
                 .glassEffect(nativeGlassSpec, in: shape)
         } else {

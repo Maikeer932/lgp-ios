@@ -270,7 +270,7 @@ struct DetailScreenContent: View {
             HStack {
                 LgLiquidGlassIconButton(
                     systemName: "chevron.left",
-                    size: 42,
+                    size: 44,
                     iconSize: 20,
                     iconTint: .white,
                     darkScrim: true,
@@ -281,7 +281,7 @@ struct DetailScreenContent: View {
                 Spacer()
                 LgLiquidGlassIconButton(
                     systemName: "ellipsis",
-                    size: 42,
+                    size: 44,
                     iconSize: 20,
                     iconTint: .white,
                     darkScrim: true,
@@ -469,7 +469,7 @@ struct DetailScreenContent: View {
                 }
                 .foregroundColor(.white)
                 .frame(maxWidth: .infinity)
-                .frame(height: 48)
+                .frame(minHeight: 52)
                 .background(
                     Capsule(style: .continuous)
                         .fill(LgLiquidGlassDefaults.prominentFill)
@@ -497,7 +497,7 @@ struct DetailScreenContent: View {
                     action: onPlay
                 )
                 .accessibilityIdentifier("detail_play_button")
-                .padding(.horizontal, 36)
+                .padding(.horizontal, 22)
             }
 
             // 操作行：一起看 → 收藏 → 已看
@@ -520,7 +520,7 @@ struct DetailScreenContent: View {
                     )
                 }
             }
-            .padding(.horizontal, 36)
+            .padding(.horizontal, 22)
             .padding(.top, 10)
         }
     }
@@ -541,7 +541,7 @@ struct DetailScreenContent: View {
         }
         .foregroundColor(activeColor ?? Color.white.opacity(0.92))
         .frame(maxWidth: .infinity)
-        .frame(height: 34)
+        .frame(minHeight: 44)
         .lgLiquidGlassButton(
             shape: Capsule(style: .continuous),
             fill: activeColor?.opacity(0.18) ?? LgLiquidGlassDefaults.clearFill,
@@ -752,6 +752,7 @@ struct DetailScreenContent: View {
                                 .foregroundColor(Color.white.opacity(0.90))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 4)
+                                .frame(minHeight: 44)
                                 .lgLiquidGlassButton(
                                     shape: Capsule(style: .continuous),
                                     fill: Color.white.opacity(0.10),

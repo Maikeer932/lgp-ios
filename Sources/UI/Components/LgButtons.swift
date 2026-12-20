@@ -12,7 +12,7 @@ struct LgPressScaleButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let pressed = enabled && configuration.isPressed
         configuration.label
-            .scaleEffect(pressed ? pressedScale : 1.0)
+            .scaleEffect(pressed && motionEnabled ? pressedScale : 1.0)
             .opacity(pressed ? pressedAlpha : 1.0)
             .animation(motionEnabled ? LgMotion.springSnappy : LgMotion.fadeFast, value: pressed)
             .onChange(of: pressed) { isNowPressed in
@@ -60,7 +60,7 @@ struct LgLiquidGlassIconButton: View {
         Image(systemName: systemName)
             .font(.system(size: iconSize, weight: .regular))
             .foregroundColor(iconTint)
-            .frame(width: size, height: size)
+            .frame(width: max(44, size), height: max(44, size))
             .lgLiquidGlassButton(
                 shape: Circle(),
                 fill: darkScrim ? LgLiquidGlassDefaults.darkFill : LgLiquidGlassDefaults.clearFill,
@@ -161,7 +161,7 @@ struct LgTextButton: View {
                 .foregroundColor(contentColor)
                 .lineLimit(1)
                 .padding(.horizontal, LgSpacing.s12)
-                .frame(height: 36)
+                .frame(height: 44)
                 .lgLiquidGlassButton(
                     shape: Capsule(style: .continuous),
                     fill: LgLiquidGlassDefaults.clearFill,

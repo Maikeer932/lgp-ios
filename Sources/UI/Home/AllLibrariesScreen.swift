@@ -13,7 +13,7 @@ struct AllLibrariesScreen: View {
 
     var body: some View {
         ZStack {
-            LgColors.bg.ignoresSafeArea()
+            LgAmbientBackdrop(preset: .home)
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 16) {
