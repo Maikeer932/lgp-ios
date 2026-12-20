@@ -120,6 +120,9 @@ final class MpvPlayerController: ObservableObject {
     private var lastPrewarmAgeMs: Int = -1
     private var lastLoadUrlSanitized: String = "-"
     private var fallbackDirectReason: String = "none"
+    private var proxyLoadID = UUID()
+    private var initialProxyStart: Double = 0
+    private var pendingDirectSeek: Double?
     private var firstByteReceivedForCurrentLoad: Bool = false
     private var didReportFailureForCurrentSession: Bool = false
     private var didReportFallbackForCurrentSession: Bool = false
@@ -323,6 +326,7 @@ final class MpvPlayerController: ObservableObject {
             }
         } else {
             guard let handle = mpv, !isShuttingDown else { return }
+            if isUsingProxyForCurrentLoad { pendingDirectSeek = clamped }
             let dur = max(durationSeconds, 1.0)
             let fromPct = min(100, max(0, Int(((prevPos / dur) * 100.0).rounded())))
             let toPct = min(100, max(0, Int(((clamped / dur) * 100.0).rounded())))
@@ -479,14 +483,14 @@ final class MpvPlayerController: ObservableObject {
         }
     }
 
-    /// Q1 兜底：通过本地中转起播时，5 秒内拿不到 firstByte 自动切回直连 URL 重试。
+    /// 本地中转完成首字节等待预算后，仍无数据时只回退一次。
     private func startProxyFirstByteWatchdog() {
         proxyFirstByteWatchdogTask?.cancel()
         proxyFirstByteWatchdogTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            try? await Task.sleep(nanoseconds: PlaybackStartupPolicy.proxyDeadlineNs)
             guard !Task.isCancelled, let self, !self.isShuttingDown else { return }
             guard self.isUsingProxyForCurrentLoad, !self.firstByteReceivedForCurrentLoad, !self.firstFrameReported else { return }
-            self.fallbackToDirectPlayback(reason: "proxy_5s_no_first_byte")
+            self.fallbackToDirectPlayback(reason: "proxy_7500ms_no_first_byte")
         }
     }
 
@@ -494,7 +498,7 @@ final class MpvPlayerController: ObservableObject {
     private func startNoFirstFrameWatchdog() {
         noFirstFrameWatchdogTask?.cancel()
         noFirstFrameWatchdogTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            try? await Task.sleep(nanoseconds: PlaybackStartupPolicy.diagnosticDeadlineNs)
             guard !Task.isCancelled, let self, !self.isShuttingDown, !self.firstFrameReported else { return }
             let detail = "no_first_frame_15s mode=\(self.isUsingProxyForCurrentLoad ? "proxy" : "direct") err=\(self.lastMpvErrorCode):\(self.lastMpvErrorString)"
             self.reportPlaybackFailureIfNeeded(trigger: "timeout_15s", detail: detail, forceReport: false)
@@ -594,9 +598,9 @@ final class MpvPlayerController: ObservableObject {
         )
     }
 
-    /// P1/Q1 兜底：本地中转在 5 秒内无首字节、连续 2 次 3 秒超时、或首帧前报错时，立刻切回直连 URL 重试，并记录上报现场。
+    /// P1/Q1 兜底：本地中转首字节超时、连续两次上游超时、或首帧前报错时，立刻切回直连 URL 重试，并记录上报现场。
     private func fallbackToDirectPlayback(reason: String = "proxy_timeout") {
-        guard !isShuttingDown, !didFallbackDirectOnce, let handle = mpv, let rawDirect = lastDirectResolvedURL else {
+        guard !isShuttingDown, isUsingProxyForCurrentLoad, !didFallbackDirectOnce, let handle = mpv, let rawDirect = lastDirectResolvedURL else {
             return
         }
         proxyFirstByteWatchdogTask?.cancel()
@@ -610,7 +614,10 @@ final class MpvPlayerController: ObservableObject {
         let directURL = PlaybackPrewarmer.shared.redirectCache.get(key: rawDirect)?.finalURL.absoluteString ?? rawDirect
         lastLoadUrlSanitized = PlaybackErrorReporter.sanitizeURL(directURL)
         let authHeader = sessionStore.currentAuthHeader()
-        let resumeSec = max(0, positionSeconds)
+        let resumeSec = PlaybackStartupPolicy.directStart(
+            initial: initialProxyStart, position: positionSeconds,
+            started: firstFrameReported, seek: pendingDirectSeek
+        )
         E2ETraceBuffer.recordPlayerDiag("[E2E] PROXY fallback=direct reason=\(reason) item=\(itemId)")
         PlaybackErrorReporter.shared.recordProxyReq("PROXY fallback=direct triggered reason=\(reason) item=\(itemId)")
         if !didReportFallbackForCurrentSession {
@@ -624,7 +631,7 @@ final class MpvPlayerController: ObservableObject {
         mpvCommandQueue.async {
             Self.assertNotMainThread("fallbackToDirectPlayback")
             MpvHeaderPropertyHelper.setSingleHttpHeader(handle, headerLine: "X-Emby-Authorization: \(authHeader)")
-            let startStr = resumeSec > 1.0 ? "+\(Int64(resumeSec))" : "none"
+            let startStr = resumeSec > 0 ? "+\(resumeSec)" : "none"
             Self.setStringAsyncOnQueue(handle: handle, name: "start", value: startStr)
             Self.executeCommandAsyncOnQueue(handle: handle, args: ["loadfile", directURL, "replace"])
         }
@@ -760,6 +767,10 @@ final class MpvPlayerController: ObservableObject {
             return
         }
 
+        let loadID = UUID()
+        proxyLoadID = loadID
+        pendingDirectSeek = nil
+        proxyFirstByteWatchdogTask?.cancel()
         isLoading = true
         errorMessage = nil
         firstFrameReported = false
@@ -858,6 +869,7 @@ final class MpvPlayerController: ObservableObject {
                         headers: ["X-Emby-Authorization": authHeader],
                         isGallery: active.isGallery,
                         knownTotalLength: source.size,
+                        container: source.container ?? (source.path as NSString?)?.pathExtension,
                         preferredPort: probeOutcome.port,
                         refreshCallback: {
                             guard let refreshed = try? await capturedApiClient.getPlaybackInfo(
@@ -879,19 +891,21 @@ final class MpvPlayerController: ObservableObject {
                         },
                         onFallbackDirect: { [weak self] in
                             Task { @MainActor in
+                                guard self?.proxyLoadID == loadID else { return }
                                 self?.fallbackToDirectPlayback(reason: "proxy_2x_3s_timeout")
                             }
                         },
                         onFirstByte: { [weak self] in
                             Task { @MainActor in
-                                guard let self, !self.isShuttingDown else { return }
+                                guard let self, !self.isShuttingDown, self.proxyLoadID == loadID, self.isUsingProxyForCurrentLoad else { return }
                                 if self.proxyByteMs < 0 { self.proxyByteMs = self.elapsedMsSinceStartup() }
                                 self.markFirstByteReceived()
                             }
                         },
                         onRangeFirstByte: { [weak self] _, isNewUpstream in
                             Task { @MainActor in
-                                self?.markSeekFirstByteReceived(isNewUpstream: isNewUpstream)
+                                guard let self, self.proxyLoadID == loadID, self.isUsingProxyForCurrentLoad else { return }
+                                self.markSeekFirstByteReceived(isNewUpstream: isNewUpstream)
                             }
                         }
                     ) {
@@ -919,6 +933,7 @@ final class MpvPlayerController: ObservableObject {
             isUsingProxyForCurrentLoad = usingProxy
             lastLoadUrlSanitized = PlaybackErrorReporter.sanitizeURL(finalPlayURL)
             if usingProxy {
+                initialProxyStart = startSec
                 startProxyFirstByteWatchdog()
             } else {
                 proxyFirstByteWatchdogTask?.cancel()
@@ -1507,6 +1522,7 @@ final class MpvPlayerController: ObservableObject {
 
     private func handlePlaybackRestart() {
         guard !isShuttingDown else { return }
+        pendingDirectSeek = nil
         isSeekingInFlight = false
         seekSettleTimeoutTask?.cancel()
         seekSettleTimeoutTask = nil

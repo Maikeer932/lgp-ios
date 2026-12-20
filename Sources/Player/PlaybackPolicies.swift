@@ -1,5 +1,19 @@
 import Foundation
 
+enum PlaybackStartupPolicy {
+    static let upstreamTimeout: TimeInterval = 6.5
+    static let upstreamTimeoutMs = Int(upstreamTimeout * 1000)
+    // 预留一秒给本地中转传递响应和首字节回调，直连沿用原来的总诊断计时。
+    static let proxyDeadlineNs = UInt64((upstreamTimeout + 1) * 1_000_000_000)
+    static let diagnosticDeadlineNs: UInt64 = 15_000_000_000
+
+    static func directStart(initial: Double, position: Double, started: Bool, seek: Double?) -> Double {
+        // 用户主动拖回开头也应优先采用；初始位置已按续播或一起看规则计算过。
+        if let seek { return max(0, seek) }
+        return max(0, started ? position : initial)
+    }
+}
+
 /// 续播起播位置策略：有续播进度时退 3 秒（不小于 0）；一起看进房直接跳到房间位置，不退。
 enum ResumeOffsetPolicy {
     static let rewindSeconds: Double = 3.0

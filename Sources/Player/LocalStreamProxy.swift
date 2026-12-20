@@ -18,6 +18,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         let headers: [String: String]
         let isGallery: Bool
         let knownTotalLength: Int64?
+        let indexCache: MP4IndexCache?
         let refreshCallback: (@Sendable () async -> URL?)?
         let onFallbackDirect: (@Sendable () -> Void)?
         let onFirstByte: (@Sendable () -> Void)?
@@ -335,6 +336,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         headers: [String: String],
         isGallery: Bool,
         knownTotalLength: Int64? = nil,
+        container: String? = nil,
         preferredPort: UInt16? = nil,
         refreshCallback: (@Sendable () async -> URL?)? = nil,
         onFallbackDirect: (@Sendable () -> Void)? = nil,
@@ -357,6 +359,7 @@ final class LocalStreamProxy: @unchecked Sendable {
             headers: headers,
             isGallery: isGallery,
             knownTotalLength: (knownTotalLength ?? 0) > 0 ? knownTotalLength : nil,
+            indexCache: container?.lowercased() == "mp4" ? MP4IndexCache() : nil,
             refreshCallback: refreshCallback,
             onFallbackDirect: onFallbackDirect,
             onFirstByte: onFirstByte,
@@ -962,14 +965,14 @@ final class LocalStreamProxy: @unchecked Sendable {
         // 1) 如果 mpv 请求头部（reqStart == 0）且缓存尚未就绪，但头部预热正在下载中，直接接管这份进行中的下载流，秒开零等待
         if reqStart == 0,
            readFromAnyCache(cacheKey: session.cacheKey, offset: 0, maxLength: 1) == nil,
-           let inflight = activeHeadPrewarm(for: session.itemId) {
+           let inflight = activeHeadPrewarm(for: session.itemId), inflight.matches(session) {
             let snap = inflight.snapshotState()
             if !snap.failed && (!snap.finished || snap.bytesReceived > 0) {
                 var resolvedTotal = session.knownTotalLength
                     ?? rangeCache.totalLength(for: session.cacheKey)
                     ?? PlaybackPrewarmer.shared.redirectCache.get(key: session.upstreamURL.absoluteString)?.totalLength
                 if resolvedTotal == nil {
-                    resolvedTotal = await inflight.waitForMetadata(timeoutMs: 6500)
+                    resolvedTotal = await inflight.waitForMetadata(timeoutMs: PlaybackStartupPolicy.upstreamTimeoutMs)
                 }
                 if let total = resolvedTotal, total > 0 {
                     let targetEnd = min(reqEnd ?? (total - 1), total - 1)
@@ -985,41 +988,46 @@ final class LocalStreamProxy: @unchecked Sendable {
                             closeConnection(conn)
                             return
                         }
-                        var cursor: Int64 = 0
-                        var firstByteMs = -1
-                        while cursor <= targetEnd {
-                            let want = Int(min(Int64(256 * 1024), targetEnd - cursor + 1))
-                            guard let chunk = await inflight.readChunk(from: Int(cursor), maxLength: want), !chunk.isEmpty else {
-                                break
+                        let tail = min(totalToSend, inflight.headEndInclusive + 1)
+                        // 优先拿到头部首块，避免与冷回源抢带宽。余下头部和续段握手并行。
+                        let first = await inflight.readChunk(from: 0, maxLength: Int(min(tail, 256 * 1024)))
+                        let prefix = Task<Int64, Never> { [self] in
+                            var cursor: Int64 = 0
+                            var firstByteMs = -1
+                            while cursor < tail {
+                                let want = Int(min(Int64(256 * 1024), tail - cursor))
+                                let data: Data?
+                                if cursor == 0 { data = first }
+                                else { data = await inflight.readChunk(from: Int(cursor), maxLength: want) }
+                                guard let chunk = data, !chunk.isEmpty else { break }
+                                guard isConnectionActive(conn), await sendChunk(chunk, on: conn) else { return -1 }
+                                if firstByteMs < 0 {
+                                    firstByteMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - reqStartTime) * 1000).rounded()))
+                                    recordFirstByteSuccess(session: session)
+                                }
+                                cursor += Int64(chunk.count)
                             }
-                            guard await sendChunk(chunk, on: conn) else {
-                                emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=inflight_prewarm upStatus=206 sentBytes=\(cursor) firstByteMs=\(firstByteMs)")
+                            emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=inflight_prewarm upStatus=206 sentBytes=\(cursor) firstByteMs=\(firstByteMs)")
+                            return cursor
+                        }
+                        if tail == totalToSend || first == nil {
+                            let delivered = await prefix.value
+                            guard delivered >= 0, delivered < totalToSend else {
                                 closeConnection(conn)
                                 return
                             }
-                            if firstByteMs < 0 {
-                                firstByteMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - reqStartTime) * 1000.0).rounded()))
-                                recordFirstByteSuccess(session: session)
-                            }
-                            cursor += Int64(chunk.count)
+                            await streamWithHttp11Direct(
+                                session: session, reqStart: delivered, reqEnd: reqEnd, hasRangeHeader: true,
+                                sendResponseHeaders: false, reqStartTime: ProcessInfo.processInfo.systemUptime,
+                                rangeLabel: "bytes=\(delivered)-", on: conn
+                            )
+                        } else {
+                            await streamWithHttp11Direct(
+                                session: session, reqStart: tail, reqEnd: reqEnd, hasRangeHeader: true,
+                                sendResponseHeaders: false, reqStartTime: ProcessInfo.processInfo.systemUptime,
+                                rangeLabel: "bytes=\(tail)-", prefix: prefix, on: conn
+                            )
                         }
-                        emitOpenTrace("[E2E] OPENTRACE proxy hit=inflight start=0 len=\(cursor) firstByteMs=\(firstByteMs)")
-                        emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=inflight_prewarm upStatus=206 sentBytes=\(cursor) firstByteMs=\(firstByteMs)")
-                        if cursor > targetEnd {
-                            closeConnection(conn)
-                            return
-                        }
-                        let tailLabel = reqEnd.map { "bytes=\(cursor)-\($0)" } ?? "bytes=\(cursor)-"
-                        await streamWithHttp11Direct(
-                            session: session,
-                            reqStart: cursor,
-                            reqEnd: reqEnd,
-                            hasRangeHeader: true,
-                            sendResponseHeaders: false,
-                            reqStartTime: ProcessInfo.processInfo.systemUptime,
-                            rangeLabel: tailLabel,
-                            on: conn
-                        )
                         return
                     }
                 }
@@ -1060,7 +1068,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                 session: session, start: reqStart, end: targetEnd, total: total
             ) : nil
         let probeMax = Int(min(totalToSend, Int64(2 * 1024 * 1024)))
-        if let firstChunk = readyHead ?? readFromAnyCache(cacheKey: session.cacheKey, offset: reqStart, maxLength: probeMax),
+        if let firstChunk = readyHead ?? session.indexCache?.read(start: reqStart, end: targetEnd, total: total) ?? readFromAnyCache(cacheKey: session.cacheKey, offset: reqStart, maxLength: probeMax),
            !firstChunk.isEmpty {
             var cachedChunks: [Data] = []
             var cursor = reqStart
@@ -1095,28 +1103,25 @@ final class LocalStreamProxy: @unchecked Sendable {
                 return
             }
 
-            var sentFromCache: Int64 = 0
-            var firstByteMs = -1
-            for slice in cachedChunks {
-                guard await sendChunk(slice, on: conn) else {
-                    emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=cache upStatus=206 sentBytes=\(sentFromCache) firstByteMs=\(firstByteMs)")
-                    closeConnection(conn)
-                    return
+            let prefix = Task<Int64, Never> { [self, cachedChunks] in
+                var sent: Int64 = 0
+                var firstByteMs = -1
+                for slice in cachedChunks {
+                    guard isConnectionActive(conn), await sendChunk(slice, on: conn) else { return -1 }
+                    if firstByteMs < 0 {
+                        firstByteMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - reqStartTime) * 1000).rounded()))
+                        recordFirstByteSuccess(session: session, reqStart: reqStart)
+                    }
+                    sent += Int64(slice.count)
                 }
-                if firstByteMs < 0 {
-                    firstByteMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - reqStartTime) * 1000.0).rounded()))
-                    recordFirstByteSuccess(session: session, reqStart: reqStart)
-                }
-                sentFromCache += Int64(slice.count)
+                emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=cache upStatus=206 sentBytes=\(sent) firstByteMs=\(firstByteMs)")
+                return reqStart + sent
             }
-
             if !needsUpstreamTail {
-                emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=cache upStatus=206 sentBytes=\(sentFromCache) firstByteMs=\(firstByteMs)")
+                _ = await prefix.value
                 closeConnection(conn)
                 return
             }
-
-            emitProxyReq("[E2E] PROXYREQ sess=\(sessShort) range=\(rangeLabel) src=cache upStatus=206 sentBytes=\(sentFromCache) firstByteMs=\(firstByteMs)")
             let tailRangeLabel = reqEnd.map { "bytes=\(tailStart)-\($0)" } ?? "bytes=\(tailStart)-"
             await streamWithHttp11Direct(
                 session: session,
@@ -1126,6 +1131,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                 sendResponseHeaders: false,
                 reqStartTime: ProcessInfo.processInfo.systemUptime,
                 rangeLabel: tailRangeLabel,
+                prefix: prefix,
                 on: conn
             )
             return
@@ -1155,6 +1161,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         sendResponseHeaders: Bool,
         reqStartTime: TimeInterval,
         rangeLabel: String,
+        prefix: Task<Int64, Never>? = nil,
         on conn: NWConnection
     ) async {
         let sessShort = String(session.sessionId.prefix(6))
@@ -1187,12 +1194,31 @@ final class LocalStreamProxy: @unchecked Sendable {
 
         let outcome = await streamer.run(
             downstream: conn,
+            prefix: prefix,
             sendResponseHeaders: sendResponseHeaders,
             onFirstByte: { [weak self] in
                 self?.recordFirstByteSuccess(session: session, reqStart: reqStart, isNewUpstream: true)
             }
         )
 
+        if let prefix {
+            let delivered = await prefix.value
+            guard delivered >= 0, !streamer.isCancelled, isSessionActive(session.sessionId), isConnectionActive(conn) else {
+                closeConnection(conn)
+                return
+            }
+            if delivered < reqStart {
+                // 原预读提前结束，丢弃错位的续段，从实际已写入的偏移接续。
+                streamer.cancel()
+                unbindStreamer(streamer, sessionId: session.sessionId, conn: conn)
+                await streamWithHttp11Direct(
+                    session: session, reqStart: delivered, reqEnd: reqEnd, hasRangeHeader: true,
+                    sendResponseHeaders: false, reqStartTime: ProcessInfo.processInfo.systemUptime,
+                    rangeLabel: "bytes=\(delivered)-", on: conn
+                )
+                return
+            }
+        }
         if outcome.fallbackURLSession && outcome.sentBytes == 0 && !streamer.isCancelled && isSessionActive(session.sessionId) && isConnectionActive(conn) {
             await streamFromUpstream(
                 session: session,
@@ -1231,7 +1257,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         var attempt = 0
         let maxAttempts = 2
         // R1：严格对齐安卓 LocalStreamProxy.kt DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS = 6500ms
-        let firstByteTimeoutSec: TimeInterval = 6.5
+        let firstByteTimeoutSec = PlaybackStartupPolicy.upstreamTimeout
 
         while attempt < maxAttempts {
             // 若会话已注销或客户端已断开，立即终止，绝不再发起新的上游连接
@@ -1971,14 +1997,14 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
     func start() {
         var req = URLRequest(url: streamURL)
         req.httpMethod = "GET"
-        req.timeoutInterval = 10.0
+        req.timeoutInterval = PlaybackStartupPolicy.upstreamTimeout
         req.assumesHTTP3Capable = false
         req.setValue("bytes=0-\(headEndInclusive)", forHTTPHeaderField: "Range")
         for (k, v) in headers {
             req.setValue(v, forHTTPHeaderField: k)
         }
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 6.5
+        cfg.timeoutIntervalForRequest = PlaybackStartupPolicy.upstreamTimeout
         cfg.timeoutIntervalForResource = 25.0
         let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
         let t = s.dataTask(with: req)
@@ -2027,9 +2053,12 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
         return (finished, failed, buffer.count)
     }
 
+    func matches(_ session: LocalStreamProxy.SessionConfig) -> Bool {
+        session.itemId == itemId && session.upstreamURL.absoluteString == redirectCacheKey && session.headers == headers
+    }
+
     func readyRange(session: LocalStreamProxy.SessionConfig, start: Int64, end: Int64, total: Int64) -> Data? {
-        guard end <= headEndInclusive, session.isGallery, session.itemId == itemId,
-              session.upstreamURL.absoluteString == redirectCacheKey, session.headers == headers else { return nil }
+        guard end <= headEndInclusive, session.isGallery, matches(session) else { return nil }
         lock.lock()
         defer { lock.unlock() }
         guard !cancelled, !failed, !finished else { return nil }
@@ -2299,6 +2328,7 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
 
     func run(
         downstream: NWConnection,
+        prefix: Task<Int64, Never>?,
         sendResponseHeaders: Bool,
         onFirstByte: @escaping @Sendable () -> Void
     ) async -> RunOutcome {
@@ -2310,7 +2340,10 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
         var resumeAttempt = 0
         let maxResumeAttempts = 3
 
+        // 初始建连、重定向与响应头共用一个截止时间。传输中的断点续连重新计时。
+        let startupDeadline = ProcessInfo.processInfo.systemUptime + PlaybackStartupPolicy.upstreamTimeout
         resumeLoop: while resumeAttempt <= maxResumeAttempts {
+            let deadline = totalSentBytes > 0 ? ProcessInfo.processInfo.systemUptime + PlaybackStartupPolicy.upstreamTimeout : startupDeadline
             var authAttempt = 0
             while authAttempt < 2 {
                 guard !isCancelled, isActive() else {
@@ -2367,11 +2400,21 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                     let upstream = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
                     setCurrentUpstream(upstream)
 
-                    let connected = await waitReady(conn: upstream, timeoutSec: 6.5)
+                    let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                    guard remaining > 0 else {
+                        setCurrentUpstream(nil)
+                        return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime,
+                                          lastStatus: lastGoodStatus, fallbackURLSession: false, timedOut: true)
+                    }
+                    let connected = await waitReady(conn: upstream, timeoutSec: remaining)
                     if !connected {
                         setCurrentUpstream(nil)
                         if isCancelled || !isActive() {
                             return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: lastGoodStatus, fallbackURLSession: false, timedOut: false)
+                        }
+                        if ProcessInfo.processInfo.systemUptime >= deadline {
+                            return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime,
+                                              lastStatus: lastGoodStatus, fallbackURLSession: false, timedOut: true)
                         }
                         if headersAlreadySent && resumeAttempt < maxResumeAttempts {
                             resumeAttempt += 1
@@ -2424,10 +2467,14 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                         return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: lastGoodStatus, fallbackURLSession: !headersAlreadySent, timedOut: false)
                     }
 
-                    guard let parsed = await readResponseHeaders(on: upstream, timeoutSec: 6.5) else {
+                    guard let parsed = await readResponseHeaders(on: upstream, timeoutSec: deadline - ProcessInfo.processInfo.systemUptime) else {
                         setCurrentUpstream(nil)
                         if isCancelled || !isActive() {
                             return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: lastGoodStatus, fallbackURLSession: false, timedOut: false)
+                        }
+                        if ProcessInfo.processInfo.systemUptime >= deadline {
+                            return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime,
+                                              lastStatus: lastGoodStatus, fallbackURLSession: false, timedOut: true)
                         }
                         if headersAlreadySent && resumeAttempt < maxResumeAttempts {
                             resumeAttempt += 1
@@ -2485,6 +2532,15 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                         setCurrentUpstream(nil)
                         return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime, lastStatus: status, fallbackURLSession: false, timedOut: false)
                     }
+                    if let prefix {
+                        // 可以提前建连及读取响应头，但前段全部写完且偏移吻合后才向 mpv 交付续段。
+                        guard parsed.headers["content-range"]?.lowercased().hasPrefix("bytes \(curStart)-") == true,
+                              await prefix.value == reqStart, !isCancelled, isActive() else {
+                            setCurrentUpstream(nil)
+                            return RunOutcome(sentBytes: totalSentBytes, firstByteUptime: firstByteUptime,
+                                              lastStatus: status, fallbackURLSession: false, timedOut: false)
+                        }
+                    }
                     lastGoodStatus = status
 
                     // 缓存 302 最终直链与元信息
@@ -2531,6 +2587,10 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                         downstream: downstream,
                         initialChunk: parsed.leftoverBody,
                         expectedBodyBytes: pumpExpected,
+                        capture: session.indexCache?.capture(
+                            start: curStart, end: reqEnd, total: session.knownTotalLength,
+                            status: status, headers: parsed.headers
+                        ),
                         onFirstByte: onFirstByte
                     )
                     setCurrentUpstream(nil)
@@ -2687,6 +2747,7 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
         downstream: NWConnection,
         initialChunk: Data,
         expectedBodyBytes: Int64?,
+        capture: MP4IndexCache.Capture?,
         onFirstByte: @escaping @Sendable () -> Void
     ) async -> (Int64, TimeInterval?, Bool, Bool) {
         await withCheckedContinuation { cont in
@@ -2796,6 +2857,7 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                             }
                         }
                         if !slice.isEmpty {
+                            capture?.append(slice)
                             state.receivedBytes += Int64(slice.count)
                             state.pendingReportBytes += Int64(slice.count)
                             if state.pendingReportBytes >= reportBatchThreshold {
@@ -2857,6 +2919,7 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                     slice = slice.prefix(Int(expected))
                 }
                 if !slice.isEmpty {
+                    capture?.append(slice)
                     state.lock.lock()
                     state.receivedBytes += Int64(slice.count)
                     state.pendingReportBytes += Int64(slice.count)

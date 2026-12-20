@@ -25,7 +25,11 @@ private final class LoopbackMockUpstreamServer: @unchecked Sendable {
         return _receivedRanges
     }
 
-    init(payload: Data) throws {
+    private let gateHead: Bool
+    private var finishHead: (() -> Void)?
+
+    init(payload: Data, gateHead: Bool = false) throws {
+        self.gateHead = gateHead
         self.payload = payload
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
@@ -104,6 +108,23 @@ private final class LoopbackMockUpstreamServer: @unchecked Sendable {
                 responseData = d
             }
 
+            if self.gateHead && rangeHeader == "bytes=0-1572863" {
+                // 不收到续段请求就不发完头部，可检测串行等待及续段越过前段写入。
+                let split = 64 * 1024
+                self.finishHead = {
+                    conn.send(content: Data(responseData.dropFirst(split)), completion: .contentProcessed { _ in
+                        conn.cancel()
+                    })
+                }
+                conn.send(content: Data(responseData.prefix(split)), completion: .contentProcessed { _ in })
+                return
+            }
+            if self.gateHead && rangeHeader == "bytes=1572864-" {
+                self.queue.asyncAfter(deadline: .now() + 0.1) {
+                    self.finishHead?()
+                    self.finishHead = nil
+                }
+            }
             conn.send(content: responseData, completion: .contentProcessed { _ in
                 conn.cancel()
             })
@@ -443,6 +464,27 @@ final class LocalStreamProxyTests: XCTestCase {
         XCTAssertEqual(k1.count, 8)
         XCTAssertEqual(k1, k2)
         XCTAssertEqual(LgImageCache.shared.cacheKeyPrefix(for: nil), "none")
+    }
+
+    func testContinuationStartsBeforeHeadFinishesAndPreservesWireOrder() async throws {
+        let dir = makeTempDir("head_gate")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let payload = Data(repeating: 0x41, count: 1536 * 1024) + Data(repeating: 0x42, count: 128 * 1024)
+        let upstream = try LoopbackMockUpstreamServer(payload: payload, gateHead: true)
+        defer { upstream.stop() }
+        let proxy = LocalStreamProxy(rangeCache: ShortTermRangeCache(directory: dir))
+        defer { proxy.abortActiveUpstreams() }
+        let length = Int64(payload.count)
+        proxy.prewarmHead(itemId: "gate", streamURL: upstream.url, headers: [:],
+                          totalLength: length, etag: nil, lastModified: nil)
+        let local = await proxy.registerSession(itemId: "gate", upstreamURL: upstream.url, headers: [:],
+                                                isGallery: true, knownTotalLength: length)
+        var req = URLRequest(url: try XCTUnwrap(local), timeoutInterval: 5)
+        req.setValue("bytes=0-", forHTTPHeaderField: "Range")
+        let (data, response) = try await URLSession.shared.data(for: req)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 206)
+        XCTAssertEqual(data, payload)
+        XCTAssertEqual(upstream.receivedRanges, ["bytes=0-1572863", "bytes=1572864-"])
     }
 
     func testS3ParallelPrewarmAndInFlightHeadHandoffNoZeroZeroProbe() async throws {

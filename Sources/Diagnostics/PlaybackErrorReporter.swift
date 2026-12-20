@@ -6,6 +6,49 @@ enum LgDiagnosticsSwitches {
     static let enableTestTimingReports: Bool = true
 }
 
+/// 按本机最近一小时的发送次数限频，只持久化时间戳，不保存账号、令牌或报告内容。
+/// 服务端按账号共享 20 次，其他设备先用完时以 HTTP 429 为准。
+final class TimingBudget: @unchecked Sendable {
+    private let lock = NSLock()
+    private let defaults: UserDefaults
+    private let window: TimeInterval = 3600
+    private let key = "lg.diagnostics.hourly.v1"
+    private let limitedKey = "lg.diagnostics.limited.v1"
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    func reserve(_ exceptionClass: String, now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let limited = defaults.double(forKey: limitedKey)
+        if limited > 0, limited <= now, now - limited < window { return false }
+
+        var history = defaults.dictionary(forKey: key) as? [String: [Double]] ?? [:]
+        history = history.mapValues { $0.filter { $0 <= now && now - $0 < window } }
+        let total = history.values.reduce(0) { $0 + $1.count }
+        guard total < 20 else { return false }
+        if exceptionClass != "IOSPlaybackError" {
+            // 计时最多占 16 次，详情、拖动各只采样 1 次。错误可用全部剩余额度。
+            let timing = total - (history["IOSPlaybackError"]?.count ?? 0)
+            guard timing < 16 else { return false }
+            if exceptionClass != "IOSStartupTiming", history[exceptionClass]?.isEmpty == false {
+                return false
+            }
+        }
+        history[exceptionClass, default: []].append(now)
+        defaults.set(history, forKey: key)
+        return true
+    }
+
+    func recordRateLimit(now: TimeInterval = Date().timeIntervalSince1970) {
+        lock.lock()
+        defer { lock.unlock() }
+        defaults.set(now, forKey: limitedKey)
+    }
+}
+
 /// Q1/R1/R3：真机播放失败、起播耗时与详情页跳转耗时诊断采集与 `/lgroom/crash` 上报器。
 /// - 始终开启（不依赖 `-e2e-reset`），仅在内存中保留最近少量脱敏行；
 /// - 绝不记录或上报 token、api_key、query 参数、Authorization 头或完整上游域名；
@@ -35,7 +78,8 @@ final class PlaybackErrorReporter: @unchecked Sendable {
     private let maxMessageChars = 300
     private let maxStackLines = 30
 
-    private lazy var uploadSession: URLSession = {
+    private let budget = TimingBudget()
+    private static let uploadSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 8.0
         cfg.timeoutIntervalForResource = 10.0
@@ -218,11 +262,12 @@ final class PlaybackErrorReporter: @unchecked Sendable {
         req.setValue(appBuildCode, forHTTPHeaderField: "X-LG-App-Version")
         req.httpBody = body
 
-        let session = uploadSession
-        Task.detached(priority: .utility) {
+        Task.detached(priority: .utility) { [budget] in
+            guard budget.reserve(payload.exceptionClass) else { return }
             do {
-                let (_, resp) = try await session.data(for: req)
+                let (_, resp) = try await Self.uploadSession.data(for: req)
                 if let http = resp as? HTTPURLResponse {
+                    if http.statusCode == 429 { budget.recordRateLimit() }
                     NSLog("[CrashReport] uploaded %@ status=%d", payload.exceptionClass, http.statusCode)
                 }
             } catch {
