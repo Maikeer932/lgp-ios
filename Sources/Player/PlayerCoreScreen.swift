@@ -646,133 +646,8 @@ struct PlayerCoreScreen: View {
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
 
-            // 固定倍速选择居中弹窗（4 列紧凑网格，7 档一屏全显，对齐安卓 0.5.9+）
-            LgBottomSheet(
-                isPresented: $showSpeedSheet,
-                title: "播放倍速",
-                fitContent: true,
-                maxHeightRatio: 0.86
-            ) {
-                let speedColumns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
-                LazyVGrid(columns: speedColumns, spacing: 8) {
-                    ForEach(PlaybackSpeedSession.presetSpeeds, id: \.self) { speed in
-                        let selected = abs(speed - fixedBaseSpeed) < 0.01
-                        Button {
-                            fixedBaseSpeed = speed
-                            currentPlaybackSpeed = speed
-                            controller.setPlaybackSpeed(speed)
-                            emitHostState(reason: "speed", explicitSpeed: speed)
-                            showAspectToast("倍速 \(MpvPipPolicy.formatSpeedValue(speed))")
-                            showSpeedSheet = false
-                            scheduleOverlayAutoHide()
-                        } label: {
-                            Text(MpvPipPolicy.formatSpeedValue(speed))
-                                .lgTextStyle(
-                                    LgType.subhead.withWeight(selected ? .semibold : .medium),
-                                    tabularNums: true
-                                )
-                                .foregroundColor(selected ? LgColors.tint : LgColors.label)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 44)
-                                .background(
-                                    selected ? LgColors.tint.opacity(0.22) : Color.white.opacity(0.06),
-                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .strokeBorder(
-                                            selected ? LgColors.tint : Color.white.opacity(0.10),
-                                            lineWidth: 1
-                                        )
-                                )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
-            }
-
-            // S5：字幕与音轨切换弹窗（单层玻璃卡片，无嵌套边框）
-            LgBottomSheet(
-                isPresented: $showTrackSheet,
-                title: controller.audioTracks.count > 1 ? "字幕与音轨" : "字幕",
-                fitContent: true,
-                maxHeightRatio: 0.68
-            ) {
-                VStack(alignment: .leading, spacing: 0) {
-                    if controller.audioTracks.count > 1 {
-                        Text("字幕")
-                            .lgTextStyle(LgType.caption1.withWeight(.medium))
-                            .foregroundColor(LgColors.label2)
-                            .padding(.horizontal, 16)
-                            .padding(.top, 8)
-                            .padding(.bottom, 4)
-                    }
-                    let isSubOff = (controller.activeSubtitleId == "no" || controller.activeSubtitleId.isEmpty)
-                    LgGroupedRow(
-                        title: "关闭字幕",
-                        leadingSystemImage: isSubOff ? "checkmark.circle.fill" : "nosign",
-                        leadingIconTint: isSubOff ? LgColors.tint : nil,
-                        titleColor: isSubOff ? LgColors.tint : nil,
-                        trailing: isSubOff ? .value(text: "✓", color: LgColors.tint) : .none,
-                        showDivider: !controller.subtitleTracks.isEmpty,
-                        onClick: {
-                            controller.selectSubtitleTrack(id: nil)
-                            showTrackSheet = false
-                        }
-                    )
-                    .accessibilityIdentifier("player_subtitle_off_button")
-                    ForEach(Array(controller.subtitleTracks.enumerated()), id: \.element.id) { idx, track in
-                        let isSelected = track.isSelected || controller.activeSubtitleId == String(track.id)
-                        LgGroupedRow(
-                            title: track.displayLabel(),
-                            leadingSystemImage: isSelected ? "checkmark.circle.fill" : "captions.bubble",
-                            leadingIconTint: isSelected ? LgColors.tint : nil,
-                            titleColor: isSelected ? LgColors.tint : nil,
-                            trailing: isSelected ? .value(text: "✓", color: LgColors.tint) : .none,
-                            showDivider: idx < controller.subtitleTracks.count - 1,
-                            onClick: {
-                                controller.selectSubtitleTrack(id: track.id)
-                                showTrackSheet = false
-                            }
-                        )
-                    }
-                    if controller.subtitleTracks.isEmpty {
-                        Text("当前影片暂无可用字幕")
-                            .lgTextStyle(LgType.footnote)
-                            .foregroundColor(LgColors.label2)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                    }
-                    if controller.audioTracks.count > 1 {
-                        Rectangle()
-                            .fill(LgColors.separator)
-                            .frame(height: LgSpacing.hairline)
-                            .padding(.vertical, 4)
-                        Text("音轨")
-                            .lgTextStyle(LgType.caption1.withWeight(.medium))
-                            .foregroundColor(LgColors.label2)
-                            .padding(.horizontal, 16)
-                            .padding(.top, 4)
-                            .padding(.bottom, 4)
-                        ForEach(Array(controller.audioTracks.enumerated()), id: \.element.id) { idx, track in
-                            LgGroupedRow(
-                                title: track.displayLabel(),
-                                leadingSystemImage: track.isSelected ? "checkmark.circle.fill" : "waveform",
-                                leadingIconTint: track.isSelected ? LgColors.tint : nil,
-                                titleColor: track.isSelected ? LgColors.tint : nil,
-                                trailing: track.isSelected ? .value(text: "✓", color: LgColors.tint) : .none,
-                                showDivider: idx < controller.audioTracks.count - 1,
-                                onClick: {
-                                    controller.selectAudioTrack(id: track.id)
-                                    showTrackSheet = false
-                                }
-                            )
-                        }
-                    }
-                }
-            }
+            speedPopupSheet
+            trackPopupSheet
 
             // 问题 D.2 + M1-P5：播放诊断浮层（三指单击或长按左上角标题 2 秒切换；不显示 URL 和 token）
             if showDiagOverlay {
@@ -988,6 +863,138 @@ struct PlayerCoreScreen: View {
             aspectToastTask?.cancel()
             overlayAutoHideTask?.cancel()
             controller.shutdown()
+        }
+    }
+
+    @ViewBuilder
+    private var speedPopupSheet: some View {
+        LgBottomSheet(
+            isPresented: $showSpeedSheet,
+            title: "播放倍速",
+            fitContent: true,
+            maxHeightRatio: 0.68
+        ) {
+            let speedColumns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
+            LazyVGrid(columns: speedColumns, spacing: 8) {
+                ForEach(PlaybackSpeedSession.presetSpeeds, id: \.self) { speed in
+                    let selected = abs(speed - fixedBaseSpeed) < 0.01
+                    Button {
+                        fixedBaseSpeed = speed
+                        currentPlaybackSpeed = speed
+                        controller.setPlaybackSpeed(speed)
+                        emitHostState(reason: "speed", explicitSpeed: speed)
+                        showAspectToast("倍速 \(MpvPipPolicy.formatSpeedValue(speed))")
+                        showSpeedSheet = false
+                        scheduleOverlayAutoHide()
+                    } label: {
+                        Text(MpvPipPolicy.formatSpeedValue(speed))
+                            .lgTextStyle(
+                                LgType.subhead.withWeight(selected ? .semibold : .medium),
+                                tabularNums: true
+                            )
+                            .foregroundColor(selected ? LgColors.tint : LgColors.label)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 44)
+                            .background(
+                                selected ? LgColors.tint.opacity(0.22) : Color.white.opacity(0.06),
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(
+                                        selected ? LgColors.tint : Color.white.opacity(0.10),
+                                        lineWidth: 1
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+        }
+    }
+
+    @ViewBuilder
+    private var trackPopupSheet: some View {
+        LgBottomSheet(
+            isPresented: $showTrackSheet,
+            title: controller.audioTracks.count > 1 ? "字幕与音轨" : "字幕",
+            fitContent: true,
+            maxHeightRatio: 0.68
+        ) {
+            VStack(alignment: .leading, spacing: 0) {
+                if controller.audioTracks.count > 1 {
+                    Text("字幕")
+                        .lgTextStyle(LgType.caption1.withWeight(.medium))
+                        .foregroundColor(LgColors.label2)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                        .padding(.bottom, 4)
+                }
+                let isSubOff = (controller.activeSubtitleId == "no" || controller.activeSubtitleId.isEmpty)
+                LgGroupedRow(
+                    title: "关闭字幕",
+                    leadingSystemImage: isSubOff ? "checkmark.circle.fill" : "nosign",
+                    leadingIconTint: isSubOff ? LgColors.tint : nil,
+                    titleColor: isSubOff ? LgColors.tint : nil,
+                    trailing: isSubOff ? .value(text: "✓", color: LgColors.tint) : .none,
+                    showDivider: !controller.subtitleTracks.isEmpty,
+                    onClick: {
+                        controller.selectSubtitleTrack(id: nil)
+                        showTrackSheet = false
+                    }
+                )
+                .accessibilityIdentifier("player_subtitle_off_button")
+                ForEach(Array(controller.subtitleTracks.enumerated()), id: \.element.id) { idx, track in
+                    let isSelected = track.isSelected || controller.activeSubtitleId == String(track.id)
+                    LgGroupedRow(
+                        title: track.displayLabel(),
+                        leadingSystemImage: isSelected ? "checkmark.circle.fill" : "captions.bubble",
+                        leadingIconTint: isSelected ? LgColors.tint : nil,
+                        titleColor: isSelected ? LgColors.tint : nil,
+                        trailing: isSelected ? .value(text: "✓", color: LgColors.tint) : .none,
+                        showDivider: idx < controller.subtitleTracks.count - 1,
+                        onClick: {
+                            controller.selectSubtitleTrack(id: track.id)
+                            showTrackSheet = false
+                        }
+                    )
+                }
+                if controller.subtitleTracks.isEmpty {
+                    Text("当前影片暂无可用字幕")
+                        .lgTextStyle(LgType.footnote)
+                        .foregroundColor(LgColors.label2)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                }
+                if controller.audioTracks.count > 1 {
+                    Rectangle()
+                        .fill(LgColors.separator)
+                        .frame(height: LgSpacing.hairline)
+                        .padding(.vertical, 4)
+                    Text("音轨")
+                        .lgTextStyle(LgType.caption1.withWeight(.medium))
+                        .foregroundColor(LgColors.label2)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
+                        .padding(.bottom, 4)
+                    ForEach(Array(controller.audioTracks.enumerated()), id: \.element.id) { idx, track in
+                        LgGroupedRow(
+                            title: track.displayLabel(),
+                            leadingSystemImage: track.isSelected ? "checkmark.circle.fill" : "waveform",
+                            leadingIconTint: track.isSelected ? LgColors.tint : nil,
+                            titleColor: track.isSelected ? LgColors.tint : nil,
+                            trailing: track.isSelected ? .value(text: "✓", color: LgColors.tint) : .none,
+                            showDivider: idx < controller.audioTracks.count - 1,
+                            onClick: {
+                                controller.selectAudioTrack(id: track.id)
+                                showTrackSheet = false
+                            }
+                        )
+                    }
+                }
+            }
         }
     }
 
