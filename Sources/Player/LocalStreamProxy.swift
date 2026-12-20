@@ -2738,7 +2738,7 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                     }
                 }
 
-                upstream.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { data, _, isComplete, err in
+                upstream.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, err in
                     var chunkToSend: Data? = nil
                     var flushed: Int64 = 0
                     var notifyFB = false
