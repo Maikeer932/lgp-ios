@@ -488,34 +488,27 @@ struct LgDetailExtendedPosterBackdrop: View {
     var body: some View {
         let clampedTranslation = -min(max(scrollOffsetY, 0), extendedHeight)
         ZStack(alignment: .top) {
-            // 问题 E：海报尚未就绪时显示卡片主色而非黑色；海报命中内存缓存则在第一帧直接渲染、无淡入
-            fallbackColor
-                .frame(width: width, height: extendedHeight)
-                .overlay {
-                    if let posterURL {
-                        // 延伸区域仅用于渐隐，不能为填满它而放大或裁切封面。
-                        LgCachedImage(url: posterURL, contentMode: .fit, alignment: .top, allowsUpscaling: false)
-                    }
-                }
-                .clipped()
-                .mask {
-                    LinearGradient(
-                        stops: isLandscapeCover ? [
-                            .init(color: .black, location: 0.00),
-                            .init(color: .black, location: 0.66),
-                            .init(color: .black.opacity(0.42), location: 0.86),
-                            .init(color: .clear, location: 1.00),
-                        ] : [
-                            .init(color: .black, location: 0.00),
-                            .init(color: .black, location: 0.48),
-                            .init(color: .black.opacity(0.50), location: 0.72),
-                            .init(color: .black.opacity(0.14), location: 0.88),
-                            .init(color: .clear, location: 1.00),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                }
+            // Match the alpha ramp to the image, never the extended scroll envelope.
+            LgCachedImage(
+                url: posterURL,
+                contentMode: .fit,
+                alignment: .top,
+                allowsUpscaling: false,
+                posterFade: LinearGradient(
+                    stops: [
+                        .init(color: .black, location: isLandscapeCover ? 0.53 : 0.42),
+                        .init(color: .black.opacity(0.90), location: isLandscapeCover ? 0.64 : 0.54),
+                        .init(color: .black.opacity(0.50), location: isLandscapeCover ? 0.76 : 0.68),
+                        .init(color: .black.opacity(0.12), location: isLandscapeCover ? 0.89 : 0.85),
+                        .init(color: .black.opacity(0.025), location: 0.94),
+                        .init(color: .clear, location: 0.99),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                placeholder: fallbackColor
+            )
+            .frame(width: width, height: extendedHeight, alignment: .top)
 
             // 顶部状态栏轻暗角保护
             LinearGradient(

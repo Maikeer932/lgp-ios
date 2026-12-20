@@ -7,6 +7,8 @@ struct LgCachedImage: View {
     var contentMode: ContentMode = .fill
     var alignment: Alignment = .center
     let allowsUpscaling: Bool
+    let posterFade: LinearGradient?
+    let placeholder: Color
     var onLoaded: ((UIImage) -> Void)? = nil
 
     @State private var loadedImage: UIImage?
@@ -17,12 +19,16 @@ struct LgCachedImage: View {
         contentMode: ContentMode = .fill,
         alignment: Alignment = .center,
         allowsUpscaling: Bool = true,
+        posterFade: LinearGradient? = nil,
+        placeholder: Color = .clear,
         onLoaded: ((UIImage) -> Void)? = nil
     ) {
         self.url = url
         self.contentMode = contentMode
         self.alignment = alignment
         self.allowsUpscaling = allowsUpscaling
+        self.posterFade = posterFade
+        self.placeholder = placeholder
         self.onLoaded = onLoaded
         if let url, let cached = LgImageCache.shared.cachedImage(for: url) {
             _loadedImage = State(initialValue: cached)
@@ -34,15 +40,25 @@ struct LgCachedImage: View {
         GeometryReader { geo in
             ZStack(alignment: alignment) {
                 if let image = displayedImage {
-                    Image(uiImage: image)
+                    let scaled = Image(uiImage: image)
                         .resizable()
                         .aspectRatio(contentMode: contentMode)
+                    // Apply the fade to the fitted image before adding any alignment space.
+                    Group {
+                        if let posterFade {
+                            scaled.mask(posterFade)
+                        } else {
+                            scaled
+                        }
+                    }
                         .frame(
                             width: allowsUpscaling ? geo.size.width : min(geo.size.width, image.size.width),
                             height: allowsUpscaling ? geo.size.height : min(geo.size.height, image.size.height),
                             alignment: alignment
                         )
                         .clipped()
+                } else if let posterFade {
+                    placeholder.mask(posterFade)
                 } else {
                     Color.clear
                 }
