@@ -100,7 +100,6 @@ struct AddServerScreen: View {
                 pasteFromClipboard()
             }
         }
-        .preferredColorScheme(.dark)
     }
 
     private func pasteFromClipboard() {
@@ -394,7 +393,6 @@ struct ServerManageScreen: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
     }
 
     private func saveServerChanges(

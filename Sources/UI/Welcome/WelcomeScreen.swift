@@ -245,6 +245,5 @@ struct WelcomeScreen: View {
             .padding(.bottom, 44)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
         }
-        .preferredColorScheme(.dark)
     }
 }

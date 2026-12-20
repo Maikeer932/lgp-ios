@@ -583,7 +583,6 @@ struct SeriesScreenContent: View {
             }
         }
         .coordinateSpace(name: "seriesScrollSpace")
-        .preferredColorScheme(.dark)
     }
 
     private func seriesActionPill(title: String, systemImage: String, activeColor: Color?, action: @escaping () -> Void) -> some View {

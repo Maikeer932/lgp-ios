@@ -74,6 +74,5 @@ struct AllLibrariesScreen: View {
                 .padding(.bottom, 32)
             }
         }
-        .preferredColorScheme(.dark)
     }
 }

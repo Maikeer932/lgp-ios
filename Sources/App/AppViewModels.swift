@@ -26,6 +26,37 @@ final class AppEnvironment: ObservableObject {
     @Published var showServerSwitchSheet: Bool = false
     @Published var scrollToTopToken: [LgBottomTab: Int] = [.home: 0, .rooms: 0, .settings: 0]
     @Published var activeServerVersion: Int = 0
+    @Published var appearanceMode: AppAppearanceMode
+
+    var preferredColorScheme: ColorScheme? {
+        switch appearanceMode {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    func setAppearanceMode(_ mode: AppAppearanceMode) {
+        appearanceMode = mode
+        sessionStore.appearanceMode = mode
+        applyWindowInterfaceStyle(mode)
+    }
+
+    func applyWindowInterfaceStyle(_ mode: AppAppearanceMode) {
+        let style: UIUserInterfaceStyle = {
+            switch mode {
+            case .system: return .unspecified
+            case .light: return .light
+            case .dark: return .dark
+            }
+        }()
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                window.overrideUserInterfaceStyle = style
+            }
+        }
+    }
 
     private var e2ePendingDetailQueue: [String] = []
 
@@ -66,6 +97,7 @@ final class AppEnvironment: ObservableObject {
         let loader = HomeLoader(dataSource: client, serverIdProvider: { client.activeServerId() })
 
         self.sessionStore = store
+        self.appearanceMode = store.appearanceMode
         self.requestCounter = counter
         self.certTrustStore = certStore
         self.apiClient = client

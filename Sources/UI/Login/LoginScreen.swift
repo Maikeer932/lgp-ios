@@ -98,7 +98,6 @@ struct LoginScreen: View {
             }
             .padding(.horizontal, 24)
         }
-        .preferredColorScheme(.dark)
     }
 
     private func submit() {

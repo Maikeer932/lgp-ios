@@ -27,15 +27,42 @@ enum LgCinemaAmbientExtractor {
         UIColor(red: r / 255.0, green: g / 255.0, blue: b / 255.0, alpha: 1.0)
             .getHue(&hue, saturation: &sat, brightness: &val, alpha: nil)
 
-        let baseSat = min(max(sat, 0.24), 0.48)
-        let glowSat = min(max(sat, 0.32), 0.56)
+        // 更鲜活有生机的动态封面取色：日间柔亮粉彩，夜间饱满通透
+        let darkBaseSat = min(max(sat * 1.15, 0.34), 0.64)
+        let darkGlowSat = min(max(sat * 1.25, 0.42), 0.74)
+        let lightBaseSat = min(max(sat * 0.45, 0.10), 0.24)
+        let lightGlowSat = min(max(sat * 0.70, 0.20), 0.42)
 
-        return LgCinemaAmbientPalette(
-            top: Color(hue: Double(hue), saturation: Double(baseSat), brightness: 0.19),
-            mid: Color(hue: Double(hue), saturation: Double(baseSat * 0.88), brightness: 0.13),
-            bottom: Color(hue: Double(hue), saturation: Double(baseSat * 0.72), brightness: 0.09),
-            glow: Color(hue: Double(hue), saturation: Double(glowSat), brightness: 0.58)
-        )
+        let top = Color(uiColor: UIColor { traits in
+            if traits.userInterfaceStyle == .dark {
+                return UIColor(hue: hue, saturation: darkBaseSat, brightness: 0.27, alpha: 1.0)
+            } else {
+                return UIColor(hue: hue, saturation: lightBaseSat, brightness: 0.94, alpha: 1.0)
+            }
+        })
+        let mid = Color(uiColor: UIColor { traits in
+            if traits.userInterfaceStyle == .dark {
+                return UIColor(hue: hue, saturation: darkBaseSat * 0.88, brightness: 0.19, alpha: 1.0)
+            } else {
+                return UIColor(hue: hue, saturation: lightBaseSat * 0.70, brightness: 0.96, alpha: 1.0)
+            }
+        })
+        let bottom = Color(uiColor: UIColor { traits in
+            if traits.userInterfaceStyle == .dark {
+                return UIColor(hue: hue, saturation: darkBaseSat * 0.72, brightness: 0.13, alpha: 1.0)
+            } else {
+                return UIColor(hue: hue, saturation: lightBaseSat * 0.40, brightness: 0.98, alpha: 1.0)
+            }
+        })
+        let glow = Color(uiColor: UIColor { traits in
+            if traits.userInterfaceStyle == .dark {
+                return UIColor(hue: hue, saturation: darkGlowSat, brightness: 0.70, alpha: 1.0)
+            } else {
+                return UIColor(hue: hue, saturation: lightGlowSat, brightness: 0.92, alpha: 1.0)
+            }
+        })
+
+        return LgCinemaAmbientPalette(top: top, mid: mid, bottom: bottom, glow: glow)
     }
 
     static func extract(from image: UIImage) -> LgCinemaAmbientPalette {
@@ -116,6 +143,7 @@ struct LgAmbientBackdrop: View {
     var accentColor: Color? = nil
     var scrollFraction: CGFloat = 0
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var blurredImage: UIImage?
     @State private var sampledTopColor: Color?
     @State private var sampledAccentColor: Color?
@@ -240,17 +268,18 @@ struct LgAmbientBackdrop: View {
             let rect = CGRect(origin: .zero, size: size)
             let maxDim = max(w, h)
             let hasCoverColors = (sampledTopColor != nil || sampledAccentColor != nil || accentColor != nil)
-            let topCol = sampledTopColor ?? accentColor ?? Color(hex: 0x1A1C22)
-            let accCol = sampledAccentColor ?? accentColor ?? Color(hex: 0x13151A)
+            let isDark = colorScheme == .dark
+            let topCol = sampledTopColor ?? accentColor ?? (isDark ? Color(hex: 0x234A8C) : Color(hex: 0xB8D8FF))
+            let accCol = sampledAccentColor ?? accentColor ?? (isDark ? Color(hex: 0x452A78) : Color(hex: 0xE2D0FF))
             let scrollAttenuation = Double(min(max(1.0 - safeScroll * 0.78, 0.18), 1.0))
 
             context.fill(
                 Path(rect),
                 with: .linearGradient(
                     Gradient(stops: [
-                        .init(color: topCol.opacity((hasCoverColors ? 0.52 : 0.22) * scrollAttenuation), location: 0.0),
-                        .init(color: accCol.opacity((hasCoverColors ? 0.30 : 0.12) * scrollAttenuation), location: 0.36),
-                        .init(color: LgAmbientColors.overlayBottom.opacity(0.92), location: 0.68),
+                        .init(color: topCol.opacity((hasCoverColors ? 0.48 : (isDark ? 0.26 : 0.30)) * scrollAttenuation), location: 0.0),
+                        .init(color: accCol.opacity((hasCoverColors ? 0.28 : (isDark ? 0.16 : 0.20)) * scrollAttenuation), location: 0.38),
+                        .init(color: LgAmbientColors.overlayBottom.opacity(0.84), location: 0.72),
                         .init(color: LgAmbientColors.overlayBottom, location: 1.0),
                     ]),
                     startPoint: .zero,
@@ -359,6 +388,7 @@ struct LgDetailDynamicAmbientBackground: View {
     var sampleURL: URL? = nil
     var fallbackPalette: LgCinemaAmbientPalette? = nil
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var palette: LgCinemaAmbientPalette?
 
     private var activePalette: LgCinemaAmbientPalette? {
@@ -393,17 +423,18 @@ struct LgDetailDynamicAmbientBackground: View {
             )
 
             // 左上封面主色径向光晕
+            let glowAlpha = colorScheme == .dark ? 0.38 : 0.30
             context.fill(
                 Path(rect),
                 with: .radialGradient(
                     Gradient(stops: [
-                        .init(color: p.glow.opacity(0.28), location: 0.0),
-                        .init(color: p.glow.opacity(0.10), location: 0.45),
-                        .init(color: .clear, location: 0.82),
+                        .init(color: p.glow.opacity(glowAlpha), location: 0.0),
+                        .init(color: p.glow.opacity(glowAlpha * 0.40), location: 0.48),
+                        .init(color: .clear, location: 0.85),
                     ]),
                     center: CGPoint(x: w * 0.28, y: h * 0.22),
                     startRadius: 0,
-                    endRadius: maxDim * 0.68
+                    endRadius: maxDim * 0.72
                 )
             )
 
@@ -412,12 +443,12 @@ struct LgDetailDynamicAmbientBackground: View {
                 Path(rect),
                 with: .radialGradient(
                     Gradient(stops: [
-                        .init(color: p.glow.opacity(0.14), location: 0.0),
-                        .init(color: .clear, location: 0.75),
+                        .init(color: p.glow.opacity(glowAlpha * 0.55), location: 0.0),
+                        .init(color: .clear, location: 0.78),
                     ]),
                     center: CGPoint(x: w * 0.82, y: h * 0.56),
                     startRadius: 0,
-                    endRadius: maxDim * 0.52
+                    endRadius: maxDim * 0.56
                 )
             )
         }

@@ -90,6 +90,20 @@ enum DecodeModeOption: String, CaseIterable, Codable {
     }
 }
 
+enum AppAppearanceMode: String, CaseIterable, Codable {
+    case system = "system"
+    case light = "light"
+    case dark = "dark"
+
+    var label: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "日间模式"
+        case .dark: return "夜间模式"
+        }
+    }
+}
+
 /// 多服务器会话与偏好设置存储（1:1 照抄安卓 SessionStore.kt，令牌单独存 Keychain）。
 final class SessionStore: ObservableObject, @unchecked Sendable {
     static let defaultDoubleTapSeekSeconds = 10
@@ -114,6 +128,7 @@ final class SessionStore: ObservableObject, @unchecked Sendable {
         static let playerMaxCacheEnabled = "lg_player_max_cache_enabled"
         static let playerMaxCacheWifiMb = "lg_player_max_cache_wifi_mb"
         static let playerMaxCacheMobileMb = "lg_player_max_cache_mobile_mb"
+        static let appearanceMode = "lg_appearance_mode"
         static let categorySortOption = "lg_category_sort_option"
         static let categorySortDescending = "lg_category_sort_descending"
         static let recentSearches = "lg_recent_searches"
@@ -349,6 +364,16 @@ final class SessionStore: ObservableObject, @unchecked Sendable {
     var isDiagnosticsEnabled: Bool {
         get { defaults.bool(forKey: Keys.diagnosticsEnabled) }
         set { defaults.set(newValue, forKey: Keys.diagnosticsEnabled) }
+    }
+
+    var appearanceMode: AppAppearanceMode {
+        get {
+            let raw = defaults.string(forKey: Keys.appearanceMode) ?? AppAppearanceMode.dark.rawValue
+            return AppAppearanceMode(rawValue: raw) ?? .dark
+        }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.appearanceMode)
+        }
     }
 
     var videoAspectModeId: String {

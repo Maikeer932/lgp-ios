@@ -341,7 +341,6 @@ struct DetailScreenContent: View {
             }
         }
         .coordinateSpace(name: "detailScrollSpace")
-        .preferredColorScheme(.dark)
     }
 
     private func heroAndHeaderSection(heroHeight: CGFloat, pageWidth: CGFloat) -> some View {

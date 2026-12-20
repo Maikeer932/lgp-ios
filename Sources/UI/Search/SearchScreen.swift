@@ -192,6 +192,5 @@ struct SearchScreen: View {
                 .padding(.bottom, 32)
             }
         }
-        .preferredColorScheme(.dark)
     }
 }
