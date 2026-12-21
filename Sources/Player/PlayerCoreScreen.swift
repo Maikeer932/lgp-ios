@@ -904,7 +904,7 @@ struct PlayerCoreScreen: View {
         LgBottomSheet(
             isPresented: $showMembersSheet,
             title: "一起看成员 (\(watchRoomClient.snapshot.members.count))\(codeSuffix)",
-            fitContent: true,
+            initialDetent: .full,
             maxHeightRatio: 0.76
         ) {
             WatchPartyMembersSheetContent(
@@ -1002,8 +1002,8 @@ struct PlayerCoreScreen: View {
         LgBottomSheet(
             isPresented: $showTrackSheet,
             showHeader: false,
-            fitContent: true,
-            maxHeightRatio: 0.68
+            initialDetent: .full,
+            maxHeightRatio: 0.72
         ) {
             VStack(alignment: .leading, spacing: 0) {
                 if controller.audioTracks.count > 1 {

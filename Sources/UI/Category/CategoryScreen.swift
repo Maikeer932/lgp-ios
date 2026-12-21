@@ -52,7 +52,7 @@ struct CategoryScreen: View {
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 16) {
-                    HStack(spacing: 12) {
+                    HStack(spacing: 8) {
                         LgLiquidGlassIconButton(
                             systemName: "chevron.left",
                             size: 38,
@@ -66,13 +66,15 @@ struct CategoryScreen: View {
                                 .lgTextStyle(LgType.pageTitle)
                                 .foregroundColor(LgColors.label)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                             if let totalCountText, !totalCountText.isEmpty {
                                 Text(totalCountText)
                                     .lgTextStyle(LgType.caption1, tabularNums: true)
                                     .foregroundColor(LgColors.label2)
+                                    .lineLimit(1)
                             }
                         }
-                        Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         if showFavoriteHeart {
                             LgLiquidGlassIconButton(
                                 systemName: isFavorite ? "heart.fill" : "heart",
@@ -84,16 +86,21 @@ struct CategoryScreen: View {
                             )
                         }
                         if showSortAndLayoutControls {
-                            LgTextButton(
-                                title: isLandscape ? "竖版" : "横版",
-                                useMaterial: false,
-                                action: onToggleLandscape
-                            )
-                            LgTextButton(
-                                title: currentSort.label,
-                                useMaterial: false,
-                                action: { showSortMenu = true }
-                            )
+                            HStack(spacing: 8) {
+                                LgTextButton(
+                                    title: isLandscape ? "竖版" : "横版",
+                                    useMaterial: false,
+                                    action: onToggleLandscape
+                                )
+                                .fixedSize(horizontal: true, vertical: false)
+                                LgTextButton(
+                                    title: currentSort.label,
+                                    useMaterial: false,
+                                    action: { showSortMenu = true }
+                                )
+                                .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .layoutPriority(1)
                         }
                     }
 
@@ -168,7 +175,7 @@ struct CategoryScreen: View {
                 }
             }
 
-            LgBottomSheet(isPresented: $showSortMenu, showHeader: false, initialDetent: .half) {
+            LgBottomSheet(isPresented: $showSortMenu, showHeader: false, initialDetent: .full, maxHeightRatio: 0.72) {
                 VStack(spacing: 0) {
                     ForEach(Array(CategorySortOption.allCases.enumerated()), id: \.element.id) { idx, opt in
                         let selected = (opt == currentSort)

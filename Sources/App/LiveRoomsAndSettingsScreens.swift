@@ -764,7 +764,7 @@ struct SettingsPlaceholderScreen: View {
             LgBottomSheet(
                 isPresented: $showDiagnosticsSheet,
                 title: "运行诊断",
-                fitContent: true,
+                initialDetent: .full,
                 maxHeightRatio: 0.78
             ) {
                 VStack(alignment: .leading, spacing: 10) {
