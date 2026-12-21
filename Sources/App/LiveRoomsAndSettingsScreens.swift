@@ -811,7 +811,7 @@ struct SettingsPlaceholderScreen: View {
             LgBottomSheet(
                 isPresented: $showMaxCacheSheet,
                 title: "播放缓存上限",
-                fitContent: true,
+                initialDetent: .full,
                 maxHeightRatio: 0.86
             ) {
                 PlayerMaxCacheSheetContent(
@@ -915,7 +915,16 @@ struct SettingsPlaceholderScreen: View {
         }
         .serverActivityMinuteRefresh(isActive: env.selectedTab == .settings, now: $activityNow)
         .onChange(of: hasAnyModalPresented) { presented in
-            onModalStateChange?(presented)
+            if presented {
+                onModalStateChange?(true)
+            } else {
+                // 等待底部弹窗 0.18s 退场动画完全结束后再恢复层级，避免关闭瞬间底栏穿透覆盖弹窗
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
+                    if !hasAnyModalPresented {
+                        onModalStateChange?(false)
+                    }
+                }
+            }
         }
         .onDisappear {
             onModalStateChange?(false)

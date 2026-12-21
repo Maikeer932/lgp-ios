@@ -494,8 +494,8 @@ final class LocalStreamProxy: @unchecked Sendable {
             var oMap = sessionActiveRelayOffsets[sessionId] ?? [:]
             for (key, relay) in rMap {
                 let oldStart = oMap[key] ?? 0
-                let isDistantMidStream = (oldStart > 4 * 1024 * 1024) && (abs(oldStart - newStart) >= thresholdBytes)
-                if relay.isCurrentlySuspended || isDistantMidStream {
+                let isDistantSeek = (newStart > 4 * 1024 * 1024 || oldStart > 4 * 1024 * 1024) && (abs(oldStart - newStart) >= thresholdBytes)
+                if relay.isCurrentlySuspended || isDistantSeek {
                     toCancel.append(relay)
                     rMap.removeValue(forKey: key)
                     oMap.removeValue(forKey: key)
