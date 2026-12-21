@@ -20,6 +20,8 @@ struct ServerEditSheetContent: View {
 
     var iconPackStore: ServerIconPackStore = .shared
     var urlSession: URLSession = .shared
+    var externalIconUrl: String? = nil
+    var onOpenIconPicker: (() -> Void)? = nil
     var onSwitchToServer: () -> Void = {}
     var onIconUrlChange: (String?) -> Void = { _ in }
     var onSave: (_ remark: String, _ urls: [String], _ lockedIndex: Int?, _ username: String, _ password: String, _ iconUrl: String?) -> Void = { _, _, _, _, _, _ in }
@@ -38,6 +40,7 @@ struct ServerEditSheetContent: View {
         initialIconUrl: String? = nil,
         iconPackStore: ServerIconPackStore = .shared,
         urlSession: URLSession = .shared,
+        onOpenIconPicker: (() -> Void)? = nil,
         onSwitchToServer: @escaping () -> Void = {},
         onIconUrlChange: @escaping (String?) -> Void = { _ in },
         onSave: @escaping (_ remark: String, _ urls: [String], _ lockedIndex: Int?, _ username: String, _ password: String, _ iconUrl: String?) -> Void = { _, _, _, _, _, _ in },
@@ -50,6 +53,8 @@ struct ServerEditSheetContent: View {
         self.errorMessage = errorMessage
         self.iconPackStore = iconPackStore
         self.urlSession = urlSession
+        self.externalIconUrl = initialIconUrl
+        self.onOpenIconPicker = onOpenIconPicker
         self.onSwitchToServer = onSwitchToServer
         self.onIconUrlChange = onIconUrlChange
         self.onSave = onSave
@@ -158,7 +163,13 @@ struct ServerEditSheetContent: View {
                     .background(Color.white.opacity(0.05))
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .contentShape(Rectangle())
-                    .onTapGesture { showIconPicker = true }
+                    .onTapGesture {
+                        if let onOpenIconPicker {
+                            onOpenIconPicker()
+                        } else {
+                            showIconPicker = true
+                        }
+                    }
 
                     // 服务器线路
                     VStack(alignment: .leading, spacing: 8) {
@@ -356,7 +367,7 @@ struct ServerEditSheetContent: View {
                 .padding(.top, 6)
             }
 
-            if showIconPicker {
+            if onOpenIconPicker == nil && showIconPicker {
                 LgBottomSheet(
                     isPresented: $showIconPicker,
                     title: "选择服务器图标",
@@ -374,6 +385,9 @@ struct ServerEditSheetContent: View {
                     )
                 }
             }
+        }
+        .onChange(of: externalIconUrl) { next in
+            iconUrlText = next ?? ""
         }
     }
 }

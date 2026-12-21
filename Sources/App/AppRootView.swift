@@ -3,9 +3,9 @@ import SwiftUI
 
 /// 真实应用根视图（替代 BlankRootView：NavigationStack + 三 tab 保活 + 底部胶囊导航栏 + 服务器切换弹层 + 全局顶部横幅）。
 struct AppRootView: View {
-    @ObservedObject private var serverActivity = ServerActivityStore.shared
     @ObservedObject var env: AppEnvironment
     @ObservedObject private var crashMonitor = LgCrashAndSessionMonitor.shared
+    @State private var settingsModalPresented = false
 
     private var currentPageName: String {
         if env.presentedPlayback != nil { return "player" }
@@ -127,11 +127,14 @@ struct AppRootView: View {
                     .opacity(env.selectedTab == .rooms ? 1 : 0)
                     .allowsHitTesting(env.selectedTab == .rooms)
 
-                SettingsPlaceholderScreen(env: env)
+                SettingsPlaceholderScreen(env: env, onModalStateChange: { presented in
+                    settingsModalPresented = presented
+                })
                     .frame(width: w)
                     .frame(maxHeight: .infinity)
                     .opacity(env.selectedTab == .settings ? 1 : 0)
                     .allowsHitTesting(env.selectedTab == .settings)
+                    .zIndex(settingsModalPresented ? 40 : 0)
 
                 LgBottomBar(
                     items: LgBottomTab.allCases.map(\.barItem),
@@ -146,40 +149,13 @@ struct AppRootView: View {
                     }
                 )
                 .frame(width: w)
+                .zIndex(10)
 
-                // 切换服务器底部弹层（单层 LgBottomSheet 外壳 + ServerSwitchSheetContent）
-                ServerSwitchSheetOverlay(
-                    isPresented: $env.showServerSwitchSheet,
-                    servers: env.sessionStore.servers.map { s in
-                        ServerSheetItemUi(
-                            id: s.id,
-                            name: s.displayName,
-                            subtitle: serverActivity.subtitle(for: s),
-                            avatarLetter: String(s.displayName.prefix(1)).uppercased(),
-                            isGallery: s.isGallery,
-                            isSelected: s.id == env.activeServer?.id,
-                            iconUrl: s.iconUrl
-                        )
-                    },
-                    onSelect: { picked in
-                        env.switchServer(to: picked.id)
-                    },
-                    onManage: {
-                        env.showServerSwitchSheet = false
-                        env.navPath.append(.manageServers)
-                    },
-                    onAddServer: {
-                        env.showServerSwitchSheet = false
-                        env.navPath.append(.addServer)
-                    }
-                )
-                .frame(width: w)
-                .frame(maxHeight: .infinity)
-                .task(id: env.showServerSwitchSheet) {
-                    if env.showServerSwitchSheet {
-                        await serverActivity.refresh(env.sessionStore.servers, client: env.apiClient)
-                    }
-                }
+                // 切换服务器底部弹层：将 ServerActivityStore 观察与列表映射局部化到弹层内部，未显示时不映射全部服务器
+                LiveServerSwitchSheetOverlay(env: env)
+                    .frame(width: w)
+                    .frame(maxHeight: .infinity)
+                    .zIndex(60)
             }
             .frame(width: w)
             .frame(maxHeight: .infinity)
@@ -275,6 +251,63 @@ struct AppRootView: View {
                 env: env,
                 vm: env.personViewModel(personId: personId, name: name)
             )
+        }
+    }
+}
+
+/// 将 ServerActivityStore 的观察与服务器列表映射严格隔离在切服菜单内，未展示时不观察也不映射，避免触发首页整体重绘。
+private struct LiveServerSwitchSheetOverlay: View {
+    @ObservedObject var env: AppEnvironment
+
+    var body: some View {
+        LgBottomSheet(
+            isPresented: $env.showServerSwitchSheet,
+            title: "切换服务器",
+            trailingTitle: "管理",
+            onTrailingTap: {
+                env.showServerSwitchSheet = false
+                env.navPath.append(.manageServers)
+            },
+            fitContent: true,
+            maxHeightRatio: 0.68,
+            topCornerRadius: 28
+        ) {
+            LiveServerSwitchSheetBody(env: env)
+        }
+    }
+}
+
+private struct LiveServerSwitchSheetBody: View {
+    @ObservedObject var env: AppEnvironment
+    @ObservedObject private var serverActivity = ServerActivityStore.shared
+    @State private var activityNow = Date()
+
+    var body: some View {
+        ServerSwitchSheetContent(
+            servers: env.sessionStore.servers.map { s in
+                ServerSheetItemUi(
+                    id: s.id,
+                    name: s.displayName,
+                    subtitle: serverActivity.subtitle(for: s, now: activityNow),
+                    avatarLetter: String(s.displayName.prefix(1)).uppercased(),
+                    isGallery: s.isGallery,
+                    isSelected: s.id == env.activeServer?.id,
+                    iconUrl: s.iconUrl
+                )
+            },
+            onSelect: { picked in
+                env.switchServer(to: picked.id)
+            },
+            onAddServer: {
+                env.showServerSwitchSheet = false
+                env.navPath.append(.addServer)
+            }
+        )
+        .serverActivityMinuteRefresh(isActive: env.showServerSwitchSheet, now: $activityNow)
+        .task(id: env.showServerSwitchSheet) {
+            if env.showServerSwitchSheet {
+                await serverActivity.refresh(env.sessionStore.servers, client: env.apiClient)
+            }
         }
     }
 }

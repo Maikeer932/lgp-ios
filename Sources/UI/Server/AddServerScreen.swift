@@ -209,9 +209,11 @@ struct ServerManageScreen: View {
     var onBack: () -> Void
 
     @State private var editingServer: ServerProfile? = nil
+    @State private var showServerIconPicker: Bool = false
     @State private var deleteTarget: ServerProfile? = nil
     @State private var savingEdit: Bool = false
     @State private var editError: String? = nil
+    @State private var activityNow: Date = Date()
 
     var body: some View {
         ZStack {
@@ -277,10 +279,11 @@ struct ServerManageScreen: View {
                                                             .clipShape(Capsule(style: .continuous))
                                                     }
                                                 }
-                                                Text(serverActivity.subtitle(for: server))
+                                                Text(serverActivity.subtitle(for: server, now: activityNow))
                                                     .lgTextStyle(LgType.footnote, tabularNums: true)
                                                     .foregroundColor(LgColors.label2)
-                                                    .lineLimit(1)
+                                                    .lineLimit(3)
+                                                    .fixedSize(horizontal: false, vertical: true)
                                             }
                                             Spacer()
                                             Image(systemName: "chevron.right")
@@ -320,7 +323,7 @@ struct ServerManageScreen: View {
             LgBottomSheet(
                 isPresented: Binding(
                     get: { editingServer != nil },
-                    set: { if !$0 { editingServer = nil; editError = nil } }
+                    set: { if !$0 { showServerIconPicker = false; editingServer = nil; editError = nil } }
                 ),
                 title: "编辑服务器",
                 initialDetent: .full
@@ -338,7 +341,9 @@ struct ServerManageScreen: View {
                         errorMessage: editError,
                         initialIconUrl: server.iconUrl,
                         urlSession: apiClient?.urlSession ?? .shared,
+                        onOpenIconPicker: { showServerIconPicker = true },
                         onSwitchToServer: {
+                            showServerIconPicker = false
                             editingServer = nil
                             if let onSwitchServer {
                                 onSwitchServer(server.id)
@@ -371,6 +376,27 @@ struct ServerManageScreen: View {
                 }
             }
 
+            // 图标选择子菜单（挂载于根视图，不裁切且关闭时不影响父级编辑菜单）
+            LgBottomSheet(
+                isPresented: $showServerIconPicker,
+                title: "选择服务器图标",
+                initialDetent: .full
+            ) {
+                if let server = editingServer {
+                    ServerIconPickerSheetContent(
+                        currentIconUrl: server.iconUrl ?? "",
+                        urlSession: apiClient?.urlSession ?? .shared,
+                        onSelectIcon: { selected in
+                            var updated = server
+                            updated.iconUrl = selected
+                            sessionStore.upsertServer(updated, setActive: updated.id == sessionStore.activeServer?.id)
+                            editingServer = updated
+                            showServerIconPicker = false
+                        }
+                    )
+                }
+            }
+
             if let target = deleteTarget {
                 LgGlassDialog(
                     isPresented: Binding(
@@ -383,6 +409,7 @@ struct ServerManageScreen: View {
                         sessionStore.removeServer(id: target.id)
                         deleteTarget = nil
                         if editingServer?.id == target.id {
+                            showServerIconPicker = false
                             editingServer = nil
                         }
                         onBanner?("已删除「\(target.displayName)」", .info)
@@ -397,6 +424,7 @@ struct ServerManageScreen: View {
                 }
             }
         }
+        .serverActivityMinuteRefresh(isActive: true, now: $activityNow)
     }
 
     private func saveServerChanges(

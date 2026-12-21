@@ -16,6 +16,9 @@ final class LgImageCache: @unchecked Sendable {
     static let shared = LgImageCache()
 
     private let memoryCache = NSCache<NSString, UIImage>()
+    private let keyCache = NSCache<NSString, NSString>()
+    private let hdKeyCache = NSCache<NSString, NSString>()
+    private static let noHdMarker: NSString = ""
     private let diskDirectory: URL
     private let maxDiskBytes: UInt64 = 100 * 1024 * 1024
     private let ioQueue = DispatchQueue(label: "com.liuguang.player.imagecache.io", qos: .utility)
@@ -33,6 +36,8 @@ final class LgImageCache: @unchecked Sendable {
     init(diskDirectory: URL? = nil, urlSession: URLSession? = nil) {
         self.memoryCache.countLimit = 180
         self.memoryCache.totalCostLimit = 64 * 1024 * 1024
+        self.keyCache.countLimit = 512
+        self.hdKeyCache.countLimit = 512
         self.screenScale = min(max(UIScreen.main.scale, 1.0), 3.0)
 
         let baseDir = diskDirectory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
@@ -104,8 +109,20 @@ final class LgImageCache: @unchecked Sendable {
     }
 
     func cachedImage(for url: URL) -> UIImage? {
-        if let hero = Self.hdPosterURL(for: url),
-           let hd = memoryCache.object(forKey: cacheKey(for: hero) as NSString) { return hd }
+        let raw = url.absoluteString as NSString
+        if let cachedHdKey = hdKeyCache.object(forKey: raw) {
+            if cachedHdKey.length > 0, let hd = memoryCache.object(forKey: cachedHdKey) {
+                return hd
+            }
+        } else if let hero = Self.hdPosterURL(for: url) {
+            let heroKey = cacheKey(for: hero) as NSString
+            hdKeyCache.setObject(heroKey, forKey: raw)
+            if let hd = memoryCache.object(forKey: heroKey) {
+                return hd
+            }
+        } else {
+            hdKeyCache.setObject(Self.noHdMarker, forKey: raw)
+        }
         return memoryCache.object(forKey: cacheKey(for: url) as NSString)
     }
 
@@ -206,6 +223,8 @@ final class LgImageCache: @unchecked Sendable {
 
     func clearAll() {
         memoryCache.removeAllObjects()
+        keyCache.removeAllObjects()
+        hdKeyCache.removeAllObjects()
         ioQueue.async { [diskDirectory] in
             try? FileManager.default.removeItem(at: diskDirectory)
             try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
@@ -233,9 +252,24 @@ final class LgImageCache: @unchecked Sendable {
         return Int(720 * screenScale)
     }
 
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
     func cacheKey(for url: URL) -> String {
+        let raw = url.absoluteString as NSString
+        if let cached = keyCache.object(forKey: raw) {
+            return cached as String
+        }
         let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        var bytes = [UInt8](repeating: 0, count: 64)
+        var i = 0
+        for byte in digest {
+            bytes[i] = Self.hexDigits[Int(byte >> 4)]
+            bytes[i + 1] = Self.hexDigits[Int(byte & 0x0F)]
+            i += 2
+        }
+        let hex = String(decoding: bytes, as: UTF8.self)
+        keyCache.setObject(hex as NSString, forKey: raw)
+        return hex
     }
 
     func cacheKeyPrefix(for url: URL?, length: Int = 8) -> String {

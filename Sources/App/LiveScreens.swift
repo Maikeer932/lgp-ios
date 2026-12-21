@@ -12,96 +12,304 @@ private extension AppEnvironment {
 
 // MARK: - 首页 Live 容器
 
+/// 独立氛围背景状态：轮播翻页只更新此对象，不触发 LiveHomeScreen 或首页列表重绘。
+private final class HomeBackdropModel: ObservableObject {
+    @Published var activeImageURL: URL? = nil
+}
+
+private struct HomeAmbientBackdropLayer: View {
+    @ObservedObject var model: HomeBackdropModel
+
+    var body: some View {
+        LgAmbientBackdrop(preset: .home, imageURL: model.activeImageURL)
+    }
+}
+
+/// 首页行模型增量缓存与 O(1) 条目查找索引（按服务器、用户、线路、图片版本、布局偏好和播放进度失效）。
+private final class HomeProjectionCache: ObservableObject {
+    struct ResumeKey: Equatable {
+        let contextKey: String
+        let items: [ItemSig]
+        struct ItemSig: Equatable {
+            let id: String
+            let name: String
+            let seriesName: String?
+            let year: Int?
+            let pos: Int64
+            let total: Int64
+            let imageSig: String
+        }
+    }
+
+    struct LibrariesKey: Equatable {
+        let contextKey: String
+        let entries: [LibSig]
+        struct LibSig: Equatable {
+            let id: String
+            let name: String
+            let type: String?
+            let imageSig: String
+            let firstItemId: String?
+            let firstItemImageSig: String
+        }
+    }
+
+    struct RowKey: Equatable {
+        let contextKey: String
+        let viewId: String
+        let viewName: String
+        let isLandscape: Bool
+        let items: [PosterSig]
+        struct PosterSig: Equatable {
+            let id: String
+            let name: String
+            let year: Int?
+            let rating: Double?
+            let imageSig: String
+        }
+    }
+
+    struct ShowcaseKey: Equatable {
+        let contextKey: String
+        let isGallery: Bool
+        let items: [ShowSig]
+        struct ShowSig: Equatable {
+            let id: String
+            let name: String
+            let year: Int?
+            let badge: String?
+            let imageSig: String
+        }
+    }
+
+    private(set) var resumeCards: [HomeResumeCardUi] = []
+    private(set) var libraryCards: [HomeLibraryCardUi] = []
+    private(set) var categoryRows: [HomeCategoryRowUi] = []
+    private(set) var showcaseItems: [HomeShowcaseItemUi] = []
+
+    private(set) var itemById: [String: EmbyItem] = [:]
+    private(set) var viewById: [String: EmbyItem] = [:]
+
+    private var lastResumeKey: ResumeKey?
+    private var lastLibrariesKey: LibrariesKey?
+    private var lastRowOrder: [String] = []
+    private var rowKeyByViewId: [String: RowKey] = [:]
+    private var rowModelByViewId: [String: HomeCategoryRowUi] = [:]
+    private var lastShowcaseKey: ShowcaseKey?
+    private var lookupDirty = true
+
+    private static func imageSignature(_ item: EmbyItem) -> String {
+        let primary = item.imageTags?["Primary"] ?? ""
+        let thumb = item.imageTags?["Thumb"] ?? ""
+        let parentThumb = item.parentThumbImageTag ?? ""
+        let backdrop = item.backdropImageTags?.first ?? ""
+        return "\(primary)|\(thumb)|\(parentThumb)|\(backdrop)"
+    }
+
+    func sync(env: AppEnvironment, vm: HomeViewModel) {
+        let server = env.activeServer
+        let isGallery = server?.isGallery ?? true
+        let contextKey = "\(server?.id ?? "")|\(server?.userId ?? "")|\(server?.activeUrl ?? "")|\(env.activeServerVersion)"
+        var changed = false
+
+        // 1. 继续观看增量映射
+        let resumeKey = ResumeKey(
+            contextKey: contextKey,
+            items: vm.resumeItems.map { item in
+                ResumeKey.ItemSig(
+                    id: item.id,
+                    name: item.name,
+                    seriesName: item.seriesName,
+                    year: item.productionYear,
+                    pos: item.userData?.playbackPositionTicks ?? 0,
+                    total: item.runTimeTicks ?? 0,
+                    imageSig: Self.imageSignature(item)
+                )
+            }
+        )
+        if lastResumeKey != resumeKey {
+            lastResumeKey = resumeKey
+            resumeCards = vm.resumeItems.map { item in
+                let ticks = item.userData?.playbackPositionTicks ?? 0
+                let total = max(item.runTimeTicks ?? 0, 1)
+                let fraction = CGFloat(min(max(Double(ticks) / Double(total), 0), 1))
+                let remMin = max(1, Int((max(total - ticks, 0)) / (TimeTicks.ticksPerSecond * 60)))
+                let sub = item.seriesName?.isEmpty == false ? (item.seriesName ?? "") : (item.productionYear.map(String.init) ?? "")
+                return HomeResumeCardUi(
+                    id: item.id,
+                    title: item.name,
+                    subtitle: sub,
+                    remainingLabel: "剩余 \(remMin) 分钟",
+                    progressFraction: fraction,
+                    imageURL: env.apiClient.primaryImageURL(for: item, maxWidth: 720, preferThumb: true)
+                )
+            }
+            changed = true
+        }
+
+        // 2. 媒体库增量映射
+        let librariesKey = LibrariesKey(
+            contextKey: contextKey,
+            entries: vm.views.map { view in
+                let firstItem = vm.rowsByViewId[view.id]?.first
+                return LibrariesKey.LibSig(
+                    id: view.id,
+                    name: view.name,
+                    type: view.collectionType,
+                    imageSig: Self.imageSignature(view),
+                    firstItemId: firstItem?.id,
+                    firstItemImageSig: firstItem.map(Self.imageSignature) ?? ""
+                )
+            }
+        )
+        if lastLibrariesKey != librariesKey {
+            lastLibrariesKey = librariesKey
+            libraryCards = vm.views.map { view in
+                var coverURL = env.apiClient.primaryImageURL(for: view, maxWidth: 360, preferThumb: true)
+                if coverURL == nil, let firstItem = vm.rowsByViewId[view.id]?.first {
+                    coverURL = env.apiClient.primaryImageURL(for: firstItem, maxWidth: 360, preferThumb: true)
+                }
+                return HomeLibraryCardUi(
+                    id: view.id,
+                    name: view.name,
+                    collectionType: view.collectionType ?? "",
+                    imageURL: coverURL,
+                    placeholderColor: LgColors.placeholderTone(forKey: view.id)
+                )
+            }
+            changed = true
+        }
+
+        // 3. 分类行按单行增量计算，未变化的行直接复用原模型
+        let _ = env.sessionStore.categoryPrefsVersion
+        let currentOrder = vm.views.map(\.id)
+        var rowsChanged = (currentOrder != lastRowOrder)
+        let activeViewIds = Set(currentOrder)
+        if rowKeyByViewId.count > activeViewIds.count {
+            rowKeyByViewId = rowKeyByViewId.filter { activeViewIds.contains($0.key) }
+            rowModelByViewId = rowModelByViewId.filter { activeViewIds.contains($0.key) }
+            rowsChanged = true
+        }
+        for view in vm.views {
+            let rawItems = vm.rowsByViewId[view.id] ?? []
+            let isLandscape = env.sessionStore.categoryLandscapeOverride(for: view.id) ?? CardLayoutPolicy.shouldUseLandscape(rawItems)
+            let key = RowKey(
+                contextKey: contextKey,
+                viewId: view.id,
+                viewName: view.name,
+                isLandscape: isLandscape,
+                items: rawItems.map { item in
+                    RowKey.PosterSig(
+                        id: item.id,
+                        name: item.name,
+                        year: item.productionYear,
+                        rating: item.communityRating,
+                        imageSig: Self.imageSignature(item)
+                    )
+                }
+            )
+            if rowKeyByViewId[view.id] != key {
+                rowKeyByViewId[view.id] = key
+                let cards: [HomePosterCardUi] = rawItems.map { item in
+                    let yearStr = item.productionYear.map(String.init) ?? ""
+                    let ratingStr: String? = (item.communityRating ?? 0) > 0 ? String(format: "%.1f", item.communityRating!) : nil
+                    return HomePosterCardUi(
+                        id: item.id,
+                        title: item.name,
+                        year: yearStr,
+                        badge: ratingStr,
+                        imageURL: env.apiClient.primaryImageURL(for: item, maxWidth: isLandscape ? 720 : 360, preferThumb: isLandscape),
+                        placeholderColor: LgColors.placeholderTone(forKey: item.id)
+                    )
+                }
+                rowModelByViewId[view.id] = HomeCategoryRowUi(
+                    viewId: view.id,
+                    viewName: view.name,
+                    items: cards,
+                    isLandscape: isLandscape
+                )
+                rowsChanged = true
+            }
+        }
+        if rowsChanged {
+            lastRowOrder = currentOrder
+            categoryRows = currentOrder.compactMap { rowModelByViewId[$0] }
+            changed = true
+        }
+
+        // 4. 精选展台增量映射（保持 1080/q90 原画规格）
+        let showcaseKey = ShowcaseKey(
+            contextKey: contextKey,
+            isGallery: isGallery,
+            items: vm.showcaseItems.map { item in
+                ShowcaseKey.ShowSig(
+                    id: item.id,
+                    name: item.name,
+                    year: item.productionYear,
+                    badge: vm.showcaseBadges[item.id],
+                    imageSig: Self.imageSignature(item)
+                )
+            }
+        )
+        if lastShowcaseKey != showcaseKey {
+            lastShowcaseKey = showcaseKey
+            let defaultBadge = isGallery ? "女优精选" : "精选推荐"
+            showcaseItems = vm.showcaseItems.compactMap { item in
+                guard let url = env.apiClient.primaryHdImageURL(for: item) else { return nil }
+                return HomeShowcaseItemUi(
+                    id: item.id,
+                    title: item.name,
+                    subtitle: item.productionYear.map(String.init) ?? "",
+                    badge: vm.showcaseBadges[item.id] ?? defaultBadge,
+                    imageURL: url
+                )
+            }
+            changed = true
+        }
+
+        // 5. 仅在数据变化时重建 O(1) 查找索引，滚动与可见预热零扫描
+        if changed || lookupDirty {
+            var nextViews: [String: EmbyItem] = Dictionary(minimumCapacity: vm.views.count)
+            for view in vm.views { nextViews[view.id] = view }
+            viewById = nextViews
+
+            var nextItems: [String: EmbyItem] = [:]
+            for items in vm.rowsByViewId.values {
+                for item in items { nextItems[item.id] = item }
+            }
+            for item in vm.showcaseItems { nextItems[item.id] = item }
+            for item in vm.resumeItems { nextItems[item.id] = item }
+            itemById = nextItems
+            lookupDirty = false
+        }
+    }
+}
+
 struct LiveHomeScreen: View {
     @ObservedObject var env: AppEnvironment
     @ObservedObject var vm: HomeViewModel
-    @State private var currentShowcaseIndex: Int = 0
+    @StateObject private var backdropModel = HomeBackdropModel()
+    @StateObject private var projection = HomeProjectionCache()
 
     var body: some View {
+        let _ = projection.sync(env: env, vm: vm)
         let server = env.activeServer
         let serverName = server?.displayName ?? "流光画廊"
         let serverInitial = String(serverName.prefix(1)).uppercased()
         let isGallery = server?.isGallery ?? true
 
-        let resumeCards: [HomeResumeCardUi] = vm.resumeItems.map { item in
-            let ticks = item.userData?.playbackPositionTicks ?? 0
-            let total = max(item.runTimeTicks ?? 0, 1)
-            let fraction = CGFloat(min(max(Double(ticks) / Double(total), 0), 1))
-            let remMin = max(1, Int((max(total - ticks, 0)) / (TimeTicks.ticksPerSecond * 60)))
-            let sub = item.seriesName?.isEmpty == false ? (item.seriesName ?? "") : (item.productionYear.map(String.init) ?? "")
-            return HomeResumeCardUi(
-                id: item.id,
-                title: item.name,
-                subtitle: sub,
-                remainingLabel: "剩余 \(remMin) 分钟",
-                progressFraction: fraction,
-                imageURL: env.apiClient.primaryImageURL(for: item, maxWidth: 720, preferThumb: true)
-            )
-        }
-
-        let libraryCards: [HomeLibraryCardUi] = vm.views.map { view in
-            var coverURL = env.apiClient.primaryImageURL(for: view, maxWidth: 360, preferThumb: true)
-            if coverURL == nil, let firstItem = vm.rowsByViewId[view.id]?.first {
-                coverURL = env.apiClient.primaryImageURL(for: firstItem, maxWidth: 360, preferThumb: true)
-            }
-            return HomeLibraryCardUi(
-                id: view.id,
-                name: view.name,
-                collectionType: view.collectionType ?? "",
-                imageURL: coverURL,
-                placeholderColor: LgColors.placeholderTone(forKey: view.id)
-            )
-        }
-
-        let _ = env.sessionStore.categoryPrefsVersion
-        let categoryRows: [HomeCategoryRowUi] = vm.views.map { view in
-            let rawItems = vm.rowsByViewId[view.id] ?? []
-            let isLandscape = env.sessionStore.categoryLandscapeOverride(for: view.id) ?? CardLayoutPolicy.shouldUseLandscape(rawItems)
-            let cards: [HomePosterCardUi] = rawItems.map { item in
-                let yearStr = item.productionYear.map(String.init) ?? ""
-                let ratingStr: String? = (item.communityRating ?? 0) > 0 ? String(format: "%.1f", item.communityRating!) : nil
-                return HomePosterCardUi(
-                    id: item.id,
-                    title: item.name,
-                    year: yearStr,
-                    badge: ratingStr,
-                    imageURL: env.apiClient.primaryImageURL(for: item, maxWidth: isLandscape ? 720 : 360, preferThumb: isLandscape),
-                    placeholderColor: LgColors.placeholderTone(forKey: item.id)
-                )
-            }
-            return HomeCategoryRowUi(
-                viewId: view.id,
-                viewName: view.name,
-                items: cards,
-                isLandscape: isLandscape
-            )
-        }
-
-        // M2-B 精选展台：严格使用 HomeViewModel 按安卓规则选出的竖版高清 Primary 图（maxWidth=1080, quality=90）
-        let showcaseItems: [HomeShowcaseItemUi] = vm.showcaseItems.compactMap { item in
-            guard let url = env.apiClient.primaryHdImageURL(for: item) else { return nil }
-            let defaultBadge = isGallery ? "女优精选" : "精选推荐"
-            return HomeShowcaseItemUi(
-                id: item.id,
-                title: item.name,
-                subtitle: item.productionYear.map(String.init) ?? "",
-                badge: vm.showcaseBadges[item.id] ?? defaultBadge,
-                imageURL: url
-            )
-        }
+        let resumeCards = projection.resumeCards
+        let libraryCards = projection.libraryCards
+        let categoryRows = projection.categoryRows
+        let showcaseItems = projection.showcaseItems
 
         let countsText = HomeLibraryCountFormatter.format(
             movieCount: vm.movieCount,
             seriesCount: vm.seriesCount
         )
-        let activeShowcaseURL: URL? = {
-            guard !showcaseItems.isEmpty else { return nil }
-            let idx = min(max(currentShowcaseIndex, 0), showcaseItems.count - 1)
-            return showcaseItems[idx].imageURL
-        }()
 
         ZStack {
-            LgAmbientBackdrop(preset: .home, imageURL: activeShowcaseURL)
+            HomeAmbientBackdropLayer(model: backdropModel)
 
             if vm.isInitialLoading && vm.views.isEmpty && vm.resumeItems.isEmpty {
                 VStack(spacing: 12) {
@@ -135,8 +343,7 @@ struct LiveHomeScreen: View {
                     onShowcaseClick: { entry in
                         if entry.isPerson {
                             env.navPath.append(.person(personId: entry.id, name: entry.title))
-                        } else if let item = vm.showcaseItems.first(where: { $0.id == entry.id })
-                            ?? vm.rowsByViewId.values.flatMap({ $0 }).first(where: { $0.id == entry.id }) {
+                        } else if let item = projection.itemById[entry.id] {
                             env.navigateToItem(item)
                         } else {
                             env.navPath.append(.detail(itemId: entry.id, preview: nil))
@@ -144,8 +351,7 @@ struct LiveHomeScreen: View {
                     },
                     onShowcasePressDown: { entry in
                         guard !entry.isPerson else { return }
-                        if let item = vm.showcaseItems.first(where: { $0.id == entry.id })
-                            ?? vm.rowsByViewId.values.flatMap({ $0 }).first(where: { $0.id == entry.id }) {
+                        if let item = projection.itemById[entry.id] {
                             env.prewarmDetailHero(for: item)
                         }
                     },
@@ -153,7 +359,14 @@ struct LiveHomeScreen: View {
                         vm.evaluateShowcaseImage(id: id, width: w, height: h)
                     },
                     onShowcaseIndexChanged: { idx in
-                        currentShowcaseIndex = idx
+                        if idx >= 0 && idx < projection.showcaseItems.count {
+                            let nextURL = projection.showcaseItems[idx].imageURL
+                            if backdropModel.activeImageURL != nextURL {
+                                backdropModel.activeImageURL = nextURL
+                            }
+                        } else if backdropModel.activeImageURL != nil {
+                            backdropModel.activeImageURL = nil
+                        }
                         if idx >= 0 && idx < vm.showcaseItems.count {
                             env.recordPrewarmedHeroKey(for: vm.showcaseItems[idx])
                         }
@@ -166,14 +379,14 @@ struct LiveHomeScreen: View {
                         env.navPath.append(.category(viewId: lib.id, title: lib.name, listMode: mode, initialLandscape: isLand))
                     },
                     onResumeClick: { card in
-                        if let item = vm.resumeItems.first(where: { $0.id == card.id }) {
+                        if let item = projection.itemById[card.id] {
                             env.navigateToItem(item)
                         } else {
                             env.navPath.append(.detail(itemId: card.id, preview: nil))
                         }
                     },
                     onResumePressDown: { card in
-                        if let item = vm.resumeItems.first(where: { $0.id == card.id }) {
+                        if let item = projection.itemById[card.id] {
                             env.prewarmDetailHero(for: item)
                         }
                     },
@@ -184,24 +397,24 @@ struct LiveHomeScreen: View {
                         }
                     },
                     onCategoryAllClick: { row in
-                        let view = vm.views.first(where: { $0.id == row.viewId })
+                        let view = projection.viewById[row.viewId]
                         let mode = CategoryListMode.fromCollectionType(view?.collectionType)
                         env.navPath.append(.category(viewId: row.viewId, title: row.viewName, listMode: mode, initialLandscape: row.isLandscape))
                     },
                     onCategoryRowAppear: { viewId in
-                        if let view = vm.views.first(where: { $0.id == viewId }) {
+                        if let view = projection.viewById[viewId] {
                             Task { await vm.loadCategoryRowIfNeeded(view: view) }
                         }
                     },
                     onPosterClick: { card in
-                        if let item = vm.rowsByViewId.values.flatMap({ $0 }).first(where: { $0.id == card.id }) {
+                        if let item = projection.itemById[card.id] {
                             env.navigateToItem(item)
                         } else {
                             env.navPath.append(.detail(itemId: card.id, preview: nil))
                         }
                     },
                     onPosterPressDown: { card in
-                        if let item = vm.rowsByViewId.values.flatMap({ $0 }).first(where: { $0.id == card.id }) {
+                        if let item = projection.itemById[card.id] {
                             env.prewarmDetailHero(for: item)
                         }
                     }
@@ -212,8 +425,7 @@ struct LiveHomeScreen: View {
             await vm.ensureLoaded()
         }
         .environment(\.visibleHeroWarmup, { id in
-            if let item = vm.resumeItems.first(where: { $0.id == id })
-                ?? vm.rowsByViewId.values.lazy.compactMap({ row in row.first { $0.id == id } }).first {
+            if let item = projection.itemById[id] {
                 await env.prewarmVisibleHero(for: item)
             }
         })

@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-private enum DesktopIcon {
+enum DesktopIcon {
     static let names = [
         "默认",
         "曜石橙", "极光蓝", "朱砂", "松石绿", "日光黄", "暮紫", "海盐", "珊瑚", "铂银", "冰川青",
@@ -21,74 +21,55 @@ private enum DesktopIcon {
 }
 
 struct AppIconSettingsSection: View {
-    @State private var active = 0
-    @State private var presented = false
+    var activeIndex: Int? = nil
+    var onOpenPicker: () -> Void = {}
+    @State private var fallbackActive = 0
     @Environment(\.scenePhase) private var phase
+
+    private var displayedIndex: Int {
+        let raw = activeIndex ?? fallbackActive
+        return DesktopIcon.names.indices.contains(raw) ? raw : 0
+    }
 
     var body: some View {
         LgGroupedRow(
             title: "应用图标",
             leadingSystemImage: "app.dashed",
             leadingIconTint: .indigo,
-            trailing: .chevron(value: DesktopIcon.names[active]),
-            onClick: { presented = true }
+            trailing: .chevron(value: DesktopIcon.names[displayedIndex]),
+            onClick: onOpenPicker
         )
         .accessibilityIdentifier("settings_app_icon")
-        .onAppear { active = DesktopIcon.current }
-        .onChange(of: phase) { if $0 == .active { active = DesktopIcon.current } }
-        .sheet(isPresented: $presented) {
-            DesktopIconPicker(active: $active)
-        }
+        .onAppear { fallbackActive = DesktopIcon.current }
+        .onChange(of: phase) { if $0 == .active { fallbackActive = DesktopIcon.current } }
     }
 }
 
-private struct DesktopIconPicker: View {
+struct DesktopIconPickerSheetContent: View {
     @Binding var active: Int
-    @Environment(\.dismiss) private var dismiss
-    @State private var applying = false
-    @State private var failure: String?
+    @Binding var applying: Bool
+    let onApply: (Int) -> Void
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    group("经典", [0, 41])
-                    group("精选配色", Array(1...10))
-                    group("流光渐变", Array(11...20))
-                    group("纯色", Array(21...30))
-                    group("双色", Array(31...40))
-                }
-                .padding(20)
-            }
-            .background(LgAmbientBackdrop(preset: .settings))
-            .navigationTitle("应用图标")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("恢复默认") { apply(0) }.disabled(active == 0 || applying)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }.disabled(applying)
-                }
-            }
+        VStack(alignment: .leading, spacing: 22) {
+            group("经典", [0, 41])
+            group("精选配色", Array(1...10))
+            group("流光渐变", Array(11...20))
+            group("纯色", Array(21...30))
+            group("双色", Array(31...40))
         }
-        .interactiveDismissDisabled(true)
-        .alert("无法更换图标", isPresented: Binding(
-            get: { failure != nil },
-            set: { if !$0 { failure = nil } }
-        )) {
-            Button("好", role: .cancel) {}
-        } message: {
-            Text(failure ?? "")
-        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 8)
     }
 
     private func group(_ title: String, _ icons: [Int]) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(title).font(.headline).foregroundColor(LgColors.label)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 12)], spacing: 18) {
+            Text(title)
+                .lgTextStyle(LgType.headline)
+                .foregroundColor(LgColors.label)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 12)], spacing: 16) {
                 ForEach(icons, id: \.self) { index in
-                    Button { apply(index) } label: {
+                    Button { onApply(index) } label: {
                         tile(index)
                     }
                     .buttonStyle(.plain)
@@ -122,22 +103,6 @@ private struct DesktopIconPicker: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
                 .foregroundColor(chosen ? LgColors.tint : LgColors.label)
-        }
-    }
-
-    @MainActor private func apply(_ index: Int) {
-        guard !applying, active != index else { return }
-        guard UIApplication.shared.supportsAlternateIcons else {
-            failure = "当前设备或安装包不支持切换应用图标。"
-            return
-        }
-        applying = true
-        UIApplication.shared.setAlternateIconName(DesktopIcon.key(index)) { error in
-            DispatchQueue.main.async {
-                active = DesktopIcon.current
-                applying = false
-                failure = error?.localizedDescription
-            }
         }
     }
 }

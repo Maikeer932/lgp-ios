@@ -291,11 +291,13 @@ struct SettingsScreenContent: View {
     var serverSummary = ""
     var serverIcon: String? = nil
     var isGallery = false
+    var appIconIndex: Int? = nil
     var showSpeed: Binding<Bool> = .constant(true)
-    @State private var confirmClear = false
     var onSwitchServer: () -> Void = {}
     var onManageServers: () -> Void = {}
     var onOpenRoutes: () -> Void = {}
+    var onClickAppIcon: () -> Void = {}
+    var onClickCache: () -> Void = {}
     var onClickDecodeMode: () -> Void = {}
     var onClickSubtitlePref: () -> Void = {}
     var onClickLongPressSpeed: () -> Void = {}
@@ -334,11 +336,12 @@ struct SettingsScreenContent: View {
                                         size: 44, fontSize: 17)
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(serverName).lgTextStyle(LgType.headline).lineLimit(1)
-                                        Text(serverSummary).lgTextStyle(LgType.footnote)
-                                            .foregroundColor(LgColors.label2).lineLimit(2)
+                                        Text(serverSummary).lgTextStyle(LgType.footnote, tabularNums: true)
+                                            .foregroundColor(LgColors.label2)
+                                            .lineLimit(3)
+                                            .fixedSize(horizontal: false, vertical: true)
                                     }
-                                    Spacer(minLength: 0)
-                                    Image(systemName: "arrow.left.arrow.right").foregroundColor(LgColors.tint)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                                 .padding(16).frame(maxWidth: .infinity, alignment: .leading)
                                 .lgGlassSurface(shape: RoundedRectangle(cornerRadius: 24, style: .continuous),
@@ -346,6 +349,7 @@ struct SettingsScreenContent: View {
                                                 useMaterial: false)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("切换服务器")
                             .accessibilityHint("切换服务器")
 
                             LgGroupedSection(header: "服务器与网络") {
@@ -440,16 +444,10 @@ struct SettingsScreenContent: View {
                             }
 
                             LgGroupedSection(header: "外观与存储") {
-                                AppIconSettingsSection()
+                                AppIconSettingsSection(activeIndex: appIconIndex, onOpenPicker: onClickAppIcon)
                                 LgGroupedRow(title: "缓存管理", leadingSystemImage: "internaldrive",
                                              leadingIconTint: .gray, trailing: .chevron(value: nil),
-                                             showDivider: false, onClick: { confirmClear = true })
-                            }
-                            .confirmationDialog("缓存管理", isPresented: $confirmClear, titleVisibility: .visible) {
-                                Button("清空全部缓存", role: .destructive, action: onClearDiskCache)
-                                Button("取消", role: .cancel) {}
-                            } message: {
-                                Text(String(format: "图片缓存 %.1f MB。清空将同时清除播放缓存。", diskCacheMB))
+                                             showDivider: false, onClick: onClickCache)
                             }
 
                             LgGroupedSection(header: "支持与关于") {
@@ -490,8 +488,12 @@ struct SettingsScreenContent: View {
 
 struct SettingsPlaceholderScreen: View {
     @ObservedObject var env: AppEnvironment
+    var onModalStateChange: ((Bool) -> Void)? = nil
 
-    init(env: AppEnvironment) { self.env = env }
+    init(env: AppEnvironment, onModalStateChange: ((Bool) -> Void)? = nil) {
+        self.env = env
+        self.onModalStateChange = onModalStateChange
+    }
 
     @State private var snapshot: RequestCounterSnapshot = RequestCounterSnapshot(
         apiCounts: [:], imageNetworkCount: 0, otherTopPaths: [], playbackInfoByReason: [:]
@@ -499,6 +501,7 @@ struct SettingsPlaceholderScreen: View {
     @State private var worstPerMinute: (path: String, count: Int) = ("", 0)
     @AppStorage("lg_show_playback_speed") private var showPlaybackSpeed = true
     @ObservedObject private var activity = ServerActivityStore.shared
+    @State private var activityNow: Date = Date()
     @State private var routeServer: ServerProfile?
     @State private var showDecodeSheet: Bool = false
     @State private var showSubtitleSheet: Bool = false
@@ -506,6 +509,17 @@ struct SettingsPlaceholderScreen: View {
     @State private var showDoubleTapSheet: Bool = false
     @State private var showMaxCacheSheet: Bool = false
     @State private var showDiagnosticsSheet: Bool = false
+    @State private var showCacheSheet: Bool = false
+    @State private var showAppIconSheet: Bool = false
+    @State private var activeAppIcon: Int = 0
+    @State private var applyingAppIcon: Bool = false
+    @State private var appIconFailure: String? = nil
+
+    private var hasAnyModalPresented: Bool {
+        routeServer != nil || showDecodeSheet || showSubtitleSheet || showSpeedSheet
+            || showDoubleTapSheet || showMaxCacheSheet || showDiagnosticsSheet
+            || showCacheSheet || showAppIconSheet
+    }
 
     @State private var decodeMode: DecodeModeOption = .hardware
     @State private var subtitlePref: SubtitlePreference = .chinese
@@ -573,9 +587,10 @@ struct SettingsPlaceholderScreen: View {
                 versionName: env.sessionStore.appVersion,
                 scrollToTopToken: env.scrollToTopToken[.settings, default: 0],
                 serverCount: env.sessionStore.servers.count,
-                serverSummary: active.map { activity.subtitle(for: $0) } ?? "添加服务器",
+                serverSummary: active.map { activity.subtitle(for: $0, now: activityNow) } ?? "添加服务器",
                 serverIcon: active?.iconUrl,
                 isGallery: active?.isGallery == true,
+                appIconIndex: activeAppIcon,
                 showSpeed: $showPlaybackSpeed,
                 onSwitchServer: { env.showServerSwitchSheet = true },
                 onManageServers: { env.navPath.append(.manageServers) },
@@ -585,6 +600,13 @@ struct SettingsPlaceholderScreen: View {
                         return
                     }
                     routeServer = active
+                },
+                onClickAppIcon: {
+                    activeAppIcon = DesktopIcon.current
+                    showAppIconSheet = true
+                },
+                onClickCache: {
+                    showCacheSheet = true
                 },
                 onClickDecodeMode: {
                     reloadPlaybackPrefs()
@@ -633,12 +655,13 @@ struct SettingsPlaceholderScreen: View {
                 fitContent: true,
                 maxHeightRatio: 0.68
             ) {
-                VStack(spacing: 0) {
+                LgGroupedSection {
                     ForEach(Array(DecodeModeOption.allCases.enumerated()), id: \.element.rawValue) { idx, mode in
                         let selected = mode == decodeMode
                         LgGroupedRow(
                             title: mode.label,
-                            trailing: selected ? .value(text: "当前", color: LgColors.tint) : .none,
+                            leadingSystemImage: selected ? "checkmark.circle.fill" : "circle",
+                            leadingIconTint: selected ? LgColors.tint : LgColors.label3,
                             showDivider: idx < DecodeModeOption.allCases.count - 1,
                             onClick: {
                                 decodeMode = mode
@@ -648,6 +671,8 @@ struct SettingsPlaceholderScreen: View {
                         )
                     }
                 }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 8)
             }
 
             LgBottomSheet(
@@ -656,12 +681,13 @@ struct SettingsPlaceholderScreen: View {
                 fitContent: true,
                 maxHeightRatio: 0.68
             ) {
-                VStack(spacing: 0) {
+                LgGroupedSection {
                     ForEach(Array(SubtitlePreference.allCases.enumerated()), id: \.element.rawValue) { idx, pref in
                         let selected = pref == subtitlePref
                         LgGroupedRow(
                             title: pref.label,
-                            trailing: selected ? .value(text: "当前", color: LgColors.tint) : .none,
+                            leadingSystemImage: selected ? "checkmark.circle.fill" : "circle",
+                            leadingIconTint: selected ? LgColors.tint : LgColors.label3,
                             showDivider: idx < SubtitlePreference.allCases.count - 1,
                             onClick: {
                                 subtitlePref = pref
@@ -671,6 +697,8 @@ struct SettingsPlaceholderScreen: View {
                         )
                     }
                 }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 8)
             }
 
             LgBottomSheet(
@@ -679,12 +707,13 @@ struct SettingsPlaceholderScreen: View {
                 fitContent: true,
                 maxHeightRatio: 0.68
             ) {
-                VStack(spacing: 0) {
+                LgGroupedSection {
                     ForEach(Array(SessionStore.allowedLongPressSpeeds.enumerated()), id: \.element) { idx, spd in
                         let selected = abs(spd - longPressSpeed) < 0.01
                         LgGroupedRow(
                             title: MpvPipPolicy.formatSpeedValue(spd),
-                            trailing: selected ? .value(text: "当前", color: LgColors.tint) : .none,
+                            leadingSystemImage: selected ? "checkmark.circle.fill" : "circle",
+                            leadingIconTint: selected ? LgColors.tint : LgColors.label3,
                             showDivider: idx < SessionStore.allowedLongPressSpeeds.count - 1,
                             onClick: {
                                 longPressSpeed = spd
@@ -694,6 +723,8 @@ struct SettingsPlaceholderScreen: View {
                         )
                     }
                 }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 8)
             }
 
             LgBottomSheet(
@@ -702,12 +733,13 @@ struct SettingsPlaceholderScreen: View {
                 fitContent: true,
                 maxHeightRatio: 0.68
             ) {
-                VStack(spacing: 0) {
+                LgGroupedSection {
                     ForEach(Array(SessionStore.allowedDoubleTapSeekSeconds.enumerated()), id: \.element) { idx, sec in
                         let selected = sec == doubleTapSeekSec
                         LgGroupedRow(
                             title: "\(sec) 秒",
-                            trailing: selected ? .value(text: "当前", color: LgColors.tint) : .none,
+                            leadingSystemImage: selected ? "checkmark.circle.fill" : "circle",
+                            leadingIconTint: selected ? LgColors.tint : LgColors.label3,
                             showDivider: idx < SessionStore.allowedDoubleTapSeekSeconds.count - 1,
                             onClick: {
                                 doubleTapSeekSec = sec
@@ -717,13 +749,15 @@ struct SettingsPlaceholderScreen: View {
                         )
                     }
                 }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 8)
             }
 
             LgBottomSheet(
                 isPresented: $showDiagnosticsSheet,
                 title: "运行诊断",
                 fitContent: true,
-                maxHeightRatio: 0.68
+                maxHeightRatio: 0.78
             ) {
                 VStack(alignment: .leading, spacing: 10) {
                     LgGroupedSection(header: "播放页") {
@@ -762,8 +796,8 @@ struct SettingsPlaceholderScreen: View {
                         )
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 4)
+                .padding(.horizontal, 18)
+                .padding(.bottom, 8)
             }
 
             LgBottomSheet(
@@ -790,19 +824,105 @@ struct SettingsPlaceholderScreen: View {
                     }
                 )
             }
-        }
-        .sheet(item: $routeServer) { server in
-            PlaybackRouteSheet(server: server, apiClient: env.apiClient) { index, measured in
-                guard let current = env.activeServer, current.id == server.id,
-                      current.urls == server.urls, current.userId == server.userId,
-                      let selected = SettingsRoutePolicy.select(index, profile: current, measured: measured) else {
-                    env.bannerState.show("服务器已变更，请重新选择线路", tone: .warning)
-                    return
+
+            LgBottomSheet(
+                isPresented: $showCacheSheet,
+                title: "缓存管理",
+                fitContent: true,
+                maxHeightRatio: 0.56
+            ) {
+                let cacheMB = Double(LgImageCache.shared.currentDiskUsageBytes()) / (1024 * 1024)
+                VStack(alignment: .leading, spacing: 14) {
+                    LgGroupedSection(
+                        footer: String(format: "当前图片缓存 %.1f MB。清空将同时清除播放缓存，点空白仅关闭不执行清空。", cacheMB)
+                    ) {
+                        LgGroupedRow(
+                            title: "清空全部缓存",
+                            leadingSystemImage: "trash",
+                            leadingIconTint: LgColors.danger,
+                            titleColor: LgColors.danger,
+                            showDivider: true,
+                            onClick: {
+                                showCacheSheet = false
+                                LgImageCache.shared.clearAll()
+                                ShortTermRangeCache.shared.clearAll()
+                                PlaybackPrewarmer.shared.redirectCache.clearAll()
+                                env.bannerState.show("已清空全部缓存", tone: .success)
+                            }
+                        )
+                        LgGroupedRow(
+                            title: "取消",
+                            leadingSystemImage: "xmark.circle",
+                            leadingIconTint: LgColors.label2,
+                            showDivider: false,
+                            onClick: { showCacheSheet = false }
+                        )
+                    }
                 }
-                env.sessionStore.updateServer(id: current.id) { _ in selected }
-                env.activeServerVersion += 1
-                env.bannerState.show(index == -1 ? "已开启自动选线" : "已切换播放线路", tone: .success)
+                .padding(.horizontal, 18)
+                .padding(.bottom, 8)
             }
+
+            LgBottomSheet(
+                isPresented: $showAppIconSheet,
+                title: "应用图标",
+                trailingTitle: "恢复默认",
+                trailingDisabled: activeAppIcon == 0 || applyingAppIcon,
+                onTrailingTap: { applyDesktopIcon(0) },
+                initialDetent: .full,
+                maxHeightRatio: 0.86
+            ) {
+                DesktopIconPickerSheetContent(
+                    active: $activeAppIcon,
+                    applying: $applyingAppIcon,
+                    onApply: { idx in applyDesktopIcon(idx) }
+                )
+            }
+
+            LgBottomSheet(
+                isPresented: Binding(
+                    get: { routeServer != nil },
+                    set: { if !$0 { routeServer = nil } }
+                ),
+                title: "播放线路",
+                fitContent: true,
+                maxHeightRatio: 0.72
+            ) {
+                if let server = routeServer {
+                    PlaybackRouteSheetContent(
+                        server: server,
+                        apiClient: env.apiClient,
+                        apply: { index, measured in
+                            guard routeServer?.id == server.id,
+                                  let current = env.activeServer, current.id == server.id,
+                                  current.urls == server.urls, current.userId == server.userId,
+                                  let selected = SettingsRoutePolicy.select(index, profile: current, measured: measured) else {
+                                env.bannerState.show("服务器已变更，请重新选择线路", tone: .warning)
+                                return
+                            }
+                            env.sessionStore.updateServer(id: current.id) { _ in selected }
+                            env.activeServerVersion += 1
+                            env.bannerState.show(index == -1 ? "已开启自动选线" : "已切换播放线路", tone: .success)
+                        },
+                        onDismiss: { routeServer = nil }
+                    )
+                }
+            }
+        }
+        .serverActivityMinuteRefresh(isActive: env.selectedTab == .settings, now: $activityNow)
+        .onChange(of: hasAnyModalPresented) { presented in
+            onModalStateChange?(presented)
+        }
+        .onDisappear {
+            onModalStateChange?(false)
+        }
+        .alert("无法更换图标", isPresented: Binding(
+            get: { appIconFailure != nil },
+            set: { if !$0 { appIconFailure = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(appIconFailure ?? "")
         }
         .task(id: env.selectedTab == .settings ? env.activeServer?.id : nil) {
             if env.selectedTab == .settings, let server = env.activeServer {
@@ -812,11 +932,30 @@ struct SettingsPlaceholderScreen: View {
         .onAppear {
             reloadDiagnostics()
             reloadPlaybackPrefs()
+            activeAppIcon = DesktopIcon.current
         }
         .onChange(of: env.selectedTab) { tab in
             if tab == .settings {
                 reloadDiagnostics()
                 reloadPlaybackPrefs()
+                activeAppIcon = DesktopIcon.current
+            }
+        }
+    }
+
+    @MainActor
+    private func applyDesktopIcon(_ index: Int) {
+        guard !applyingAppIcon, activeAppIcon != index else { return }
+        guard UIApplication.shared.supportsAlternateIcons else {
+            appIconFailure = "当前设备或安装包不支持切换应用图标。"
+            return
+        }
+        applyingAppIcon = true
+        UIApplication.shared.setAlternateIconName(DesktopIcon.key(index)) { error in
+            DispatchQueue.main.async {
+                activeAppIcon = DesktopIcon.current
+                applyingAppIcon = false
+                appIconFailure = error?.localizedDescription
             }
         }
     }

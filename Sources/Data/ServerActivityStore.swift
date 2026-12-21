@@ -1,9 +1,18 @@
 import Foundation
 import Combine
+import SwiftUI
 
 /// 统计只随当前账号显示，不随线路变化。不把认证信息写入统计缓存。
 final class ServerActivityStore: ObservableObject {
     static let shared = ServerActivityStore()
+    private static let decimalFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.numberStyle = .decimal
+        formatter.groupingSeparator = ","
+        return formatter
+    }()
+
     private let defaults: UserDefaults
     private var refreshed = [String: Date]()
     private var loading = Set<String>()
@@ -13,23 +22,48 @@ final class ServerActivityStore: ObservableObject {
         "activity.v1.\(server.id.utf8.count).\(server.id).\(server.userId)"
     }
 
-    func subtitle(for server: ServerProfile) -> String {
+    static func formatCount(_ value: Int) -> String {
+        decimalFormatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
+    static func format(
+        watchedAt: Date?,
+        movieCount: Int?,
+        seriesCount: Int?,
+        now: Date = Date()
+    ) -> String {
+        let time: String
+        if let date = watchedAt {
+            let elapsed = max(0, Int(now.timeIntervalSince(date)))
+            if elapsed < 60 {
+                time = "刚刚"
+            } else if elapsed < 3_600 {
+                time = "\(elapsed / 60)分钟前"
+            } else if elapsed < 86_400 {
+                time = "\(elapsed / 3_600)小时前"
+            } else {
+                time = "\(elapsed / 86_400)天前"
+            }
+        } else {
+            time = "暂无观看记录"
+        }
+
+        let count: String
+        if let movieCount, let seriesCount, movieCount >= 0, seriesCount >= 0 {
+            count = "电影 \(formatCount(movieCount)) 部 · 剧集 \(formatCount(seriesCount)) 部"
+        } else {
+            count = "影片数待同步"
+        }
+        return "\(time) · \(count)"
+    }
+
+    func subtitle(for server: ServerProfile, now: Date = Date()) -> String {
         guard server.hasValidSession else { return "未登录" }
         let k = key(server)
-        var time = "暂无观看记录"
-        if let date = defaults.object(forKey: k + ".watched") as? Date {
-            let f = DateFormatter()
-            f.locale = Locale(identifier: "zh_CN")
-            let calendar = Calendar.current
-            if calendar.isDateInToday(date) { f.dateFormat = "今天 HH:mm" }
-            else if calendar.isDateInYesterday(date) { f.dateFormat = "昨天 HH:mm" }
-            else { f.dateFormat = calendar.isDate(date, equalTo: Date(), toGranularity: .year) ? "M月d日" : "yyyy年M月d日" }
-            time = "上次观看 " + f.string(from: date)
-        }
-        let count = (defaults.object(forKey: k + ".count") as? NSNumber).map {
-            NumberFormatter.localizedString(from: $0, number: .decimal) + " 部影片"
-        } ?? "影片数待同步"
-        return time + " · " + count
+        let watched = defaults.object(forKey: k + ".watched") as? Date
+        let movies = (defaults.object(forKey: k + ".movies") as? NSNumber)?.intValue
+        let series = (defaults.object(forKey: k + ".series") as? NSNumber)?.intValue
+        return Self.format(watchedAt: watched, movieCount: movies, seriesCount: series, now: now)
     }
 
     @MainActor func watched(_ server: ServerProfile, at date: Date = Date()) {
@@ -40,12 +74,14 @@ final class ServerActivityStore: ObservableObject {
     }
 
     @MainActor func record(_ counts: LibraryItemCounts, for server: ServerProfile) {
-        let (n, overflow) = counts.movieCount.addingReportingOverflow(counts.seriesCount)
-        guard !overflow, server.hasValidSession, counts.movieCount >= 0, counts.seriesCount >= 0 else { return }
-        let k = key(server) + ".count"
-        guard (defaults.object(forKey: k) as? NSNumber)?.intValue != n else { return }
+        guard server.hasValidSession, counts.movieCount >= 0, counts.seriesCount >= 0 else { return }
+        let k = key(server)
+        let oldMovies = (defaults.object(forKey: k + ".movies") as? NSNumber)?.intValue
+        let oldSeries = (defaults.object(forKey: k + ".series") as? NSNumber)?.intValue
+        guard oldMovies != counts.movieCount || oldSeries != counts.seriesCount else { return }
         objectWillChange.send()
-        defaults.set(n, forKey: k)
+        defaults.set(counts.movieCount, forKey: k + ".movies")
+        defaults.set(counts.seriesCount, forKey: k + ".series")
     }
 
     @MainActor func refresh(_ servers: [ServerProfile], client: EmbyApiClient) async {
@@ -63,7 +99,7 @@ final class ServerActivityStore: ObservableObject {
             ], client: client)
             let (c, h) = await (counts, history)
             guard !Task.isCancelled else { return }
-            if let c, let movies = c.MovieCount, let series = c.SeriesCount {
+            if let c, let movies = c.MovieCount, let series = c.SeriesCount, movies >= 0, series >= 0 {
                 record(LibraryItemCounts(movieCount: movies, seriesCount: series), for: server)
             }
             if let value = h?.Items?.first?.UserData?.LastPlayedDate {
@@ -107,5 +143,44 @@ final class ServerActivityStore: ObservableObject {
         guard let (data, response) = try? await client.urlSession.data(for: req, delegate: NoRedirect()),
               (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return try? JSONDecoder().decode(ResultData.self, from: data)
+    }
+}
+
+/// 限制在相关可见视图内的分钟级相对时间刷新（页面出现、回前台立即刷新，可见期间每分钟更新，不触发网络请求）。
+private struct ServerActivityMinuteTicker: ViewModifier {
+    let isActive: Bool
+    @Binding var now: Date
+    @Environment(\.scenePhase) private var scenePhase
+
+    func body(content: Content) -> some View {
+        let running = isActive && scenePhase == .active
+        content
+            .onAppear {
+                if isActive { now = Date() }
+            }
+            .onChange(of: isActive) { active in
+                if active { now = Date() }
+            }
+            .onChange(of: scenePhase) { phase in
+                if isActive && phase == .active { now = Date() }
+            }
+            .task(id: running) {
+                guard running else { return }
+                now = Date()
+                while !Task.isCancelled {
+                    let current = Date()
+                    let remainder = current.timeIntervalSince1970.truncatingRemainder(dividingBy: 60)
+                    let sleepSeconds = max(1, 60 - remainder)
+                    try? await Task.sleep(nanoseconds: UInt64(sleepSeconds * 1_000_000_000))
+                    guard !Task.isCancelled else { break }
+                    now = Date()
+                }
+            }
+    }
+}
+
+extension View {
+    func serverActivityMinuteRefresh(isActive: Bool = true, now: Binding<Date>) -> some View {
+        modifier(ServerActivityMinuteTicker(isActive: isActive, now: now))
     }
 }

@@ -72,6 +72,10 @@ struct LgCachedImage: View {
                 loadedURL = nil
                 return
             }
+            if loadedURL == url, let existing = loadedImage {
+                onLoaded?(existing)
+                return
+            }
             if let cached = LgImageCache.shared.cachedImage(for: url) {
                 loadedImage = cached
                 loadedURL = url

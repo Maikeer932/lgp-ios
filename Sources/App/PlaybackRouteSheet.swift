@@ -39,16 +39,18 @@ enum SettingsRoutePolicy {
     }
 }
 
-struct PlaybackRouteSheet: View {
+struct PlaybackRouteSheetContent: View {
     let server: ServerProfile
     let apiClient: EmbyApiClient
     let apply: (Int, ServerProfile?) -> Void
-    @Environment(\.dismiss) private var dismiss
+    let onDismiss: () -> Void
     @State private var measured: ServerProfile?
     @State private var wantsAutomatic = false
     @State private var error: String?
+    @State private var finished = false
 
     private func select(_ index: Int) {
+        guard !finished else { return }
         if index == -1 {
             guard let measured else { wantsAutomatic = true; return }
             guard !measured.lastMeasuredLatencyMs.isEmpty else {
@@ -57,8 +59,9 @@ struct PlaybackRouteSheet: View {
             }
         }
         wantsAutomatic = false
+        finished = true
         apply(index, measured)
-        dismiss()
+        onDismiss()
     }
 
     private func latency(_ route: SettingsRouteRowUi) -> String {
@@ -71,48 +74,58 @@ struct PlaybackRouteSheet: View {
 
     var body: some View {
         let rows = SettingsRoutePolicy.choices(server)
-        VStack(spacing: 18) {
-            ZStack {
-                Text("播放线路").lgTextStyle(LgType.headline)
-                HStack {
-                    Button { wantsAutomatic = false; dismiss() } label: {
-                        Image(systemName: "xmark").frame(width: 40, height: 40)
-                            .background(.thinMaterial, in: Circle())
-                    }.accessibilityLabel("关闭")
-                    Spacer()
-                }
-            }
-            ScrollView {
-                LgGroupedSection(header: server.displayName, footer: error ?? (server.isGallery
-                    ? "仅对当前服务器生效。流光白线仅对已获授权的账号开放。"
-                    : "仅对当前服务器生效。手动选择后将固定使用该线路。")) {
-                    ForEach(rows) { route in
-                        LgGroupedRow(
-                            title: route.title,
-                            subtitle: server.isGallery || route.id < 0 ? nil : URL(string: route.url)?.host,
-                            leadingSystemImage: route.isSelected ? "checkmark.circle.fill" : "circle",
-                            leadingIconTint: route.isSelected ? LgColors.tint : LgColors.label3,
-                            trailing: .value(text: latency(route), color: LgColors.label2),
-                            showDivider: route.id != rows.last?.id,
-                            onClick: { select(route.id) }
-                        )
-                    }
+        VStack(alignment: .leading, spacing: 14) {
+            LgGroupedSection(header: server.displayName, footer: error ?? (server.isGallery
+                ? "仅对当前服务器生效。流光白线仅对已获授权的账号开放。"
+                : "仅对当前服务器生效。手动选择后将固定使用该线路。")) {
+                ForEach(rows) { route in
+                    LgGroupedRow(
+                        title: route.title,
+                        subtitle: server.isGallery || route.id < 0 ? nil : URL(string: route.url)?.host,
+                        leadingSystemImage: route.isSelected ? "checkmark.circle.fill" : "circle",
+                        leadingIconTint: route.isSelected ? LgColors.tint : LgColors.label3,
+                        trailing: .value(text: latency(route), color: LgColors.label2),
+                        showDivider: route.id != rows.last?.id,
+                        onClick: { select(route.id) }
+                    )
                 }
             }
         }
-        .padding(18)
+        .padding(.horizontal, 18)
+        .padding(.bottom, 8)
         .foregroundStyle(LgColors.label)
-        .presentationDetents([.fraction(0.52), .large])
-        .interactiveDismissDisabled()
-        .task {
+        .onDisappear {
+            finished = true
+            wantsAutomatic = false
+        }
+        .task(id: server.id) {
             var profile = server
             profile.lockedUrlIndex = nil
             let result = await ServerRouteSelector.probeAndSelectFastest(profile) { [apiClient] base in
                 await apiClient.probeRouteLatencyMs(baseUrl: base)
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !finished else { return }
             measured = result
-            if wantsAutomatic { wantsAutomatic = false; select(-1) }
+            if wantsAutomatic {
+                wantsAutomatic = false
+                select(-1)
+            }
         }
+    }
+}
+
+struct PlaybackRouteSheet: View {
+    let server: ServerProfile
+    let apiClient: EmbyApiClient
+    let apply: (Int, ServerProfile?) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        PlaybackRouteSheetContent(
+            server: server,
+            apiClient: apiClient,
+            apply: apply,
+            onDismiss: { dismiss() }
+        )
     }
 }

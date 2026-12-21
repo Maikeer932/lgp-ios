@@ -298,73 +298,53 @@ struct WatchPartyChatPanel: View {
     }
 }
 
-// MARK: - 一起看成员弹窗
+// MARK: - 一起看成员弹窗内容（挂载于 PlayerCoreScreen 统一 LgBottomSheet）
 
-struct WatchPartyMembersSheet: View {
-    let roomCode: String?
+struct WatchPartyMembersSheetContent: View {
     let hostUserId: String?
     let youUserId: String?
     let members: [RoomMember]
-    var onDismiss: () -> Void
-
-    private var titleText: String {
-        let codeSuffix = (roomCode?.isEmpty == false) ? " #\(roomCode!)" : ""
-        return "一起看成员 (\(members.count))\(codeSuffix)"
-    }
 
     var body: some View {
-        NavigationStack {
-            ZStack {
-                LgColors.bg.ignoresSafeArea()
-                if members.isEmpty {
-                    Text("正在同步成员列表...")
-                        .lgTextStyle(LgType.callout)
-                        .foregroundColor(LgColors.label2)
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 10) {
-                            ForEach(members) { member in
-                                let isHost = (member.userId == hostUserId)
-                                let isYou = (member.userId == youUserId)
-                                HStack(spacing: 12) {
-                                    WatchPartyAvatarView(
-                                        userId: member.userId,
-                                        displayName: member.name,
-                                        avatarUrl: member.avatarUrl,
-                                        size: 34
-                                    )
-                                    Text(isYou ? "\(member.name)（我）" : member.name)
-                                        .lgTextStyle(isHost ? LgType.headline : LgType.body)
-                                        .foregroundColor(LgColors.label)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    if isHost {
-                                        Text("房主")
-                                            .lgTextStyle(LgType.caption1)
-                                            .foregroundColor(LgColors.tint)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(LgColors.tint.opacity(0.16), in: Capsule())
-                                    }
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 12)
-                                .background(LgColors.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            }
+        VStack(alignment: .leading, spacing: 10) {
+            if members.isEmpty {
+                Text("正在同步成员列表...")
+                    .lgTextStyle(LgType.callout)
+                    .foregroundColor(LgColors.label2)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 24)
+            } else {
+                ForEach(members) { member in
+                    let isHost = (member.userId == hostUserId)
+                    let isYou = (member.userId == youUserId)
+                    HStack(spacing: 12) {
+                        WatchPartyAvatarView(
+                            userId: member.userId,
+                            displayName: member.name,
+                            avatarUrl: member.avatarUrl,
+                            size: 34
+                        )
+                        Text(isYou ? "\(member.name)（我）" : member.name)
+                            .lgTextStyle(isHost ? LgType.headline : LgType.body)
+                            .foregroundColor(LgColors.label)
+                            .lineLimit(1)
+                        Spacer()
+                        if isHost {
+                            Text("房主")
+                                .lgTextStyle(LgType.caption1)
+                                .foregroundColor(LgColors.tint)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(LgColors.tint.opacity(0.16), in: Capsule())
                         }
-                        .padding(16)
                     }
-                }
-            }
-            .navigationTitle(titleText)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成", action: onDismiss)
-                        .foregroundColor(LgColors.tint)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(LgColors.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
             }
         }
-        .preferredColorScheme(.dark)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 8)
     }
 }

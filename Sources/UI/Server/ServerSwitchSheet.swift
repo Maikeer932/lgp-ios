@@ -69,7 +69,8 @@ struct ServerSwitchSheetContent: View {
                                     Text(server.subtitle)
                                         .lgTextStyle(LgType.footnote, tabularNums: true)
                                         .foregroundColor(LgColors.label2)
-                                        .lineLimit(1)
+                                        .lineLimit(3)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                                 Spacer()
                                 if server.isSelected {

@@ -419,6 +419,8 @@ struct PlayerCoreScreen: View {
 
             speedPopupSheet
             trackPopupSheet
+            membersPopupSheet
+            hostLeaveConfirmSheet
 
             // 问题 D.2 + M1-P5：播放诊断浮层（三指单击或长按左上角标题 2 秒切换；不显示 URL 和 token）
             if showDiagOverlay {
@@ -613,25 +615,6 @@ struct PlayerCoreScreen: View {
             if !buffering {
                 evaluateMemberSync()
             }
-        }
-        .sheet(isPresented: $showMembersSheet) {
-            WatchPartyMembersSheet(
-                roomCode: watchRoomClient.snapshot.roomCode,
-                hostUserId: watchRoomClient.snapshot.hostUserId,
-                youUserId: watchRoomClient.snapshot.you?.userId,
-                members: watchRoomClient.snapshot.members,
-                onDismiss: { showMembersSheet = false }
-            )
-            .presentationDetents([.medium, .large])
-            .interactiveDismissDisabled(true)
-        }
-        .confirmationDialog("退出一起看", isPresented: $showHostLeaveConfirm, titleVisibility: .visible) {
-            Button("退出房间", role: .destructive) {
-                performExitPlayer()
-            }
-            Button("留下", role: .cancel) {}
-        } message: {
-            Text(hostLeaveConfirmMessage)
         }
         .onChange(of: showDiagOverlay) { visible in
             controller.isDiagOverlayVisible = visible
@@ -911,6 +894,60 @@ struct PlayerCoreScreen: View {
         }
         .padding(.horizontal, 20)
         .padding(.bottom, 20)
+    }
+
+    @ViewBuilder
+    private var membersPopupSheet: some View {
+        let codeSuffix = (watchRoomClient.snapshot.roomCode?.isEmpty == false)
+            ? " #\(watchRoomClient.snapshot.roomCode!)"
+            : ""
+        LgBottomSheet(
+            isPresented: $showMembersSheet,
+            title: "一起看成员 (\(watchRoomClient.snapshot.members.count))\(codeSuffix)",
+            fitContent: true,
+            maxHeightRatio: 0.76
+        ) {
+            WatchPartyMembersSheetContent(
+                hostUserId: watchRoomClient.snapshot.hostUserId,
+                youUserId: watchRoomClient.snapshot.you?.userId,
+                members: watchRoomClient.snapshot.members
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var hostLeaveConfirmSheet: some View {
+        LgBottomSheet(
+            isPresented: $showHostLeaveConfirm,
+            title: "退出一起看",
+            fitContent: true,
+            maxHeightRatio: 0.56
+        ) {
+            VStack(alignment: .leading, spacing: 14) {
+                LgGroupedSection(footer: hostLeaveConfirmMessage) {
+                    LgGroupedRow(
+                        title: "退出房间",
+                        leadingSystemImage: "rectangle.portrait.and.arrow.right",
+                        leadingIconTint: LgColors.danger,
+                        titleColor: LgColors.danger,
+                        showDivider: true,
+                        onClick: {
+                            showHostLeaveConfirm = false
+                            performExitPlayer()
+                        }
+                    )
+                    LgGroupedRow(
+                        title: "留下",
+                        leadingSystemImage: "xmark.circle",
+                        leadingIconTint: LgColors.label2,
+                        showDivider: false,
+                        onClick: { showHostLeaveConfirm = false }
+                    )
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.bottom, 8)
+        }
     }
 
     @ViewBuilder
