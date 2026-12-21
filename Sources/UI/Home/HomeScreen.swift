@@ -490,6 +490,7 @@ struct HomeScreenContent: View {
                         }
                         .frame(width: 228)
                         .lgPressScale(onPressDown: { onResumePressDown?(item) }) { onResumeClick(item) }
+                        .lgWarmVisiblePoster(id: item.id, imageURL: item.imageURL)
                         .simultaneousGesture(
                             LongPressGesture(minimumDuration: 0.45).onEnded { _ in
                                 if onResumeDelete != nil {
@@ -636,6 +637,7 @@ struct HomeScreenContent: View {
                             }
                             .frame(width: cardW)
                             .lgPressScale(onPressDown: { onPosterPressDown?(card) }) { onPosterClick(card) }
+                            .lgWarmVisiblePoster(id: card.id, imageURL: card.imageURL)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -656,5 +658,48 @@ struct HomeScreenContent: View {
                 useMaterial: false,
                 action: action
             )
+    }
+}
+
+private struct VisibleHeroWarmupKey: EnvironmentKey {
+    static let defaultValue: @MainActor (String) async -> Void = { _ in }
+}
+
+extension EnvironmentValues {
+    var visibleHeroWarmup: @MainActor (String) async -> Void {
+        get { self[VisibleHeroWarmupKey.self] }
+        set { self[VisibleHeroWarmupKey.self] = newValue }
+    }
+}
+
+private struct VisiblePosterWarmup: ViewModifier {
+    let id: String
+    let imageURL: URL?
+    @Environment(\.visibleHeroWarmup) private var warm
+    @State private var visible = false
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 18, *) {
+            content
+                .onScrollVisibilityChange(threshold: 0.5) { visible = $0 }
+                .task(id: visible ? imageURL : nil) {
+                    if visible { await schedule() }
+                }
+        } else {
+            content.task(id: imageURL) { await schedule() }
+        }
+    }
+
+    private func schedule() async {
+        guard imageURL != nil else { return }
+        do { try await Task.sleep(nanoseconds: 500_000_000) } catch { return }
+        guard !Task.isCancelled else { return }
+        await warm(id)
+    }
+}
+
+extension View {
+    func lgWarmVisiblePoster(id: String, imageURL: URL?) -> some View {
+        modifier(VisiblePosterWarmup(id: id, imageURL: imageURL))
     }
 }

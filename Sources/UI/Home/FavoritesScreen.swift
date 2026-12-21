@@ -95,6 +95,7 @@ struct FavoritesScreen: View {
                                     }
                                 }
                                 .lgPressScale { onItemClick(item) }
+                                .lgWarmVisiblePoster(id: item.id, imageURL: selectedTab == 0 ? item.imageURL : nil)
                             }
                         }
                     }

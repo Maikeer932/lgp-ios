@@ -85,9 +85,37 @@ final class LgImageCache: @unchecked Sendable {
         lock.unlock()
     }
 
+    // 仅认客户端生成的两种 Primary 规格，原样保留服务器、路径、影片和图片版本。
+    static func hdPosterURL(for url: URL) -> URL? {
+        let prefix = "maxWidth=360&quality=85&tag="
+        guard url.absoluteString.contains("/Images/Primary?" + prefix),
+              var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme == "https" || parts.scheme == "http",
+              parts.fragment == nil, parts.host != nil,
+              let query = parts.percentEncodedQuery,
+              query.hasPrefix(prefix),
+              parts.queryItems?.count == 3,
+              let tag = parts.queryItems?.last?.value, !tag.isEmpty else { return nil }
+        let path = parts.percentEncodedPath.split(separator: "/")
+        guard path.count >= 4, path[path.count - 4] == "Items",
+              path.suffix(2).elementsEqual(["Images", "Primary"]) else { return nil }
+        parts.percentEncodedQuery = "maxWidth=1080&quality=90&tag=" + String(query.dropFirst(prefix.count))
+        return parts.url
+    }
+
     func cachedImage(for url: URL) -> UIImage? {
+        if let hero = Self.hdPosterURL(for: url),
+           let hd = memoryCache.object(forKey: cacheKey(for: hero) as NSString) { return hd }
+        return memoryCache.object(forKey: cacheKey(for: url) as NSString)
+    }
+
+    /// 精确读取已有缓存，不发起请求，也不把预览写入高清缓存。
+    private func cachedPoster(for url: URL) async -> UIImage? {
         let key = cacheKey(for: url)
-        return memoryCache.object(forKey: key as NSString)
+        if let cached = memoryCache.object(forKey: key as NSString) { return cached }
+        guard let image = await readFromDisk(key: key, maxPixelSize: targetMaxPixelSize(for: url)) else { return nil }
+        storeInMemory(image, key: key)
+        return image
     }
 
     func loadImage(from url: URL) async -> UIImage? {
@@ -95,19 +123,17 @@ final class LgImageCache: @unchecked Sendable {
     }
 
     func loadImageWithSource(from url: URL) async -> (image: UIImage?, source: LgImageSource) {
-        let key = cacheKey(for: url)
-        if let mem = memoryCache.object(forKey: key as NSString) {
+        if let mem = cachedImage(for: url) {
             return (mem, .mem)
         }
+        return await sharedLoad(for: url, key: cacheKey(for: url)).value
+    }
 
-        let existingTask: Task<(UIImage?, LgImageSource), Never>? = {
-            lock.lock()
-            defer { lock.unlock() }
-            return inFlight[key]
-        }()
-        if let existingTask {
-            return await existingTask.value
-        }
+    // 查找和注册必须持同一把锁，避免预热与详情同时下载或完成后残留任务。
+    private func sharedLoad(for url: URL, key: String) -> Task<(UIImage?, LgImageSource), Never> {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = inFlight[key] { return existing }
 
         let maxPixel = targetMaxPixelSize(for: url)
         let task = Task<(UIImage?, LgImageSource), Never> { [weak self] in
@@ -116,6 +142,11 @@ final class LgImageCache: @unchecked Sendable {
                 self.lock.lock()
                 self.inFlight.removeValue(forKey: key)
                 self.lock.unlock()
+            }
+
+            if let mem = self.memoryCache.object(forKey: key as NSString) { return (mem, .mem) }
+            if let hero = Self.hdPosterURL(for: url), let hd = await self.cachedPoster(for: hero) {
+                return (hd, .disk)
             }
 
             // 支持 file:// 本地测试图（截图场景用）
@@ -163,11 +194,8 @@ final class LgImageCache: @unchecked Sendable {
             return (image, .net)
         }
 
-        lock.lock()
         inFlight[key] = task
-        lock.unlock()
-
-        return await task.value
+        return task
     }
 
     /// 检查给定 URL 的图片文件是否已存在于磁盘缓存中（不阻塞解码）。

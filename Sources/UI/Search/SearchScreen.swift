@@ -183,6 +183,7 @@ struct SearchScreen: View {
                                     }
                                 }
                                 .lgPressScale { onResultClick(item) }
+                                .lgWarmVisiblePoster(id: item.id, imageURL: item.imageURL)
                             }
                         }
                     }

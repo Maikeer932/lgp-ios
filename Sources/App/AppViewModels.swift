@@ -177,7 +177,10 @@ final class AppEnvironment: ObservableObject {
     private var pendingNavItemId: String? = nil
     private var pendingDetailPushTiming: PendingDetailPushTiming? = nil
     private var prewarmedHeroKeyByItem: [String: String] = [:]
-    private var batchPrewarmTask: Task<Void, Never>? = nil
+    private var heroWarmLanes = [Task<Void, Never>?](repeating: nil, count: 2)
+    private var nextHeroWarmLane = 0
+    private var queuedHeroURLs = Set<URL>()
+    private var heroWarmStarts: [TimeInterval] = []
 
     /// R3/S2：详情页/剧集页 onAppear 后汇总并上报一次真机 DETAILPUSH 全链路耗时与 heroKey 对比（仅测试期开关开启时发送）。
     func completeDetailPushTimingReport(itemId: String, bodyBuildMs: Int, detailHeroKey: String = "none") {
@@ -241,40 +244,27 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
-    /// S2：首页数据就绪后低优先级批量预热首屏高概率点击卡片的详情高清图（Primary 1080/q90），避免点击瞬间现拉网络。
-    func prewarmDetailHeroBatch(for items: [EmbyItem], maxCount: Int = 8) {
-        var targets: [(id: String, url: URL)] = []
-        var seen = Set<String>()
-        for item in items {
-            guard targets.count < maxCount else { break }
-            guard !seen.contains(item.id), let url = detailHeroURL(for: item) else { continue }
-            seen.insert(item.id)
-            prewarmedHeroKeyByItem[item.id] = LgImageCache.shared.cacheKeyPrefix(for: url)
-            if LgImageCache.shared.cachedImage(for: url) == nil {
-                targets.append((item.id, url))
-            }
+    /// 可见卡片共用两条串行队列；离屏取消排队，不取消可能已被详情页复用的请求。
+    func prewarmVisibleHero(id: String, url: URL?) async {
+        guard !Task.isCancelled, let url, queuedHeroURLs.count < 8,
+              LgImageCache.shared.cachedImage(for: url) == nil,
+              queuedHeroURLs.insert(url).inserted else { return }
+        defer { queuedHeroURLs.remove(url) }
+        let lane = nextHeroWarmLane
+        nextHeroWarmLane = (lane + 1) % heroWarmLanes.count
+        let previous = heroWarmLanes[lane]
+        let work = Task { @MainActor in
+            await previous?.value
+            guard !Task.isCancelled, LgImageCache.shared.cachedImage(for: url) == nil else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            heroWarmStarts.removeAll { now - $0 >= 10 }
+            guard heroWarmStarts.count < 8 else { return }
+            heroWarmStarts.append(now)
+            prewarmedHeroKeyByItem[id] = LgImageCache.shared.cacheKeyPrefix(for: url)
+            _ = await LgImageCache.shared.loadImage(from: url)
         }
-        guard !targets.isEmpty else { return }
-        batchPrewarmTask?.cancel()
-        batchPrewarmTask = Task.detached(priority: .utility) {
-            // 错开首页首屏卡片渲染高峰，随后两路并发静默预热进内存/磁盘缓存
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            guard !Task.isCancelled else { return }
-            let batchSize = 2
-            var idx = 0
-            while idx < targets.count && !Task.isCancelled {
-                let end = min(idx + batchSize, targets.count)
-                let slice = targets[idx..<end]
-                await withTaskGroup(of: Void.self) { group in
-                    for entry in slice {
-                        group.addTask {
-                            _ = await LgImageCache.shared.loadImage(from: entry.url)
-                        }
-                    }
-                }
-                idx = end
-            }
-        }
+        heroWarmLanes[lane] = work
+        await withTaskCancellationHandler(operation: { await work.value }, onCancel: { work.cancel() })
     }
 
     /// 同步从内存中的卡片缩略图提取柔和深色主色（超时未拿到高清海报时的底色，绝不用纯黑）。

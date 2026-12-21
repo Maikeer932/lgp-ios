@@ -149,6 +149,7 @@ struct CategoryScreen: View {
                                     }
                                 }
                                 .lgPressScale(onPressDown: { onItemPressDown?(item) }) { onItemClick(item) }
+                                .lgWarmVisiblePoster(id: item.id, imageURL: item.imageURL)
                                 .accessibilityIdentifier("category_item_\(item.id)")
                                 .onAppear {
                                     onItemAppear?(item)

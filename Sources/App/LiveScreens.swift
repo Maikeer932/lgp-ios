@@ -1,5 +1,15 @@
 import SwiftUI
 
+private extension AppEnvironment {
+    func prewarmVisibleHero(for item: EmbyItem) async {
+        switch ItemNavigator.route(item) {
+        case .detail(item.id), .series(item.id, _):
+            await prewarmVisibleHero(id: item.id, url: detailHeroURL(for: item))
+        default: break
+        }
+    }
+}
+
 // MARK: - 首页 Live 容器
 
 struct LiveHomeScreen: View {
@@ -201,19 +211,12 @@ struct LiveHomeScreen: View {
         .task(id: env.activeServerVersion) {
             await vm.ensureLoaded()
         }
-        .task(id: "\(env.activeServerVersion)-\(vm.showcaseItems.count)-\(vm.resumeItems.count)-\(vm.rowsByViewId.count)") {
-            var candidates: [EmbyItem] = []
-            candidates.append(contentsOf: vm.showcaseItems.prefix(2))
-            candidates.append(contentsOf: vm.resumeItems.prefix(4))
-            for view in vm.views.prefix(2) {
-                if let rowItems = vm.rowsByViewId[view.id] {
-                    candidates.append(contentsOf: rowItems.prefix(4))
-                }
+        .environment(\.visibleHeroWarmup, { id in
+            if let item = vm.resumeItems.first(where: { $0.id == id })
+                ?? vm.rowsByViewId.values.lazy.compactMap({ row in row.first { $0.id == id } }).first {
+                await env.prewarmVisibleHero(for: item)
             }
-            if !candidates.isEmpty {
-                env.prewarmDetailHeroBatch(for: candidates, maxCount: 8)
-            }
-        }
+        })
     }
 }
 
@@ -291,6 +294,11 @@ struct LiveFavoritesScreen: View {
         .task {
             await vm.ensureLoaded()
         }
+        .environment(\.visibleHeroWarmup, { id in
+            if let item = vm.movieItems.first(where: { $0.id == id }) {
+                await env.prewarmVisibleHero(for: item)
+            }
+        })
         .lgHideNavBarWithSwipeBack()
     }
 }
@@ -328,6 +336,14 @@ struct LiveSearchScreen: View {
                 }
             }
         )
+        .environment(\.visibleHeroWarmup, { id in
+            guard let hint = vm.results.first(where: { $0.resolvedId == id }) else { return }
+            switch ItemNavigator.route(hint) {
+            case .detail(id), .series(id, _):
+                await env.prewarmVisibleHero(id: id, url: env.apiClient.primaryHdImageURL(itemId: id, tag: hint.primaryImageTag))
+            default: break
+            }
+        })
         .lgHideNavBarWithSwipeBack()
     }
 }
@@ -425,6 +441,11 @@ struct LiveCategoryScreen: View {
                 rebuildCards()
             }
         }
+        .environment(\.visibleHeroWarmup, { id in
+            if let item = vm.items.first(where: { $0.id == id }) {
+                await env.prewarmVisibleHero(for: item)
+            }
+        })
         .lgHideNavBarWithSwipeBack()
     }
 }
@@ -458,6 +479,11 @@ struct LivePersonDetailScreen: View {
         .task {
             await vm.ensureLoaded()
         }
+        .environment(\.visibleHeroWarmup, { id in
+            if let item = vm.items.first(where: { $0.id == id }) {
+                await env.prewarmVisibleHero(for: item)
+            }
+        })
         .lgHideNavBarWithSwipeBack()
     }
 }
