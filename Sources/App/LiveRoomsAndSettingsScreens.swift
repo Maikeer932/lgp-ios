@@ -287,8 +287,15 @@ struct SettingsScreenContent: View {
     var versionName: String = "0.5.1"
     var scrollToTopToken: Int = 0
 
+    var serverCount = 0
+    var serverSummary = ""
+    var serverIcon: String? = nil
+    var isGallery = false
+    var showSpeed: Binding<Bool> = .constant(true)
+    @State private var confirmClear = false
+    var onSwitchServer: () -> Void = {}
     var onManageServers: () -> Void = {}
-    var onSelectRoute: (Int) -> Void = { _ in }
+    var onOpenRoutes: () -> Void = {}
     var onClickDecodeMode: () -> Void = {}
     var onClickSubtitlePref: () -> Void = {}
     var onClickLongPressSpeed: () -> Void = {}
@@ -300,11 +307,16 @@ struct SettingsScreenContent: View {
     var onClearDiskCache: () -> Void = {}
     var onLogout: () -> Void = {}
 
+    private var routeLabel: String {
+        guard let route = routes.first(where: { $0.isSelected }) else { return "未连接" }
+        return route.id == -1 ? "自动" : route.title
+    }
+
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
             ZStack {
-                LgAmbientBackdrop(preset: .settings)
+                LgAmbientBackdrop(preset: .settings).ignoresSafeArea()
 
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: false) {
@@ -315,41 +327,55 @@ struct SettingsScreenContent: View {
                                 .lgTextStyle(LgType.displayMedium)
                                 .foregroundColor(LgColors.label)
 
-                            // 当前服务器与线路（不暴露原始服务器/线路域名）
-                            LgGroupedSection(header: "当前服务器") {
-                                LgGroupedRow(
-                                    title: serverName,
-                                    subtitle: isConnected ? "点击管理或切换服务器" : "未连接 · 点击管理服务器",
-                                    leadingSystemImage: "server.rack",
-                                    trailing: .chevron(value: username, showOnlineDot: isConnected),
-                                    showDivider: routes.count > 1,
-                                    onClick: onManageServers
-                                )
-                                if routes.count > 1 {
-                                    ForEach(Array(routes.enumerated()), id: \.element.id) { idx, route in
-                                        LgGroupedRow(
-                                            title: route.title,
-                                            leadingSystemImage: route.isSelected ? "checkmark.circle.fill" : "circle",
-                                            trailing: route.isSelected ? .value(text: "当前", color: LgColors.success) : .none,
-                                            showDivider: idx < routes.count - 1,
-                                            onClick: { onSelectRoute(route.id) }
-                                        )
+                            Button(action: onSwitchServer) {
+                                HStack(spacing: 12) {
+                                    ServerAvatarBadge(iconUrl: serverIcon, letter: String(serverName.prefix(1)),
+                                        backgroundColor: isGallery ? LgColors.galleryAvatar : LgColors.otherServerAvatar,
+                                        size: 44, fontSize: 17)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(serverName).lgTextStyle(LgType.headline).lineLimit(1)
+                                        Text(serverSummary).lgTextStyle(LgType.footnote)
+                                            .foregroundColor(LgColors.label2).lineLimit(2)
                                     }
+                                    Spacer(minLength: 0)
+                                    Image(systemName: "arrow.left.arrow.right").foregroundColor(LgColors.tint)
                                 }
+                                .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                                .lgGlassSurface(shape: RoundedRectangle(cornerRadius: 24, style: .continuous),
+                                                fillColor: LgColors.tintSoft, borderColor: LgColors.glassBorderSubtle,
+                                                useMaterial: false)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityHint("切换服务器")
+
+                            LgGroupedSection(header: "服务器与网络") {
+                                LgGroupedRow(title: "服务器管理", leadingSystemImage: "server.rack",
+                                             leadingIconTint: .blue, trailing: .chevron(value: "\(serverCount) 个"),
+                                             onClick: onManageServers)
+                                LgGroupedRow(title: "播放线路", leadingSystemImage: "cellularbars",
+                                             leadingIconTint: .teal, trailing: .chevron(value: routeLabel),
+                                             onClick: onOpenRoutes)
+                                LgGroupedRow(title: "本地播放代理", leadingSystemImage: "arrow.triangle.branch",
+                                             leadingIconTint: .blue,
+                                             trailing: .toggle(isOn: Binding(get: { localProxyEnabled },
+                                                set: { newValue in if newValue != localProxyEnabled { onToggleLocalProxy() } })),
+                                             showDivider: false)
+                                    .accessibilityIdentifier("settings_local_proxy_row")
                             }
 
-                            // 播放设置（1:1 同步安卓 SettingsScreen.kt）
-                            LgGroupedSection(header: "播放") {
+                            LgGroupedSection(header: "播放与手势") {
                                 LgGroupedRow(
-                                    title: "解码方式",
+                                    title: "视频解码",
                                     leadingSystemImage: "cpu",
+                                    leadingIconTint: .blue,
                                     trailing: .chevron(value: decodeModeText),
                                     onClick: onClickDecodeMode
                                 )
                                 .accessibilityIdentifier("settings_decode_row")
                                 LgGroupedRow(
-                                    title: "字幕",
+                                    title: "字幕偏好",
                                     leadingSystemImage: "captions.bubble",
+                                    leadingIconTint: .purple,
                                     trailing: .chevron(value: subtitlePrefText),
                                     onClick: onClickSubtitlePref
                                 )
@@ -357,6 +383,7 @@ struct SettingsScreenContent: View {
                                 LgGroupedRow(
                                     title: "长按倍速",
                                     leadingSystemImage: "forward.fill",
+                                    leadingIconTint: .orange,
                                     trailing: .chevron(value: longPressSpeedText),
                                     onClick: onClickLongPressSpeed
                                 )
@@ -364,19 +391,23 @@ struct SettingsScreenContent: View {
                                 LgGroupedRow(
                                     title: "双击快进 / 快退",
                                     leadingSystemImage: "goforward.10",
+                                    leadingIconTint: .pink,
                                     trailing: .chevron(value: doubleTapSeekText),
                                     onClick: onClickDoubleTapSeek
                                 )
                                 .accessibilityIdentifier("settings_double_tap_row")
                                 LgGroupedRow(
-                                    title: "最大缓存",
-                                    subtitle: "按 Wi-Fi / 移动网络预缓存，退出播放自动清除",
+                                    title: "播放缓存上限",
                                     leadingSystemImage: "internaldrive",
+                                    leadingIconTint: .blue,
                                     trailing: .chevron(value: playerMaxCacheText),
-                                    showDivider: false,
                                     onClick: onClickPlayerMaxCache
                                 )
                                 .accessibilityIdentifier("settings_max_cache_row")
+                                LgGroupedRow(title: "显示播放网速", leadingSystemImage: "speedometer",
+                                             leadingIconTint: .teal, trailing: .toggle(isOn: showSpeed),
+                                             showDivider: false)
+                                    .accessibilityIdentifier("settings_show_playback_speed")
                             }
 
                             // 诊断信息（仅在 E2E 模式下直接展开，常规模式在下方“缓存与诊断”点击查看）
@@ -408,46 +439,31 @@ struct SettingsScreenContent: View {
                                 }
                             }
 
-                            // 缓存与诊断
-                            LgGroupedSection(header: "缓存与诊断") {
-                                LgGroupedRow(
-                                    title: "本地流媒体中转",
-                                    subtitle: localProxyEnabled ? "已开启（支持详情页预热与瞬时起播）" : "已关闭（mpv 直连源站，适合对比测速）",
-                                    leadingSystemImage: "arrow.triangle.branch",
-                                    trailing: .value(
-                                        text: localProxyEnabled ? "开启" : "直连",
-                                        color: localProxyEnabled ? LgColors.label : LgColors.label2
-                                    ),
-                                    onClick: onToggleLocalProxy
-                                )
-                                .accessibilityIdentifier("settings_local_proxy_row")
-                                LgGroupedRow(
-                                    title: "清空图片磁盘缓存",
-                                    subtitle: String(format: "已用 %.1f MB", diskCacheMB),
-                                    leadingSystemImage: "trash",
-                                    onClick: onClearDiskCache
-                                )
-                                LgGroupedRow(
-                                    title: "诊断信息",
-                                    leadingSystemImage: "waveform.path.ecg",
-                                    trailing: .chevron(value: nil),
-                                    showDivider: false,
-                                    onClick: onClickDiagnostics
-                                )
-                                .accessibilityIdentifier("settings_diagnostics_row")
+                            LgGroupedSection(header: "外观与存储") {
+                                AppIconSettingsSection()
+                                LgGroupedRow(title: "缓存管理", leadingSystemImage: "internaldrive",
+                                             leadingIconTint: .gray, trailing: .chevron(value: nil),
+                                             showDivider: false, onClick: { confirmClear = true })
+                            }
+                            .confirmationDialog("缓存管理", isPresented: $confirmClear, titleVisibility: .visible) {
+                                Button("清空全部缓存", role: .destructive, action: onClearDiskCache)
+                                Button("取消", role: .cancel) {}
+                            } message: {
+                                Text(String(format: "图片缓存 %.1f MB。清空将同时清除播放缓存。", diskCacheMB))
                             }
 
-                            AppIconSettingsSection()
-
-                            // 账号与关于
-                            LgGroupedSection(header: "账号与关于") {
+                            LgGroupedSection(header: "支持与关于") {
+                                LgGroupedRow(title: "运行诊断", leadingSystemImage: "waveform.path.ecg",
+                                             leadingIconTint: .teal, trailing: .chevron(value: nil),
+                                             onClick: onClickDiagnostics)
+                                    .accessibilityIdentifier("settings_diagnostics_row")
                                 LgGroupedRow(
-                                    title: "版本",
+                                    title: "应用版本",
                                     leadingSystemImage: "info.circle",
                                     trailing: .value(text: "v\(versionName)", color: LgColors.label2)
                                 )
                                 LgGroupedRow(
-                                    title: "退出当前账号",
+                                    title: "退出登录",
                                     leadingSystemImage: "rectangle.portrait.and.arrow.right",
                                     showDivider: false,
                                     onClick: onLogout
@@ -468,17 +484,22 @@ struct SettingsScreenContent: View {
                 }
             }
             .frame(width: w, height: geo.size.height)
-            .clipped()
         }
     }
 }
 
 struct SettingsPlaceholderScreen: View {
     @ObservedObject var env: AppEnvironment
+
+    init(env: AppEnvironment) { self.env = env }
+
     @State private var snapshot: RequestCounterSnapshot = RequestCounterSnapshot(
         apiCounts: [:], imageNetworkCount: 0, otherTopPaths: [], playbackInfoByReason: [:]
     )
     @State private var worstPerMinute: (path: String, count: Int) = ("", 0)
+    @AppStorage("lg_show_playback_speed") private var showPlaybackSpeed = true
+    @ObservedObject private var activity = ServerActivityStore.shared
+    @State private var routeServer: ServerProfile?
     @State private var showDecodeSheet: Bool = false
     @State private var showSubtitleSheet: Bool = false
     @State private var showSpeedSheet: Bool = false
@@ -528,14 +549,7 @@ struct SettingsPlaceholderScreen: View {
 
     var body: some View {
         let active = env.activeServer
-        let routes: [SettingsRouteRowUi] = (active?.urls ?? []).enumerated().map { idx, url in
-            SettingsRouteRowUi(
-                id: idx,
-                title: ServerProfile.isGalleryLine2Url(url) ? "流光白线" : "主线路 \(idx + 1)",
-                url: url,
-                isSelected: active?.activeUrlIndex == idx
-            )
-        }
+        let routes = active.map(SettingsRoutePolicy.choices) ?? []
 
         ZStack {
             SettingsScreenContent(
@@ -558,17 +572,19 @@ struct SettingsPlaceholderScreen: View {
                 worstPerMinuteCount: worstPerMinute.count,
                 versionName: env.sessionStore.appVersion,
                 scrollToTopToken: env.scrollToTopToken[.settings, default: 0],
+                serverCount: env.sessionStore.servers.count,
+                serverSummary: active.map { activity.subtitle(for: $0) } ?? "添加服务器",
+                serverIcon: active?.iconUrl,
+                isGallery: active?.isGallery == true,
+                showSpeed: $showPlaybackSpeed,
+                onSwitchServer: { env.showServerSwitchSheet = true },
                 onManageServers: { env.navPath.append(.manageServers) },
-                onSelectRoute: { idx in
-                    guard let active else { return }
-                    env.sessionStore.updateServer(id: active.id) { cur in
-                        var copy = cur
-                        copy.activeUrlIndex = idx
-                        copy.lockedUrlIndex = idx
-                        return copy
+                onOpenRoutes: {
+                    guard let active, !active.urls.isEmpty else {
+                        env.bannerState.show("请先添加服务器", tone: .info)
+                        return
                     }
-                    env.activeServerVersion += 1
-                    env.bannerState.show("已切换线路", tone: .success)
+                    routeServer = active
                 },
                 onClickDecodeMode: {
                     reloadPlaybackPrefs()
@@ -600,7 +616,7 @@ struct SettingsPlaceholderScreen: View {
                     let next = !env.sessionStore.isLocalProxyEnabled
                     env.sessionStore.isLocalProxyEnabled = next
                     localProxyEnabled = next
-                    env.bannerState.show(next ? "已开启本地中转（支持预热秒播）" : "已切为直连模式（下次播放生效）", tone: .success)
+                    env.bannerState.show(next ? "已开启本地播放代理" : "已切为直连模式（下次播放生效）", tone: .success)
                 },
                 onClearDiskCache: {
                     LgImageCache.shared.clearAll()
@@ -613,7 +629,7 @@ struct SettingsPlaceholderScreen: View {
 
             LgBottomSheet(
                 isPresented: $showDecodeSheet,
-                title: nil,
+                title: "视频解码",
                 fitContent: true,
                 maxHeightRatio: 0.68
             ) {
@@ -636,7 +652,7 @@ struct SettingsPlaceholderScreen: View {
 
             LgBottomSheet(
                 isPresented: $showSubtitleSheet,
-                title: nil,
+                title: "字幕偏好",
                 fitContent: true,
                 maxHeightRatio: 0.68
             ) {
@@ -659,7 +675,7 @@ struct SettingsPlaceholderScreen: View {
 
             LgBottomSheet(
                 isPresented: $showSpeedSheet,
-                title: nil,
+                title: "长按倍速",
                 fitContent: true,
                 maxHeightRatio: 0.68
             ) {
@@ -682,7 +698,7 @@ struct SettingsPlaceholderScreen: View {
 
             LgBottomSheet(
                 isPresented: $showDoubleTapSheet,
-                title: nil,
+                title: "双击快进 / 快退",
                 fitContent: true,
                 maxHeightRatio: 0.68
             ) {
@@ -705,7 +721,7 @@ struct SettingsPlaceholderScreen: View {
 
             LgBottomSheet(
                 isPresented: $showDiagnosticsSheet,
-                title: "诊断信息",
+                title: "运行诊断",
                 fitContent: true,
                 maxHeightRatio: 0.68
             ) {
@@ -752,7 +768,7 @@ struct SettingsPlaceholderScreen: View {
 
             LgBottomSheet(
                 isPresented: $showMaxCacheSheet,
-                title: "播放器最大缓存",
+                title: "播放缓存上限",
                 fitContent: true,
                 maxHeightRatio: 0.86
             ) {
@@ -773,6 +789,24 @@ struct SettingsPlaceholderScreen: View {
                         env.sessionStore.playerMaxCacheMobileMb = mb
                     }
                 )
+            }
+        }
+        .sheet(item: $routeServer) { server in
+            PlaybackRouteSheet(server: server, apiClient: env.apiClient) { index, measured in
+                guard let current = env.activeServer, current.id == server.id,
+                      current.urls == server.urls, current.userId == server.userId,
+                      let selected = SettingsRoutePolicy.select(index, profile: current, measured: measured) else {
+                    env.bannerState.show("服务器已变更，请重新选择线路", tone: .warning)
+                    return
+                }
+                env.sessionStore.updateServer(id: current.id) { _ in selected }
+                env.activeServerVersion += 1
+                env.bannerState.show(index == -1 ? "已开启自动选线" : "已切换播放线路", tone: .success)
+            }
+        }
+        .task(id: env.selectedTab == .settings ? env.activeServer?.id : nil) {
+            if env.selectedTab == .settings, let server = env.activeServer {
+                await activity.refresh([server], client: env.apiClient)
             }
         }
         .onAppear {
@@ -807,7 +841,7 @@ private struct PlayerMaxCacheSheetContent: View {
         VStack(alignment: .leading, spacing: 12) {
             LgGroupedSection {
                 LgGroupedRow(
-                    title: "启用播放器最大缓存",
+                    title: "启用播放缓存上限",
                     subtitle: "开启后按网络类型预缓存视频，退出播放后自动清除",
                     trailing: .toggle(isOn: Binding(
                         get: { enabled },

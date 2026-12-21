@@ -37,7 +37,7 @@ struct ServerSwitchSheetOverlay: View {
     }
 }
 
-/// 服务器切换底部弹层内部内容（只画服务器列表与"添加 Emby 服务器"行，外壳由 LgBottomSheet 统一负责）。
+/// 服务器切换底部弹层内部内容（只画服务器列表与"添加服务器"行，外壳由 LgBottomSheet 统一负责）。
 struct ServerSwitchSheetContent: View {
     let servers: [ServerSheetItemUi]
     var onSelect: (ServerSheetItemUi) -> Void = { _ in }
@@ -57,7 +57,7 @@ struct ServerSwitchSheetContent: View {
                                     iconUrl: server.iconUrl,
                                     letter: server.avatarLetter,
                                     backgroundColor: server.isGallery ? LgColors.galleryAvatar : LgColors.otherServerAvatar,
-                                    size: 38,
+                                    size: 44,
                                     fontSize: 16
                                 )
 
@@ -75,7 +75,7 @@ struct ServerSwitchSheetContent: View {
                                 if server.isSelected {
                                     Image(systemName: "checkmark")
                                         .font(.system(size: 16, weight: .semibold))
-                                        .foregroundColor(.white)
+                                        .foregroundColor(LgColors.tint)
                                 }
                             }
                             .padding(.horizontal, 14)
@@ -94,7 +94,7 @@ struct ServerSwitchSheetContent: View {
                     }
                 }
             }
-            .frame(maxHeight: 280)
+            .frame(maxHeight: 340)
             .fixedSize(horizontal: false, vertical: true)
             .lgGlassSurface(
                 shape: RoundedRectangle(cornerRadius: 20, style: .continuous),
@@ -103,11 +103,11 @@ struct ServerSwitchSheetContent: View {
                 useMaterial: false
             )
 
-            // 添加 Emby 服务器按钮
+            // 添加服务器按钮
             HStack(spacing: 8) {
                 Image(systemName: "plus")
                     .font(.system(size: 18, weight: .medium))
-                Text("添加 Emby 服务器")
+                Text("添加服务器")
                     .lgTextStyle(LgType.headline)
                 Spacer()
             }

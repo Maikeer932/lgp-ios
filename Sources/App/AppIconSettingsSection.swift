@@ -26,16 +26,14 @@ struct AppIconSettingsSection: View {
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
-        LgGroupedSection(header: "外观") {
-            LgGroupedRow(
-                title: "桌面图标",
-                leadingSystemImage: "app.dashed",
-                trailing: .chevron(value: DesktopIcon.names[active]),
-                showDivider: false,
-                onClick: { presented = true }
-            )
-            .accessibilityIdentifier("settings_app_icon")
-        }
+        LgGroupedRow(
+            title: "应用图标",
+            leadingSystemImage: "app.dashed",
+            leadingIconTint: .indigo,
+            trailing: .chevron(value: DesktopIcon.names[active]),
+            onClick: { presented = true }
+        )
+        .accessibilityIdentifier("settings_app_icon")
         .onAppear { active = DesktopIcon.current }
         .onChange(of: phase) { if $0 == .active { active = DesktopIcon.current } }
         .sheet(isPresented: $presented) {
@@ -63,7 +61,7 @@ private struct DesktopIconPicker: View {
                 .padding(20)
             }
             .background(LgAmbientBackdrop(preset: .settings))
-            .navigationTitle("桌面图标")
+            .navigationTitle("应用图标")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -74,7 +72,7 @@ private struct DesktopIconPicker: View {
                 }
             }
         }
-        .interactiveDismissDisabled(applying)
+        .interactiveDismissDisabled(true)
         .alert("无法更换图标", isPresented: Binding(
             get: { failure != nil },
             set: { if !$0 { failure = nil } }
@@ -130,7 +128,7 @@ private struct DesktopIconPicker: View {
     @MainActor private func apply(_ index: Int) {
         guard !applying, active != index else { return }
         guard UIApplication.shared.supportsAlternateIcons else {
-            failure = "当前设备或安装包不支持切换桌面图标。"
+            failure = "当前设备或安装包不支持切换应用图标。"
             return
         }
         applying = true

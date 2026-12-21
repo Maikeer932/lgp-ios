@@ -48,14 +48,6 @@ struct DetailPhotoViewer: View {
                                     }
                                 }
                         )
-                        .simultaneousGesture(
-                            DragGesture(minimumDistance: 24)
-                                .onEnded { val in
-                                    if zoomScale <= 1.05 && val.translation.height > 110 && abs(val.translation.width) < 80 {
-                                        onClose()
-                                    }
-                                }
-                        )
                         .tag(idx)
                     }
                 }

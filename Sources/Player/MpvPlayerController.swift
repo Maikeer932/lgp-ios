@@ -1550,6 +1550,7 @@ final class MpvPlayerController: ObservableObject {
         if !firstFrameReported {
             firstFrameReported = true
             playbackRestarted = true
+            if let server = sessionStore.activeServer { ServerActivityStore.shared.watched(server) }
             markFirstByteReceived()
             noFirstFrameWatchdogTask?.cancel()
             noFirstFrameWatchdogTask = nil

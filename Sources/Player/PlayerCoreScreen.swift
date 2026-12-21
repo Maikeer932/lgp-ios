@@ -3,6 +3,7 @@ import UIKit
 
 /// T6 播放页（libmpv 横屏全屏直连核心；T7 将替换为完整液态玻璃控件与全部手势）。
 struct PlayerCoreScreen: View {
+    @AppStorage("lg_show_playback_speed") private var showPlaybackSpeed = true
     @StateObject private var controller: MpvPlayerController
     @StateObject private var watchRoomClient: WatchRoomClient
     @StateObject private var pipController = MpvPipController()
@@ -321,9 +322,11 @@ struct PlayerCoreScreen: View {
                     ProgressView()
                         .tint(.white)
                         .scaleEffect(1.2)
-                    Text(Self.formatLiveSpeed(controller.cacheSpeedBytesPerSec))
-                        .lgTextStyle(LgType.caption1.withWeight(.semibold), tabularNums: true)
-                        .foregroundColor(Color.white.opacity(0.92))
+                    if showPlaybackSpeed {
+                        Text(Self.formatLiveSpeed(controller.cacheSpeedBytesPerSec))
+                            .lgTextStyle(LgType.caption1.withWeight(.semibold), tabularNums: true)
+                            .foregroundColor(Color.white.opacity(0.92))
+                    }
                 }
                 .allowsHitTesting(false)
             }
@@ -340,6 +343,8 @@ struct PlayerCoreScreen: View {
                         .background(Color.black.opacity(0.44))
                         .clipShape(Capsule())
                         .accessibilityIdentifier("player_live_speed_badge")
+                        .opacity(showPlaybackSpeed ? 1 : 0)
+                        .accessibilityHidden(!showPlaybackSpeed)
                 }
                 .padding(.top, (showOverlay && !isScreenLocked) ? 66 : 18)
                 .padding(.trailing, 16)
@@ -618,6 +623,7 @@ struct PlayerCoreScreen: View {
                 onDismiss: { showMembersSheet = false }
             )
             .presentationDetents([.medium, .large])
+            .interactiveDismissDisabled(true)
         }
         .confirmationDialog("退出一起看", isPresented: $showHostLeaveConfirm, titleVisibility: .visible) {
             Button("退出房间", role: .destructive) {

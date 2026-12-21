@@ -200,6 +200,7 @@ struct AddServerScreen: View {
 
 /// 服务器管理页（列出已保存服务器、点击行弹出编辑弹层、更换图标、切换当前服、删除、添加）。
 struct ServerManageScreen: View {
+    @ObservedObject private var serverActivity = ServerActivityStore.shared
     @ObservedObject var sessionStore: SessionStore
     var apiClient: EmbyApiClient? = nil
     var onSwitchServer: ((String) -> Void)? = nil
@@ -221,6 +222,9 @@ struct ServerManageScreen: View {
                     HStack {
                         LgLiquidGlassIconButton(systemName: "chevron.left", size: 38, iconSize: 18, useMaterial: false, action: onBack)
                         Text("服务器管理")
+                            .task(id: sessionStore.servers.map { [$0.id, $0.userId] }) {
+                                if let apiClient { await serverActivity.refresh(sessionStore.servers, client: apiClient) }
+                            }
                             .lgTextStyle(LgType.title2)
                             .foregroundColor(LgColors.label)
                         Spacer()
@@ -236,7 +240,7 @@ struct ServerManageScreen: View {
                         )
                     } else {
                         VStack(alignment: .leading, spacing: LgSpacing.s8) {
-                            Text("已保存服务器（\(sessionStore.servers.count) 台）")
+                            Text("已添加服务器（\(sessionStore.servers.count) 台）")
                                 .lgTextStyle(LgType.footnote)
                                 .foregroundColor(LgColors.label2)
                                 .padding(.horizontal, 4)
@@ -264,7 +268,7 @@ struct ServerManageScreen: View {
                                                         .foregroundColor(LgColors.label)
                                                         .lineLimit(1)
                                                     if isActive {
-                                                        Text("使用中")
+                                                        Text("当前")
                                                             .lgTextStyle(LgType.caption2.withWeight(.semibold))
                                                             .foregroundColor(LgColors.success)
                                                             .padding(.horizontal, 7)
@@ -273,7 +277,7 @@ struct ServerManageScreen: View {
                                                             .clipShape(Capsule(style: .continuous))
                                                     }
                                                 }
-                                                Text(server.username.isEmpty ? server.activeUrl : "\(server.username) · \(server.activeUrl)")
+                                                Text(serverActivity.subtitle(for: server))
                                                     .lgTextStyle(LgType.footnote, tabularNums: true)
                                                     .foregroundColor(LgColors.label2)
                                                     .lineLimit(1)

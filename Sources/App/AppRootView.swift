@@ -3,6 +3,7 @@ import SwiftUI
 
 /// 真实应用根视图（替代 BlankRootView：NavigationStack + 三 tab 保活 + 底部胶囊导航栏 + 服务器切换弹层 + 全局顶部横幅）。
 struct AppRootView: View {
+    @ObservedObject private var serverActivity = ServerActivityStore.shared
     @ObservedObject var env: AppEnvironment
     @ObservedObject private var crashMonitor = LgCrashAndSessionMonitor.shared
 
@@ -153,7 +154,7 @@ struct AppRootView: View {
                         ServerSheetItemUi(
                             id: s.id,
                             name: s.displayName,
-                            subtitle: s.hasValidSession ? "\(s.username) · \(s.activeUrl)" : s.activeUrl,
+                            subtitle: serverActivity.subtitle(for: s),
                             avatarLetter: String(s.displayName.prefix(1)).uppercased(),
                             isGallery: s.isGallery,
                             isSelected: s.id == env.activeServer?.id,
@@ -174,6 +175,11 @@ struct AppRootView: View {
                 )
                 .frame(width: w)
                 .frame(maxHeight: .infinity)
+                .task(id: env.showServerSwitchSheet) {
+                    if env.showServerSwitchSheet {
+                        await serverActivity.refresh(env.sessionStore.servers, client: env.apiClient)
+                    }
+                }
             }
             .frame(width: w)
             .frame(maxHeight: .infinity)

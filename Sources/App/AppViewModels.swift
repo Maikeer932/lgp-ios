@@ -708,7 +708,9 @@ final class HomeViewModel: ObservableObject {
                 userId: active.userId,
                 initialVisibleCategoryCount: 2
             )
-            let counts = (await countsTask) ?? LibraryItemCounts()
+            let fetchedCounts = await countsTask
+            if let fetchedCounts { ServerActivityStore.shared.record(fetchedCounts, for: active) }
+            let counts = fetchedCounts ?? LibraryItemCounts()
             let showcase = await loadShowcase(userId: active.userId, views: visible.views, isGallery: active.isGallery)
 
             // 将展台与分类行一次性发布，避免 showcaseItems 为空时 LazyVStack 把屏外分类行提前压进首屏触发多余 Latest 请求
@@ -769,7 +771,9 @@ final class HomeViewModel: ObservableObject {
                 userId: active.userId,
                 initialVisibleCategoryCount: 2
             )
-            let counts = (await countsTask) ?? LibraryItemCounts()
+            let fetchedCounts = await countsTask
+            if let fetchedCounts { ServerActivityStore.shared.record(fetchedCounts, for: active) }
+            let counts = fetchedCounts ?? LibraryItemCounts()
             let showcase = await loadShowcase(userId: active.userId, views: visible.views, isGallery: active.isGallery)
 
             self.showcaseItems = showcase.items

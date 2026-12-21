@@ -85,9 +85,7 @@ enum AppRoute: Hashable {
 
 private var kFullScreenPopKey: UInt8 = 0
 
-/// 隐藏系统 NavigationBar 后支持：
-/// 1. 全屏任意位置右滑跟手返回（复用系统原生 handleNavigationTransition，横向滚动容器未到左端时自动让路）；
-/// 2. 页面处于顶部时向下拉触发返回（自动避开带 UIRefreshControl 下拉刷新的页面）。
+/// 隐藏导航栏后只保留横向右滑返回，纵向手势交给滚动和刷新。
 struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> PopEnablerController {
         PopEnablerController()
@@ -95,17 +93,7 @@ struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
 
     func updateUIViewController(_ uiViewController: PopEnablerController, context: Context) {}
 
-    final class PopEnablerController: UIViewController, UIGestureRecognizerDelegate {
-        private lazy var pullDownPopRecognizer: UIPanGestureRecognizer = {
-            let p = UIPanGestureRecognizer(target: self, action: #selector(handlePullDownPop(_:)))
-            p.delegate = self
-            p.cancelsTouchesInView = false
-            return p
-        }()
-        private var pullStartedAtTop: Bool = false
-        private var pullHasRefreshControl: Bool = false
-        private weak var pullHostView: UIView?
-
+    final class PopEnablerController: UIViewController {
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
             enablePopGestures()
@@ -119,11 +107,6 @@ struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
         private func enablePopGestures() {
             guard let nav = navigationController else { return }
             installFullScreenSwipeBack(on: nav)
-            if let host = parent?.view, pullHostView !== host {
-                pullHostView?.removeGestureRecognizer(pullDownPopRecognizer)
-                host.addGestureRecognizer(pullDownPopRecognizer)
-                pullHostView = host
-            }
         }
 
         private func installFullScreenSwipeBack(on nav: UINavigationController) {
@@ -133,65 +116,6 @@ struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
             }
             let bridge = FullScreenPopBridge(nav: nav)
             objc_setAssociatedObject(nav, &kFullScreenPopKey, bridge, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-        }
-
-        @objc private func handlePullDownPop(_ gr: UIPanGestureRecognizer) {
-            guard let nav = navigationController, nav.viewControllers.count > 1, nav.transitionCoordinator == nil else {
-                return
-            }
-            guard let host = pullHostView else { return }
-            switch gr.state {
-            case .began:
-                let sv = findVerticalScrollView(in: host)
-                pullHasRefreshControl = (sv?.refreshControl != nil)
-                if let sv {
-                    let topOffset = sv.contentOffset.y + sv.adjustedContentInset.top
-                    pullStartedAtTop = topOffset <= 4.0
-                } else {
-                    pullStartedAtTop = true
-                }
-            case .ended:
-                guard pullStartedAtTop, !pullHasRefreshControl else { return }
-                let t = gr.translation(in: host)
-                let v = gr.velocity(in: host)
-                let verticalDominant = t.y > 0 && abs(t.y) > abs(t.x) * 1.35
-                let passedThreshold = t.y > 105 || (t.y > 72 && v.y > 650)
-                if verticalDominant && passedThreshold {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    nav.popViewController(animated: true)
-                }
-                pullStartedAtTop = false
-            case .cancelled, .failed:
-                pullStartedAtTop = false
-            default:
-                break
-            }
-        }
-
-        private func findVerticalScrollView(in root: UIView) -> UIScrollView? {
-            if let sv = root as? UIScrollView,
-               sv.isScrollEnabled,
-               sv.bounds.height > 120,
-               sv.contentSize.height >= sv.bounds.height * 0.7 || sv.alwaysBounceVertical {
-                return sv
-            }
-            for sub in root.subviews {
-                if let found = findVerticalScrollView(in: sub) {
-                    return found
-                }
-            }
-            return nil
-        }
-
-        func gestureRecognizer(
-            _ gestureRecognizer: UIGestureRecognizer,
-            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
-        ) -> Bool {
-            gestureRecognizer === pullDownPopRecognizer
-        }
-
-        deinit {
-            pullHostView?.removeGestureRecognizer(pullDownPopRecognizer)
         }
     }
 }
