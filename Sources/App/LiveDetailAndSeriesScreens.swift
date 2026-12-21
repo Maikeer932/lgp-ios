@@ -9,7 +9,6 @@ struct LiveDetailScreen: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var photoViewerIndex: Int? = nil
-    @State private var pushTransitionSettled: Bool = false
     @State private var didLogBodyBuild: Bool = false
     @State private var suppressPrewarmAfterDismiss: Bool = false
 
@@ -43,9 +42,7 @@ struct LiveDetailScreen: View {
         }()
         let heroFallbackColor = env.heroFallbackColor(itemId: vm.itemId, thumbURL: cardThumbURL)
 
-        // M2-C：push 动画期间延迟动态取色，动画结束后再计算氛围光晕
         let ambientSampleURL: URL? = {
-            guard pushTransitionSettled else { return nil }
             if let item {
                 return env.apiClient.primaryImageURL(for: item, maxWidth: 180, preferThumb: false)
             }
@@ -144,10 +141,10 @@ struct LiveDetailScreen: View {
                 isFavorite: vm.isFavorite,
                 isPlayed: vm.isPlayed,
                 overview: overview,
-                cast: pushTransitionSettled ? castList : [],
-                stills: pushTransitionSettled ? stillsList : [],
-                similarItems: pushTransitionSettled ? similarList : [],
-                infoTable: pushTransitionSettled ? infoTable : DetailInfoTableUi(),
+                cast: castList,
+                stills: stillsList,
+                similarItems: similarList,
+                infoTable: infoTable,
                 posterURL: posterURL,
                 ambientSampleURL: ambientSampleURL,
                 heroFallbackColor: heroFallbackColor,
@@ -269,7 +266,7 @@ struct LiveDetailScreen: View {
             if suppressPrewarmAfterDismiss {
                 suppressPrewarmAfterDismiss = false
             } else if env.presentedPlayback == nil {
-                // 0ms 兜底抢跑预热（若 navigateToItem 已启动则内部直接幂等跳过，不等 320ms 动画与详情接口）
+                // 0ms 兜底抢跑预热（若 navigateToItem 已启动则内部直接幂等跳过，不等详情接口）
                 let rTicks = vm.localResumeTicksOverride ?? vm.item?.userData?.playbackPositionTicks ?? vm.preview?.playbackPositionTicks ?? 0
                 let totalTicks = vm.item?.runTimeTicks ?? vm.preview?.runTimeTicks ?? 0
                 PlaybackPrewarmer.shared.prewarmDetail(
@@ -310,14 +307,7 @@ struct LiveDetailScreen: View {
             }
         }
         .task(id: vm.itemId) {
-            pushTransitionSettled = false
-            async let loadTask: Void = vm.ensureLoaded()
-            try? await Task.sleep(nanoseconds: 320_000_000)
-            await Task.yield()
-            if !Task.isCancelled {
-                pushTransitionSettled = true
-            }
-            await loadTask
+            await vm.ensureLoaded()
         }
         .id(vm.itemId)
         .defersSystemGestures(on: .bottom)
@@ -333,7 +323,6 @@ struct LiveSeriesScreen: View {
     var containerWidth: CGFloat = 393
     @Environment(\.dismiss) private var dismiss
     @State private var photoViewerIndex: Int? = nil
-    @State private var pushTransitionSettled: Bool = false
 
     var body: some View {
         let series = vm.series
@@ -455,17 +444,17 @@ struct LiveSeriesScreen: View {
                 officialRating: series?.officialRating,
                 primaryButtonText: primaryAction?.label ?? "播放第 1 集",
                 overview: DetailPolicies.cleanOverview(series?.overview),
-                seasons: pushTransitionSettled ? seasons : [],
+                seasons: seasons,
                 selectedSeason: vm.selectedSeason,
-                episodes: pushTransitionSettled ? episodeCells : [],
-                stills: pushTransitionSettled ? stillsList : [],
-                similarItems: pushTransitionSettled ? similarList : [],
-                infoPairs: pushTransitionSettled ? infoPairs : [],
+                episodes: episodeCells,
+                stills: stillsList,
+                similarItems: similarList,
+                infoPairs: infoPairs,
                 showWatchTogether: showWatchTogether,
                 isFavorite: vm.isFavorite,
                 isPlayed: vm.isPlayed,
                 posterURL: posterURL,
-                ambientSampleURL: pushTransitionSettled ? ambientURL : nil,
+                ambientSampleURL: ambientURL,
                 heroFallbackColor: heroFallbackColor,
                 posterAspectRatio: series?.primaryImageAspectRatio ?? preview?.primaryImageAspectRatio,
                 containerWidth: containerWidth,
@@ -569,28 +558,24 @@ struct LiveSeriesScreen: View {
                 }
             }
         }
+        .onDisappear {
+            if env.presentedPlayback == nil, let ep = primaryAction?.episode {
+                PlaybackPrewarmer.shared.cancelDetailPrewarm(itemId: ep.id)
+            }
+        }
         .task(id: vm.seriesId) {
-            pushTransitionSettled = false
-            async let loadTask: Void = vm.ensureLoaded()
-            try? await Task.sleep(nanoseconds: 320_000_000)
-            await Task.yield()
-            if !Task.isCancelled {
-                pushTransitionSettled = true
-            }
-            await loadTask
-            if !Task.isCancelled {
-                let sorted = EpisodeNavigation.sortEpisodes(vm.allEpisodes)
-                let action = SeriesEpisodePickerPolicy.resolvePrimaryAction(sorted)
-                if let ep = action?.episode {
-                    PlaybackPrewarmer.shared.prewarmDetail(
-                        itemId: ep.id,
-                        apiClient: env.apiClient,
-                        sessionStore: env.sessionStore,
-                        resumeTicks: ep.userData?.playbackPositionTicks ?? 0,
-                        runTimeTicks: ep.runTimeTicks ?? 0
-                    )
-                }
-            }
+            await vm.ensureLoaded()
+        }
+        // 剧集数据就绪即可预热，不等相关推荐接口返回。
+        .task(id: primaryAction?.episode.id) {
+            guard !Task.isCancelled, env.presentedPlayback == nil, let ep = primaryAction?.episode else { return }
+            PlaybackPrewarmer.shared.prewarmDetail(
+                itemId: ep.id,
+                apiClient: env.apiClient,
+                sessionStore: env.sessionStore,
+                resumeTicks: ep.userData?.playbackPositionTicks ?? 0,
+                runTimeTicks: ep.runTimeTicks ?? 0
+            )
         }
         .defersSystemGestures(on: .bottom)
         .lgHideNavBarWithSwipeBack()

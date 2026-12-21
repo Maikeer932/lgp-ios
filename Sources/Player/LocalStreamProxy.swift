@@ -54,6 +54,7 @@ final class LocalStreamProxy: @unchecked Sendable {
     private var connSessionIds: [ObjectIdentifier: String] = [:]
     private var consecutiveTimeoutsByItem: [String: Int] = [:]
     private var upstreamBytesByItem: [String: Int64] = [:]
+    private var resumeWarm: InFlightHeadPrewarm?
     private var inflightHeadPrewarms: [String: InFlightHeadPrewarm] = [:]
     private var prewarmStartedAtByItem: [String: TimeInterval] = [:]
     private var prewarmCompletedAtByItem: [String: TimeInterval] = [:]
@@ -399,7 +400,8 @@ final class LocalStreamProxy: @unchecked Sendable {
         activeConnections.removeAll()
         sessionActiveConns.removeAll()
         connSessionIds.removeAll()
-        let heads = Array(inflightHeadPrewarms.values)
+        let heads = Array(inflightHeadPrewarms.values) + [resumeWarm].compactMap { $0 }
+        resumeWarm = nil
         inflightHeadPrewarms.removeAll()
         lock.unlock()
 
@@ -410,10 +412,24 @@ final class LocalStreamProxy: @unchecked Sendable {
         for h in heads { h.cancel() }
     }
 
+    func discardPrewarm(itemId: String) {
+        lock.lock()
+        let head = inflightHeadPrewarms.removeValue(forKey: itemId)
+        let window = resumeWarm?.itemId == itemId ? resumeWarm : nil
+        if window != nil { resumeWarm = nil }
+        lock.unlock()
+        head?.cancel()
+        window?.cancel()
+    }
+
     /// S3：开始播放某部片时，取消其他影片的残留预热任务，但保留当前影片正在进行的头部预热以便直接接管。
     func cancelPrewarms(exceptItemId: String) {
         lock.lock()
         var headsToCancel: [InFlightHeadPrewarm] = []
+        if let warm = resumeWarm, warm.itemId != exceptItemId {
+            headsToCancel.append(warm)
+            resumeWarm = nil
+        }
         for (k, v) in inflightHeadPrewarms where k != exceptItemId {
             headsToCancel.append(v)
         }
@@ -460,14 +476,13 @@ final class LocalStreamProxy: @unchecked Sendable {
                 }
             }
         }
-        let staleHead = inflightHeadPrewarms.removeValue(forKey: itemId)
         lock.unlock()
+        discardPrewarm(itemId: itemId)
 
         for r in relaysToCancel { r.cancelActiveTask() }
         for st in streamersToCancel { st.cancel() }
         for t in tasksToCancel { t.cancel() }
         for c in connsToCancel { c.cancel() }
-        staleHead?.cancel()
     }
 
     /// S4：新 Range 请求到达时，立刻清理同会话下处于回压挂起状态或距离新起点过远的旧上游连接（避免连续拖拽留下多条上游流抢带宽，同时不误杀起播时的头/尾元信息探测）。
@@ -710,7 +725,8 @@ final class LocalStreamProxy: @unchecked Sendable {
         etag: String?,
         lastModified: String?,
         container: String? = nil,
-        isResume: Bool = false
+        isResume: Bool = false,
+        resumeRange: ClosedRange<Int64>? = nil
     ) {
         _ = container
         let baseHeadBytes: Int64 = 1536 * 1024
@@ -723,12 +739,27 @@ final class LocalStreamProxy: @unchecked Sendable {
         let cacheKeyForRedirect = redirectCacheKey ?? streamURL.absoluteString
         let effectiveURL = PlaybackPrewarmer.shared.redirectCache.get(key: cacheKeyForRedirect)?.finalURL ?? streamURL
 
+        // 仅保留一份短期续播窗口。优先下载文件头，真实播放永远不等估算窗口。
+        let window = resumeRange.map { range in
+            InFlightHeadPrewarm(itemId: itemId, streamURL: effectiveURL,
+                redirectCacheKey: cacheKeyForRedirect, headers: headers, rangeStart: range.lowerBound,
+                headEndInclusive: range.upperBound, initialTotalLength: totalLength,
+                initialEtag: etag, initialLastModified: lastModified,
+                onCompleted: { _, _, _, _, _ in })
+        }
+        lock.lock()
+        let oldWindow = resumeWarm
+        resumeWarm = window
+        lock.unlock()
+        oldWindow?.cancel()
+
         if let totalLength, totalLength > 0,
            let cachedHead = rangeCache.read(cacheKey: itemId, offset: 0, maxLength: Int(headTarget)),
            Int64(cachedHead.count) >= headTarget {
             lock.lock()
             prewarmCompletedAtByItem[itemId] = ProcessInfo.processInfo.systemUptime
             lock.unlock()
+            window?.start()
             return
         }
 
@@ -741,7 +772,7 @@ final class LocalStreamProxy: @unchecked Sendable {
             initialTotalLength: totalLength,
             initialEtag: etag,
             initialLastModified: lastModified,
-            onCompleted: { [weak self] data, resolvedTotal, resolvedEtag, resolvedLastMod, succeeded in
+            onCompleted: { [weak self, weak window] data, resolvedTotal, resolvedEtag, resolvedLastMod, succeeded in
                 guard let self else { return }
                 if succeeded && !data.isEmpty {
                     let finalTotal = resolvedTotal ?? totalLength ?? Int64(data.count)
@@ -756,6 +787,9 @@ final class LocalStreamProxy: @unchecked Sendable {
                     self.lock.lock()
                     self.prewarmCompletedAtByItem[itemId] = ProcessInfo.processInfo.systemUptime
                     self.lock.unlock()
+                    if let window, PlaybackPrewarmer.shared.prewarmAgeMs(for: itemId) >= 0 {
+                        window.start()
+                    }
                 }
                 self.emitOpenTrace("[E2E] OPENTRACE proxy prewarm head=\(data.count) resume=\(isResume ? 1 : 0) ok=\(succeeded ? 1 : 0)")
             }
@@ -1067,8 +1101,11 @@ final class LocalStreamProxy: @unchecked Sendable {
             ? activeHeadPrewarm(for: session.itemId)?.readyRange(
                 session: session, start: reqStart, end: targetEnd, total: total
             ) : nil
+        let resumeBytes = reqStart > 0 ? lock.withLock { resumeWarm }?.resumeBytes(
+            session: session, start: reqStart, end: targetEnd, total: total
+        ) : nil
         let probeMax = Int(min(totalToSend, Int64(2 * 1024 * 1024)))
-        if let firstChunk = readyHead ?? session.indexCache?.read(start: reqStart, end: targetEnd, total: total) ?? readFromAnyCache(cacheKey: session.cacheKey, offset: reqStart, maxLength: probeMax),
+        if let firstChunk = resumeBytes ?? readyHead ?? session.indexCache?.read(start: reqStart, end: targetEnd, total: total) ?? readFromAnyCache(cacheKey: session.cacheKey, offset: reqStart, maxLength: probeMax),
            !firstChunk.isEmpty {
             var cachedChunks: [Data] = []
             var cursor = reqStart
@@ -1949,7 +1986,8 @@ enum BufferedHeadRange {
 
 /// 流式头部预热下载器，支持播放时接管已到达与后续字节。
 private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let itemId: String
+    let itemId: String
+    private let rangeStart: Int64
     private let streamURL: URL
     private let redirectCacheKey: String
     private let headers: [String: String]
@@ -1976,6 +2014,7 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
         streamURL: URL,
         redirectCacheKey: String,
         headers: [String: String],
+        rangeStart: Int64 = 0,
         headEndInclusive: Int64,
         initialTotalLength: Int64?,
         initialEtag: String?,
@@ -1986,6 +2025,7 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
         self.streamURL = streamURL
         self.redirectCacheKey = redirectCacheKey
         self.headers = headers
+        self.rangeStart = rangeStart
         self.headEndInclusive = max(0, headEndInclusive)
         self.totalLength = (initialTotalLength ?? 0) > 0 ? initialTotalLength : nil
         self.etag = initialEtag
@@ -1999,7 +2039,8 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
         req.httpMethod = "GET"
         req.timeoutInterval = PlaybackStartupPolicy.upstreamTimeout
         req.assumesHTTP3Capable = false
-        req.setValue("bytes=0-\(headEndInclusive)", forHTTPHeaderField: "Range")
+        req.setValue("bytes=\(rangeStart)-\(headEndInclusive)", forHTTPHeaderField: "Range")
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         for (k, v) in headers {
             req.setValue(v, forHTTPHeaderField: k)
         }
@@ -2008,6 +2049,7 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
         cfg.timeoutIntervalForResource = 25.0
         let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
         let t = s.dataTask(with: req)
+        if rangeStart > 0 { t.priority = URLSessionTask.lowPriority }
         lock.lock()
         if cancelled {
             lock.unlock()
@@ -2055,6 +2097,18 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
 
     func matches(_ session: LocalStreamProxy.SessionConfig) -> Bool {
         session.itemId == itemId && session.upstreamURL.absoluteString == redirectCacheKey && session.headers == headers
+    }
+
+    func resumeBytes(session: LocalStreamProxy.SessionConfig, start: Int64, end: Int64, total: Int64) -> Data? {
+        guard rangeStart > 0, start >= rangeStart, start <= headEndInclusive, end >= start,
+              session.isGallery, matches(session) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !cancelled, !failed, total == totalLength, headContentRange != nil else { return nil }
+        let lower = Int(start - rangeStart)
+        let upper = min(buffer.count, Int(min(end, headEndInclusive) - rangeStart + 1))
+        guard lower < upper else { return nil }
+        return buffer.subdata(in: lower..<upper)
     }
 
     func readyRange(session: LocalStreamProxy.SessionConfig, start: Int64, end: Int64, total: Int64) -> Data? {
@@ -2164,6 +2218,15 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
             return
         }
         let parsedTotal = PlaybackPrewarmer.parseTotalLength(from: http)
+        if rangeStart > 0 {
+            guard http.statusCode == 206, let parsedTotal, parsedTotal == totalLength,
+                  http.value(forHTTPHeaderField: "Content-Range") == "bytes \(rangeStart)-\(headEndInclusive)/\(parsedTotal)",
+                  (http.value(forHTTPHeaderField: "Content-Encoding") ?? "identity").lowercased() == "identity"
+            else { completionHandler(.cancel); return }
+            lock.withLock { headContentRange = http.value(forHTTPHeaderField: "Content-Range") }
+            completionHandler(.allow)
+            return
+        }
         let resolvedURL = http.url ?? streamURL
         let respEtag = http.value(forHTTPHeaderField: "ETag")
         let respLastMod = http.value(forHTTPHeaderField: "Last-Modified")
@@ -2208,6 +2271,12 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
             lock.unlock()
             return
         }
+        if rangeStart > 0 && Int64(data.count) > headEndInclusive - rangeStart + 1 - Int64(buffer.count) {
+            failed = true
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
         buffer.append(data)
         let waiters = dataWaiters
         dataWaiters.removeAll()
@@ -2220,7 +2289,7 @@ private final class InFlightHeadPrewarm: NSObject, URLSessionDataDelegate, @unch
         lock.lock()
         let wasCancelled = cancelled
         finished = true
-        if error != nil && !wasCancelled && buffer.isEmpty {
+        if error != nil && !wasCancelled && (buffer.isEmpty || rangeStart > 0) {
             failed = true
         }
         let capturedData = buffer

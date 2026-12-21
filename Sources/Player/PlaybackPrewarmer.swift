@@ -115,10 +115,11 @@ final class PlaybackPrewarmer: @unchecked Sendable {
         guard !itemId.isEmpty else { return }
         guard let active = sessionStore.activeServer, active.isGallery, active.hasValidSession else { return }
         let authHeader = sessionStore.currentAuthHeader()
+        let useProxy = sessionStore.isLocalProxyEnabled
         begin(itemId: itemId, server: active, fetch: {
             try await apiClient.getPlaybackInfo(userId: active.userId, itemId: itemId, reason: .prefetch)
         }, prewarmHead: { info in
-            guard let source = info.mediaSources.first else { return }
+            guard useProxy, let source = info.mediaSources.first else { return }
             let resolved = PlaybackStreamResolver.resolve(
                 baseUrl: active.activeUrl,
                 itemId: itemId,
@@ -137,7 +138,9 @@ final class PlaybackPrewarmer: @unchecked Sendable {
                 etag: nil,
                 lastModified: nil,
                 container: source.container ?? (source.path as NSString?)?.pathExtension,
-                isResume: resumeTicks > 0
+                isResume: resumeTicks > 0,
+                resumeRange: ResumeWarmRange.plan(total: source.size, ticks: resumeTicks,
+                                                  duration: source.runTimeTicks ?? runTimeTicks)
             )
         })
     }
@@ -154,7 +157,11 @@ final class PlaybackPrewarmer: @unchecked Sendable {
         defer { lock.unlock() }
         let started = now()
         if let entry, entry.key == key, started - entry.started < lifetime { return }
-        entry?.cancel()
+        if let previous = entry {
+            previous.cancel()
+            LocalStreamProxy.shared.discardPrewarm(itemId: previous.key.itemId)
+        }
+        let tap = ProcessInfo.processInfo.systemUptime
         let metadata = Task<PlaybackInfoResponse?, Never> {
             guard !Task.isCancelled else { return nil }
             return try? await fetch()
@@ -165,7 +172,12 @@ final class PlaybackPrewarmer: @unchecked Sendable {
                 return
             }
             guard !Task.isCancelled else { return }
-            do { try await Task.sleep(nanoseconds: 1_600_000_000) } catch { return }
+            // 从进入详情开始计时，慢元数据请求不再额外等待；快速划过时仍可取消。
+            let elapsed = ProcessInfo.processInfo.systemUptime - tap
+            if elapsed < 0.20 {
+                do { try await Task.sleep(nanoseconds: UInt64((0.20 - max(0, elapsed)) * 1e9)) }
+                catch { return }
+            }
             guard !Task.isCancelled else { return }
             prewarmHead(info)
         }
@@ -184,6 +196,7 @@ final class PlaybackPrewarmer: @unchecked Sendable {
         if entry?.key.itemId == itemId {
             entry?.cancel()
             entry = nil
+            LocalStreamProxy.shared.discardPrewarm(itemId: itemId)
         }
     }
 

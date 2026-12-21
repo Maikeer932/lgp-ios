@@ -41,4 +41,27 @@ final class PlaybackPrewarmerTests: XCTestCase {
             XCTAssertNil(hit)
         }
     }
+
+    func testPrewarmStartsAfterShortDwellAndHandoffKeepsMetadata() async {
+        let warm = PlaybackPrewarmer()
+        let ready = expectation(description: "head started")
+        warm.begin(itemId: "dwell", server: profile, fetch: {
+            PlaybackInfoResponse(playSessionId: "warm")
+        }, prewarmHead: { _ in ready.fulfill() })
+        await fulfillment(of: [ready], timeout: 1)
+        let hit = await warm.consumePrewarmedPlayback(itemId: "dwell", server: profile)
+        XCTAssertEqual(hit?.playSessionId, "warm")
+    }
+
+    func testResumeWindowUsesRewindAndStaysInsideFile() {
+        let mb: Int64 = 1_048_576
+        let tick: Int64 = 10_000_000
+        let range = ResumeWarmRange.plan(total: 100 * mb, ticks: 53 * tick, duration: 100 * tick)
+        XCTAssertEqual(range?.lowerBound, 50 * mb - mb / 2)
+        XCTAssertEqual(range?.upperBound, 50 * mb + mb / 2 - 1)
+        XCTAssertNil(ResumeWarmRange.plan(total: nil, ticks: 53 * tick, duration: 100 * tick))
+        XCTAssertNil(ResumeWarmRange.plan(total: 100 * mb, ticks: 1, duration: 100 * tick))
+        XCTAssertNil(ResumeWarmRange.plan(total: 100 * mb, ticks: 53 * tick, duration: 0))
+        XCTAssertNil(ResumeWarmRange.plan(total: 100 * mb, ticks: 100 * tick, duration: 100 * tick))
+    }
 }

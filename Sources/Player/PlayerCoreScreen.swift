@@ -595,6 +595,10 @@ struct PlayerCoreScreen: View {
                 fullscreenAspect: currentScreenFullscreenAspect
             )
         }
+        .onChange(of: canAutoHideOverlay) { allowed in
+            if allowed { scheduleOverlayAutoHide() }
+            else { overlayAutoHideTask?.cancel() }
+        }
         .onChange(of: controller.isPaused) { paused in
             let allowAutoPip = !paused && controller.errorMessage == nil
             controller.autoPipEnabled = allowAutoPip
@@ -859,6 +863,7 @@ struct PlayerCoreScreen: View {
                         draggingProgress = newVal
                         overlayAutoHideTask?.cancel()
                     },
+                    onDragReset: { draggingProgress = nil },
                     onEnded: { target in
                         if isRestrictedMemberNow {
                             draggingProgress = nil
@@ -871,6 +876,10 @@ struct PlayerCoreScreen: View {
                         scheduleOverlayAutoHide()
                     }
                 )
+                .allowsHitTesting(controller.durationSeconds > 0)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("播放进度")
+                .accessibilityValue(TimeTicks.formatSeconds(Int64(displayPos)))
                 .accessibilityIdentifier("player_seek_slider")
 
                 Text(TimeTicks.formatSeconds(Int64(controller.durationSeconds)))
@@ -1030,18 +1039,23 @@ struct PlayerCoreScreen: View {
         }
     }
 
+    // 从首帧可见、手势结束或菜单关闭后重新计时，避免等待起播时用尽操作时间。
+    private var canAutoHideOverlay: Bool {
+        showOverlay && !isScreenLocked && controller.playbackRestarted
+            && !controller.isLoading && !controller.isBuffering && !controller.isPaused
+            && !showTrackSheet && !showSpeedSheet && !showMembersSheet && !showHostLeaveConfirm
+            && draggingProgress == nil && seekGesturePrimary == nil
+            && levelHudText == nil && longPressSpeedBadge == nil
+    }
+
     private func scheduleOverlayAutoHide() {
         overlayAutoHideTask?.cancel()
-        overlayAutoHideTask = Task {
+        guard canAutoHideOverlay else { return }
+        overlayAutoHideTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard !Task.isCancelled else { return }
-            await MainActor.run {
-                if showOverlay && !isScreenLocked && !showTrackSheet && !showSpeedSheet && draggingProgress == nil && !controller.isPaused {
-                    withAnimation(LgMotion.fadeFast) {
-                        showOverlay = false
-                    }
-                }
-            }
+            guard canAutoHideOverlay else { return }
+            withAnimation(LgMotion.fadeFast) { showOverlay = false }
         }
     }
 
@@ -1261,9 +1275,10 @@ private struct PlayerSeekBar: View {
     let bufferedSeconds: Double
     let duration: Double
     var onChanged: (Double) -> Void
+    var onDragReset: () -> Void
     var onEnded: (Double) -> Void
 
-    @State private var isDragging: Bool = false
+    @GestureState private var isDragging: Bool = false
 
     private var fraction: CGFloat {
         guard duration > 0 else { return 0 }
@@ -1307,18 +1322,22 @@ private struct PlayerSeekBar: View {
             .contentShape(Rectangle())
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($isDragging) { _, active, _ in active = true }
                     .onChanged { g in
-                        isDragging = true
                         let pct = min(max(Double(g.location.x / w), 0), 1)
                         onChanged(pct * duration)
                     }
                     .onEnded { g in
-                        isDragging = false
                         let pct = min(max(Double(g.location.x / w), 0), 1)
                         onEnded(pct * duration)
                     }
             )
         }
         .frame(height: 44)
+        // 系统中断拖动时不会调用 onEnded，清除预览且不提交跳转。
+        .onChange(of: isDragging) { active in
+            if !active { onDragReset() }
+        }
+        .onDisappear { onDragReset() }
     }
 }

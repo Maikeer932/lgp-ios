@@ -466,6 +466,36 @@ final class LocalStreamProxyTests: XCTestCase {
         XCTAssertEqual(LgImageCache.shared.cacheKeyPrefix(for: nil), "none")
     }
 
+    func testResumeWindowOnlySuppliesExactBytesThenContinuesAtBoundary() async throws {
+        let dir = makeTempDir("resume_window")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ShortTermRangeCache(directory: dir)
+        let start = 5 * 1024 * 1024
+        let payload = Data(repeating: 0, count: start) + Data((0..<8192).map { UInt8($0 % 251) })
+        let length = Int64(payload.count)
+        let upstream = try LoopbackMockUpstreamServer(payload: payload)
+        defer { upstream.stop() }
+        let proxy = LocalStreamProxy(rangeCache: cache)
+        defer { proxy.abortActiveUpstreams() }
+        cache.write(cacheKey: "resume", offset: 0, data: Data(payload.prefix(1536 * 1024)), totalLength: length)
+        proxy.prewarmHead(itemId: "resume", streamURL: upstream.url, headers: [:],
+                          totalLength: length, etag: nil, lastModified: nil, isResume: true,
+                          resumeRange: Int64(start)...Int64(start + 4095))
+        let local = await proxy.registerSession(itemId: "resume", upstreamURL: upstream.url, headers: [:],
+                                                isGallery: true, knownTotalLength: length)
+        for _ in 0..<100 {
+            if !upstream.receivedRanges.isEmpty { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        var req = URLRequest(url: try XCTUnwrap(local), timeoutInterval: 5)
+        req.setValue("bytes=\(start + 13)-", forHTTPHeaderField: "Range")
+        let (data, response) = try await URLSession.shared.data(for: req)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 206)
+        XCTAssertEqual(data, Data(payload.dropFirst(start + 13)))
+        XCTAssertEqual(upstream.receivedRanges, ["bytes=\(start)-\(start + 4095)", "bytes=\(start + 4096)-"])
+    }
+
     func testContinuationStartsBeforeHeadFinishesAndPreservesWireOrder() async throws {
         let dir = makeTempDir("head_gate")
         defer { try? FileManager.default.removeItem(at: dir) }

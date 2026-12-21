@@ -205,3 +205,17 @@ enum LongPressSpeedPolicy {
         return min(tiers[targetIdx], maxSmoothSpeed)
     }
 }
+
+/// 只决定预读范围，绝不用于定位。可变码率下若真实 Range 不重合，照常回源。
+enum ResumeWarmRange {
+    static func plan(total: Int64?, ticks: Int64, duration: Int64) -> ClosedRange<Int64>? {
+        guard let total, total > 0, ticks > 300_000_000, duration > ticks else { return nil }
+        let start = ResumeOffsetPolicy.effectiveStartSeconds(resumePositionTicks: ticks)
+        let fraction = start / TimeTicks.ticksToSeconds(duration)
+        guard fraction > 0, fraction < 1, total < Int64.max / 2 else { return nil }
+        let offset = Int64(Double(total) * fraction)
+        let first = offset - 512 * 1024
+        guard first > 4 * 1024 * 1024, offset < total else { return nil }
+        return first...min(total - 1, first + 1024 * 1024 - 1)
+    }
+}
