@@ -919,34 +919,32 @@ struct PlayerCoreScreen: View {
     private var hostLeaveConfirmSheet: some View {
         LgBottomSheet(
             isPresented: $showHostLeaveConfirm,
-            title: "退出一起看",
+            showHeader: false,
             fitContent: true,
             maxHeightRatio: 0.56
         ) {
-            VStack(alignment: .leading, spacing: 14) {
-                LgGroupedSection(footer: hostLeaveConfirmMessage) {
-                    LgGroupedRow(
-                        title: "退出房间",
-                        leadingSystemImage: "rectangle.portrait.and.arrow.right",
-                        leadingIconTint: LgColors.danger,
-                        titleColor: LgColors.danger,
-                        showDivider: true,
-                        onClick: {
-                            showHostLeaveConfirm = false
-                            performExitPlayer()
-                        }
-                    )
-                    LgGroupedRow(
-                        title: "留下",
-                        leadingSystemImage: "xmark.circle",
-                        leadingIconTint: LgColors.label2,
-                        showDivider: false,
-                        onClick: { showHostLeaveConfirm = false }
-                    )
-                }
+            VStack(alignment: .leading, spacing: 0) {
+                LgGroupedRow(
+                    title: "退出房间",
+                    subtitle: hostLeaveConfirmMessage,
+                    leadingSystemImage: "rectangle.portrait.and.arrow.right",
+                    leadingIconTint: LgColors.danger,
+                    titleColor: LgColors.danger,
+                    showDivider: true,
+                    onClick: {
+                        showHostLeaveConfirm = false
+                        performExitPlayer()
+                    }
+                )
+                LgGroupedRow(
+                    title: "留下",
+                    leadingSystemImage: "xmark.circle",
+                    leadingIconTint: LgColors.label2,
+                    showDivider: false,
+                    onClick: { showHostLeaveConfirm = false }
+                )
             }
-            .padding(.horizontal, 18)
-            .padding(.bottom, 8)
+            .padding(.vertical, 6)
         }
     }
 
@@ -954,7 +952,7 @@ struct PlayerCoreScreen: View {
     private var speedPopupSheet: some View {
         LgBottomSheet(
             isPresented: $showSpeedSheet,
-            title: "播放倍速",
+            showHeader: false,
             fitContent: true,
             maxHeightRatio: 0.68
         ) {
@@ -1003,7 +1001,7 @@ struct PlayerCoreScreen: View {
     private var trackPopupSheet: some View {
         LgBottomSheet(
             isPresented: $showTrackSheet,
-            title: controller.audioTracks.count > 1 ? "字幕与音轨" : "字幕",
+            showHeader: false,
             fitContent: true,
             maxHeightRatio: 0.68
         ) {

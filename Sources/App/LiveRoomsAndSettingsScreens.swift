@@ -289,6 +289,7 @@ struct SettingsScreenContent: View {
 
     var serverCount = 0
     var serverSummary = ""
+    var serverTimeText: String? = nil
     var serverIcon: String? = nil
     var isGallery = false
     var appIconIndex: Int? = nil
@@ -335,10 +336,19 @@ struct SettingsScreenContent: View {
                                         backgroundColor: isGallery ? LgColors.galleryAvatar : LgColors.otherServerAvatar,
                                         size: 44, fontSize: 17)
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text(serverName).lgTextStyle(LgType.headline).lineLimit(1)
+                                        HStack(alignment: .center, spacing: 8) {
+                                            Text(serverName).lgTextStyle(LgType.headline).lineLimit(1)
+                                            Spacer(minLength: 4)
+                                            if let serverTimeText, !serverTimeText.isEmpty {
+                                                Text(serverTimeText)
+                                                    .lgTextStyle(LgType.caption1, tabularNums: true)
+                                                    .foregroundColor(LgColors.label3)
+                                                    .lineLimit(1)
+                                            }
+                                        }
                                         Text(serverSummary).lgTextStyle(LgType.footnote, tabularNums: true)
                                             .foregroundColor(LgColors.label2)
-                                            .lineLimit(3)
+                                            .lineLimit(2)
                                             .fixedSize(horizontal: false, vertical: true)
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -563,6 +573,7 @@ struct SettingsPlaceholderScreen: View {
 
     var body: some View {
         let active = env.activeServer
+        let activeParts = active.flatMap { activity.parts(for: $0, now: activityNow) }
         let routes = active.map(SettingsRoutePolicy.choices) ?? []
 
         ZStack {
@@ -587,7 +598,8 @@ struct SettingsPlaceholderScreen: View {
                 versionName: env.sessionStore.appVersion,
                 scrollToTopToken: env.scrollToTopToken[.settings, default: 0],
                 serverCount: env.sessionStore.servers.count,
-                serverSummary: active.map { activity.subtitle(for: $0, now: activityNow) } ?? "添加服务器",
+                serverSummary: activeParts?.counts ?? (active != nil ? "未登录" : "添加服务器"),
+                serverTimeText: activeParts?.time,
                 serverIcon: active?.iconUrl,
                 isGallery: active?.isGallery == true,
                 appIconIndex: activeAppIcon,
@@ -651,11 +663,11 @@ struct SettingsPlaceholderScreen: View {
 
             LgBottomSheet(
                 isPresented: $showDecodeSheet,
-                title: "视频解码",
+                showHeader: false,
                 fitContent: true,
                 maxHeightRatio: 0.68
             ) {
-                LgGroupedSection {
+                VStack(spacing: 0) {
                     ForEach(Array(DecodeModeOption.allCases.enumerated()), id: \.element.rawValue) { idx, mode in
                         let selected = mode == decodeMode
                         LgGroupedRow(
@@ -671,17 +683,16 @@ struct SettingsPlaceholderScreen: View {
                         )
                     }
                 }
-                .padding(.horizontal, 18)
-                .padding(.bottom, 8)
+                .padding(.vertical, 6)
             }
 
             LgBottomSheet(
                 isPresented: $showSubtitleSheet,
-                title: "字幕偏好",
+                showHeader: false,
                 fitContent: true,
                 maxHeightRatio: 0.68
             ) {
-                LgGroupedSection {
+                VStack(spacing: 0) {
                     ForEach(Array(SubtitlePreference.allCases.enumerated()), id: \.element.rawValue) { idx, pref in
                         let selected = pref == subtitlePref
                         LgGroupedRow(
@@ -697,17 +708,16 @@ struct SettingsPlaceholderScreen: View {
                         )
                     }
                 }
-                .padding(.horizontal, 18)
-                .padding(.bottom, 8)
+                .padding(.vertical, 6)
             }
 
             LgBottomSheet(
                 isPresented: $showSpeedSheet,
-                title: "长按倍速",
+                showHeader: false,
                 fitContent: true,
                 maxHeightRatio: 0.68
             ) {
-                LgGroupedSection {
+                VStack(spacing: 0) {
                     ForEach(Array(SessionStore.allowedLongPressSpeeds.enumerated()), id: \.element) { idx, spd in
                         let selected = abs(spd - longPressSpeed) < 0.01
                         LgGroupedRow(
@@ -723,17 +733,16 @@ struct SettingsPlaceholderScreen: View {
                         )
                     }
                 }
-                .padding(.horizontal, 18)
-                .padding(.bottom, 8)
+                .padding(.vertical, 6)
             }
 
             LgBottomSheet(
                 isPresented: $showDoubleTapSheet,
-                title: "双击快进 / 快退",
+                showHeader: false,
                 fitContent: true,
                 maxHeightRatio: 0.68
             ) {
-                LgGroupedSection {
+                VStack(spacing: 0) {
                     ForEach(Array(SessionStore.allowedDoubleTapSeekSeconds.enumerated()), id: \.element) { idx, sec in
                         let selected = sec == doubleTapSeekSec
                         LgGroupedRow(
@@ -749,8 +758,7 @@ struct SettingsPlaceholderScreen: View {
                         )
                     }
                 }
-                .padding(.horizontal, 18)
-                .padding(.bottom, 8)
+                .padding(.vertical, 6)
             }
 
             LgBottomSheet(
@@ -827,40 +835,36 @@ struct SettingsPlaceholderScreen: View {
 
             LgBottomSheet(
                 isPresented: $showCacheSheet,
-                title: "缓存管理",
+                showHeader: false,
                 fitContent: true,
                 maxHeightRatio: 0.56
             ) {
                 let cacheMB = Double(LgImageCache.shared.currentDiskUsageBytes()) / (1024 * 1024)
-                VStack(alignment: .leading, spacing: 14) {
-                    LgGroupedSection(
-                        footer: String(format: "当前图片缓存 %.1f MB。清空将同时清除播放缓存，点空白仅关闭不执行清空。", cacheMB)
-                    ) {
-                        LgGroupedRow(
-                            title: "清空全部缓存",
-                            leadingSystemImage: "trash",
-                            leadingIconTint: LgColors.danger,
-                            titleColor: LgColors.danger,
-                            showDivider: true,
-                            onClick: {
-                                showCacheSheet = false
-                                LgImageCache.shared.clearAll()
-                                ShortTermRangeCache.shared.clearAll()
-                                PlaybackPrewarmer.shared.redirectCache.clearAll()
-                                env.bannerState.show("已清空全部缓存", tone: .success)
-                            }
-                        )
-                        LgGroupedRow(
-                            title: "取消",
-                            leadingSystemImage: "xmark.circle",
-                            leadingIconTint: LgColors.label2,
-                            showDivider: false,
-                            onClick: { showCacheSheet = false }
-                        )
-                    }
+                VStack(alignment: .leading, spacing: 0) {
+                    LgGroupedRow(
+                        title: "清空全部缓存",
+                        subtitle: String(format: "图片缓存 %.1f MB，将同时清除播放缓存", cacheMB),
+                        leadingSystemImage: "trash",
+                        leadingIconTint: LgColors.danger,
+                        titleColor: LgColors.danger,
+                        showDivider: true,
+                        onClick: {
+                            showCacheSheet = false
+                            LgImageCache.shared.clearAll()
+                            ShortTermRangeCache.shared.clearAll()
+                            PlaybackPrewarmer.shared.redirectCache.clearAll()
+                            env.bannerState.show("已清空全部缓存", tone: .success)
+                        }
+                    )
+                    LgGroupedRow(
+                        title: "取消",
+                        leadingSystemImage: "xmark.circle",
+                        leadingIconTint: LgColors.label2,
+                        showDivider: false,
+                        onClick: { showCacheSheet = false }
+                    )
                 }
-                .padding(.horizontal, 18)
-                .padding(.bottom, 8)
+                .padding(.vertical, 6)
             }
 
             LgBottomSheet(
@@ -884,7 +888,7 @@ struct SettingsPlaceholderScreen: View {
                     get: { routeServer != nil },
                     set: { if !$0 { routeServer = nil } }
                 ),
-                title: "播放线路",
+                showHeader: false,
                 fitContent: true,
                 maxHeightRatio: 0.72
             ) {

@@ -28,12 +28,17 @@ final class ServerActivityStore: ObservableObject {
         decimalFormatter.string(from: NSNumber(value: value)) ?? "\(value)"
     }
 
-    static func format(
+    struct ActivityParts: Equatable {
+        let time: String
+        let counts: String
+    }
+
+    static func formatParts(
         watchedAt: Date?,
         movieCount: Int?,
         seriesCount: Int?,
         now: Date = Date()
-    ) -> String {
+    ) -> ActivityParts {
         let time: String
         if let date = watchedAt {
             let elapsed = max(0, Int(now.timeIntervalSince(date)))
@@ -56,16 +61,31 @@ final class ServerActivityStore: ObservableObject {
         } else {
             count = "影片数待同步"
         }
-        return "\(time) · \(count)"
+        return ActivityParts(time: time, counts: count)
     }
 
-    func subtitle(for server: ServerProfile, now: Date = Date()) -> String {
-        guard server.hasValidSession else { return "未登录" }
+    static func format(
+        watchedAt: Date?,
+        movieCount: Int?,
+        seriesCount: Int?,
+        now: Date = Date()
+    ) -> String {
+        let p = formatParts(watchedAt: watchedAt, movieCount: movieCount, seriesCount: seriesCount, now: now)
+        return "\(p.time) · \(p.counts)"
+    }
+
+    func parts(for server: ServerProfile, now: Date = Date()) -> ActivityParts? {
+        guard server.hasValidSession else { return nil }
         let k = key(server)
         let watched = defaults.object(forKey: k + ".watched") as? Date
         let movies = (defaults.object(forKey: k + ".movies") as? NSNumber)?.intValue
         let series = (defaults.object(forKey: k + ".series") as? NSNumber)?.intValue
-        return Self.format(watchedAt: watched, movieCount: movies, seriesCount: series, now: now)
+        return Self.formatParts(watchedAt: watched, movieCount: movies, seriesCount: series, now: now)
+    }
+
+    func subtitle(for server: ServerProfile, now: Date = Date()) -> String {
+        guard let p = parts(for: server, now: now) else { return "未登录" }
+        return "\(p.time) · \(p.counts)"
     }
 
     @MainActor func watched(_ server: ServerProfile, at date: Date = Date()) {

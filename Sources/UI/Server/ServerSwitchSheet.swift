@@ -4,6 +4,7 @@ struct ServerSheetItemUi: Identifiable, Equatable {
     let id: String
     let name: String
     let subtitle: String
+    var timeText: String? = nil
     let avatarLetter: String
     let isGallery: Bool
     let isSelected: Bool
@@ -61,15 +62,24 @@ struct ServerSwitchSheetContent: View {
                                     fontSize: 16
                                 )
 
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(server.name)
-                                        .lgTextStyle(LgType.headline)
-                                        .foregroundColor(LgColors.label)
-                                        .lineLimit(1)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(alignment: .center, spacing: 6) {
+                                        Text(server.name)
+                                            .lgTextStyle(LgType.headline)
+                                            .foregroundColor(LgColors.label)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        if let timeText = server.timeText, !timeText.isEmpty {
+                                            Text(timeText)
+                                                .lgTextStyle(LgType.caption1, tabularNums: true)
+                                                .foregroundColor(LgColors.label3)
+                                                .lineLimit(1)
+                                        }
+                                    }
                                     Text(server.subtitle)
                                         .lgTextStyle(LgType.footnote, tabularNums: true)
                                         .foregroundColor(LgColors.label2)
-                                        .lineLimit(3)
+                                        .lineLimit(2)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                                 Spacer()
@@ -113,7 +123,8 @@ struct ServerSwitchSheetContent: View {
                 Spacer()
             }
             .foregroundColor(LgColors.label)
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
+        .padding(.bottom, 14)
             .frame(height: 52)
             .lgLiquidGlassButton(
                 shape: RoundedRectangle(cornerRadius: 16, style: .continuous),
@@ -122,7 +133,8 @@ struct ServerSwitchSheetContent: View {
                 action: onAddServer
             )
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 14)
     }
 }
 

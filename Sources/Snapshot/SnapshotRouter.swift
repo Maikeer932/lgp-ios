@@ -550,7 +550,8 @@ enum SnapshotRouter {
                         ServerSheetItemUi(
                             id: "gallery",
                             name: "流光画廊",
-                            subtitle: "8分钟前 · 电影 12,846 部 · 剧集 2,391 部",
+                            subtitle: "电影 12,846 部 · 剧集 2,391 部",
+                            timeText: "8分钟前",
                             avatarLetter: "流",
                             isGallery: true,
                             isSelected: true,
@@ -559,7 +560,8 @@ enum SnapshotRouter {
                         ServerSheetItemUi(
                             id: "home",
                             name: "家庭影音服",
-                            subtitle: "2小时前 · 电影 3,420 部 · 剧集 518 部",
+                            subtitle: "电影 3,420 部 · 剧集 518 部",
+                            timeText: "2小时前",
                             avatarLetter: "E",
                             isGallery: false,
                             isSelected: false,
@@ -652,7 +654,8 @@ enum SnapshotRouter {
                     ],
                     diskCacheMB: 42.6,
                     showDiagnostics: false,
-                    serverSummary: "8分钟前 · 电影 12,846 部 · 剧集 2,391 部"
+                    serverSummary: "电影 12,846 部 · 剧集 2,391 部",
+                    serverTimeText: "8分钟前"
                 )
                 LgBottomBar(
                     items: galleryTabs,

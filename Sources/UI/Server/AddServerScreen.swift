@@ -263,8 +263,9 @@ struct ServerManageScreen: View {
                                                 fontSize: 16
                                             )
 
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                HStack(spacing: 6) {
+                                            let activityParts = serverActivity.parts(for: server, now: activityNow)
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                HStack(alignment: .center, spacing: 6) {
                                                     Text(server.displayName)
                                                         .lgTextStyle(LgType.headline)
                                                         .foregroundColor(LgColors.label)
@@ -278,11 +279,18 @@ struct ServerManageScreen: View {
                                                             .background(LgColors.success.opacity(0.16))
                                                             .clipShape(Capsule(style: .continuous))
                                                     }
+                                                    Spacer(minLength: 4)
+                                                    if let timeText = activityParts?.time {
+                                                        Text(timeText)
+                                                            .lgTextStyle(LgType.caption1, tabularNums: true)
+                                                            .foregroundColor(LgColors.label3)
+                                                            .lineLimit(1)
+                                                    }
                                                 }
-                                                Text(serverActivity.subtitle(for: server, now: activityNow))
+                                                Text(activityParts?.counts ?? "未登录")
                                                     .lgTextStyle(LgType.footnote, tabularNums: true)
                                                     .foregroundColor(LgColors.label2)
-                                                    .lineLimit(3)
+                                                    .lineLimit(2)
                                                     .fixedSize(horizontal: false, vertical: true)
                                             }
                                             Spacer()

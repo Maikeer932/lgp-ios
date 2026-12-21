@@ -8,10 +8,10 @@ enum LgBottomBarMetrics {
         return keyWindow?.safeAreaInsets.bottom ?? 0
     }
 
-    /// 导航栏离屏幕最底边的距离（照安卓：手势条机型 safeAreaBottom + 14 ≈ 48pt；Home 键机型 24pt）。
+    /// 导航栏离屏幕最底边的距离（全面屏安全区 34pt 下为 20pt，刚好在底部白条上方一点；Home 键机型 14pt）。
     static var barBottomDistance: CGFloat {
         let safe = safeAreaBottom
-        return safe > 0 ? (safe + 14) : 24
+        return safe > 0 ? max(safe - 14, 18) : 14
     }
 
     /// 首页底部滚动留白：导航栏高 60 + 离底距离 + 16。

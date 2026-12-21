@@ -168,28 +168,28 @@ struct CategoryScreen: View {
                 }
             }
 
-            LgBottomSheet(isPresented: $showSortMenu, title: "排序方式", initialDetent: .half) {
-                ScrollView {
-                    LgGroupedSection {
-                        ForEach(Array(CategorySortOption.allCases.enumerated()), id: \.element.id) { idx, opt in
-                            let selected = (opt == currentSort)
-                            LgGroupedRow(
-                                title: opt.label,
-                                trailing: .value(
-                                    text: selected ? (opt.supportsOrderToggle ? (sortDescending ? "倒序 ✓" : "正序 ✓") : "✓") : "",
-                                    color: LgColors.label
-                                ),
-                                showDivider: idx < CategorySortOption.allCases.count - 1,
-                                onClick: {
-                                    let nextDesc = selected && opt.supportsOrderToggle ? !sortDescending : opt.defaultDescending
-                                    onSelectSort(opt, nextDesc)
-                                    showSortMenu = false
-                                }
-                            )
-                        }
+            LgBottomSheet(isPresented: $showSortMenu, showHeader: false, initialDetent: .half) {
+                VStack(spacing: 0) {
+                    ForEach(Array(CategorySortOption.allCases.enumerated()), id: \.element.id) { idx, opt in
+                        let selected = (opt == currentSort)
+                        LgGroupedRow(
+                            title: opt.label,
+                            leadingSystemImage: selected ? "checkmark.circle.fill" : "circle",
+                            leadingIconTint: selected ? LgColors.tint : LgColors.label3,
+                            trailing: .value(
+                                text: selected && opt.supportsOrderToggle ? (sortDescending ? "倒序" : "正序") : "",
+                                color: LgColors.label2
+                            ),
+                            showDivider: idx < CategorySortOption.allCases.count - 1,
+                            onClick: {
+                                let nextDesc = selected && opt.supportsOrderToggle ? !sortDescending : opt.defaultDescending
+                                onSelectSort(opt, nextDesc)
+                                showSortMenu = false
+                            }
+                        )
                     }
-                    .padding(.horizontal, 16)
                 }
+                .padding(.vertical, 6)
             }
         }
         .accessibilityIdentifier("category_screen_root")

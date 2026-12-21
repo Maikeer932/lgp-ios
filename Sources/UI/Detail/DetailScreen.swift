@@ -292,8 +292,8 @@ struct DetailScreenContent: View {
             .padding(.horizontal, 16)
             .padding(.top, 10)
 
-            LgBottomSheet(isPresented: $showMoreSheet, title: "更多操作", initialDetent: .half) {
-                LgGroupedSection {
+            LgBottomSheet(isPresented: $showMoreSheet, showHeader: false, initialDetent: .half) {
+                VStack(spacing: 0) {
                     LgGroupedRow(
                         title: isFavorite ? "取消收藏" : "加入收藏",
                         leadingSystemImage: isFavorite ? "heart.fill" : "heart",
@@ -337,7 +337,7 @@ struct DetailScreenContent: View {
                         )
                     }
                 }
-                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
             }
         }
         .coordinateSpace(name: "detailScrollSpace")

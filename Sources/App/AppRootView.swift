@@ -285,10 +285,12 @@ private struct LiveServerSwitchSheetBody: View {
     var body: some View {
         ServerSwitchSheetContent(
             servers: env.sessionStore.servers.map { s in
-                ServerSheetItemUi(
+                let parts = serverActivity.parts(for: s, now: activityNow)
+                return ServerSheetItemUi(
                     id: s.id,
                     name: s.displayName,
-                    subtitle: serverActivity.subtitle(for: s, now: activityNow),
+                    subtitle: parts?.counts ?? "未登录",
+                    timeText: parts?.time,
                     avatarLetter: String(s.displayName.prefix(1)).uppercased(),
                     isGallery: s.isGallery,
                     isSelected: s.id == env.activeServer?.id,

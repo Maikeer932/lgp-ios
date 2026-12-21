@@ -74,25 +74,28 @@ struct PlaybackRouteSheetContent: View {
 
     var body: some View {
         let rows = SettingsRoutePolicy.choices(server)
-        VStack(alignment: .leading, spacing: 14) {
-            LgGroupedSection(header: server.displayName, footer: error ?? (server.isGallery
-                ? "仅对当前服务器生效。流光白线仅对已获授权的账号开放。"
-                : "仅对当前服务器生效。手动选择后将固定使用该线路。")) {
-                ForEach(rows) { route in
-                    LgGroupedRow(
-                        title: route.title,
-                        subtitle: server.isGallery || route.id < 0 ? nil : URL(string: route.url)?.host,
-                        leadingSystemImage: route.isSelected ? "checkmark.circle.fill" : "circle",
-                        leadingIconTint: route.isSelected ? LgColors.tint : LgColors.label3,
-                        trailing: .value(text: latency(route), color: LgColors.label2),
-                        showDivider: route.id != rows.last?.id,
-                        onClick: { select(route.id) }
-                    )
-                }
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(rows) { route in
+                LgGroupedRow(
+                    title: route.title,
+                    subtitle: server.isGallery || route.id < 0 ? nil : URL(string: route.url)?.host,
+                    leadingSystemImage: route.isSelected ? "checkmark.circle.fill" : "circle",
+                    leadingIconTint: route.isSelected ? LgColors.tint : LgColors.label3,
+                    trailing: .value(text: latency(route), color: LgColors.label2),
+                    showDivider: route.id != rows.last?.id,
+                    onClick: { select(route.id) }
+                )
             }
+            Text(error ?? (server.isGallery
+                ? "仅对当前服务器生效。流光白线仅对已获授权的账号开放。"
+                : "仅对当前服务器生效。手动选择后将固定使用该线路。"))
+                .lgTextStyle(LgType.caption1)
+                .foregroundColor(error != nil ? LgColors.danger : LgColors.label3)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 12)
         }
-        .padding(.horizontal, 18)
-        .padding(.bottom, 8)
+        .padding(.top, 4)
         .foregroundStyle(LgColors.label)
         .onDisappear {
             finished = true
