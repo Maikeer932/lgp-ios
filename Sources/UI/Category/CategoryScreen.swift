@@ -50,128 +50,138 @@ struct CategoryScreen: View {
         ZStack {
             LgColors.bg.ignoresSafeArea()
 
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 16) {
-                    HStack(spacing: 8) {
-                        LgLiquidGlassIconButton(
-                            systemName: "chevron.left",
-                            size: 38,
-                            iconSize: 18,
-                            iconTint: LgColors.label,
-                            useMaterial: false,
-                            action: onBack
-                        )
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(title)
-                                .lgTextStyle(LgType.pageTitle)
-                                .foregroundColor(LgColors.label)
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    LgLiquidGlassIconButton(
+                        systemName: "chevron.left",
+                        size: 38,
+                        iconSize: 18,
+                        iconTint: LgColors.label,
+                        useMaterial: false,
+                        action: onBack
+                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .lgTextStyle(LgType.pageTitle)
+                            .foregroundColor(LgColors.label)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        if let totalCountText, !totalCountText.isEmpty {
+                            Text(totalCountText)
+                                .lgTextStyle(LgType.caption1, tabularNums: true)
+                                .foregroundColor(LgColors.label2)
                                 .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                            if let totalCountText, !totalCountText.isEmpty {
-                                Text(totalCountText)
-                                    .lgTextStyle(LgType.caption1, tabularNums: true)
-                                    .foregroundColor(LgColors.label2)
-                                    .lineLimit(1)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        if showFavoriteHeart {
-                            LgLiquidGlassIconButton(
-                                systemName: isFavorite ? "heart.fill" : "heart",
-                                size: 38,
-                                iconSize: 18,
-                                iconTint: isFavorite ? LgColors.favoritePink : LgColors.label,
-                                useMaterial: false,
-                                action: onToggleFavorite
-                            )
-                        }
-                        if showSortAndLayoutControls {
-                            HStack(spacing: 8) {
-                                LgTextButton(
-                                    title: isLandscape ? "竖版" : "横版",
-                                    useMaterial: false,
-                                    action: onToggleLandscape
-                                )
-                                .fixedSize(horizontal: true, vertical: false)
-                                LgTextButton(
-                                    title: currentSort.label,
-                                    useMaterial: false,
-                                    action: { showSortMenu = true }
-                                )
-                                .fixedSize(horizontal: true, vertical: false)
-                            }
-                            .layoutPriority(1)
                         }
                     }
-
-                    if items.isEmpty {
-                        if isLoading {
-                            HStack {
-                                Spacer()
-                                ProgressView().tint(.white)
-                                Spacer()
-                            }
-                            .padding(.top, 80)
-                        } else {
-                            LgEmptyState(title: "暂无内容", systemImage: "film")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if showFavoriteHeart {
+                        LgLiquidGlassIconButton(
+                            systemName: isFavorite ? "heart.fill" : "heart",
+                            size: 38,
+                            iconSize: 18,
+                            iconTint: isFavorite ? LgColors.favoritePink : LgColors.label,
+                            useMaterial: false,
+                            action: onToggleFavorite
+                        )
+                    }
+                    if showSortAndLayoutControls {
+                        HStack(spacing: 8) {
+                            LgTextButton(
+                                title: isLandscape ? "竖版" : "横版",
+                                useMaterial: false,
+                                action: onToggleLandscape
+                            )
+                            .fixedSize(horizontal: true, vertical: false)
+                            LgTextButton(
+                                title: currentSort.label,
+                                useMaterial: false,
+                                action: { showSortMenu = true }
+                            )
+                            .fixedSize(horizontal: true, vertical: false)
                         }
-                    } else {
-                        LazyVGrid(columns: columns, spacing: 16) {
-                            ForEach(items) { item in
-                                VStack(alignment: .leading, spacing: 0) {
-                                    ZStack {
-                                        Rectangle().fill(item.placeholderColor)
-                                        if let url = item.imageURL {
-                                            LgCachedImage(url: url, contentMode: .fill)
-                                        } else {
-                                            VStack(spacing: 8) {
-                                                Image(systemName: "play.fill")
-                                                    .font(.system(size: 18))
-                                                    .foregroundColor(LgColors.label2)
-                                                Text(item.title)
-                                                    .lgTextStyle(LgType.footnote)
-                                                    .foregroundColor(LgColors.label2)
-                                                    .lineLimit(2)
-                                                    .multilineTextAlignment(.center)
-                                                    .padding(.horizontal, 8)
-                                            }
-                                        }
-                                    }
-                                    .aspectRatio(isLandscape ? (16.0 / 9.0) : (2.0 / 3.0), contentMode: .fit)
-                                    .clipped()
-                                    .clipShape(LgShapes.s)
-
-                                    Spacer().frame(height: 8)
-                                    Text(item.title)
-                                        .lgTextStyle(LgType.subhead)
-                                        .foregroundColor(LgColors.label)
-                                        .lineLimit(1)
-
-                                    if !item.subtitle.isEmpty {
-                                        Spacer().frame(height: 2)
-                                        Text(item.subtitle)
-                                            .lgTextStyle(LgType.caption1, tabularNums: true)
-                                            .foregroundColor(LgColors.label2)
-                                            .lineLimit(1)
-                                    }
-                                }
-                                .lgPressScale(onPressDown: { onItemPressDown?(item) }) { onItemClick(item) }
-                                .lgWarmVisiblePoster(id: item.id, imageURL: item.imageURL)
-                                .accessibilityIdentifier("category_item_\(item.id)")
-                                .onAppear {
-                                    onItemAppear?(item)
-                                }
-                            }
-                        }
+                        .layoutPriority(1)
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
-                .padding(.bottom, 32)
-            }
-            .refreshable {
-                if let onPullRefresh {
-                    await onPullRefresh()
+                .padding(.bottom, 12)
+                .background(LgColors.bg)
+                .zIndex(10)
+
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if items.isEmpty {
+                            if isLoading {
+                                HStack {
+                                    Spacer()
+                                    ProgressView().tint(.white)
+                                    Spacer()
+                                }
+                                .padding(.top, 80)
+                            } else {
+                                LgEmptyState(title: "暂无内容", systemImage: "film")
+                            }
+                        } else {
+                            LazyVGrid(columns: columns, spacing: 16) {
+                                ForEach(items) { item in
+                                    VStack(alignment: .leading, spacing: 0) {
+                                        ZStack {
+                                            Rectangle().fill(item.placeholderColor)
+                                            if let url = item.imageURL {
+                                                LgCachedImage(url: url, contentMode: .fill)
+                                            } else {
+                                                VStack(spacing: 8) {
+                                                    Image(systemName: "play.fill")
+                                                        .font(.system(size: 18))
+                                                        .foregroundColor(LgColors.label2)
+                                                    Text(item.title)
+                                                        .lgTextStyle(LgType.footnote)
+                                                        .foregroundColor(LgColors.label2)
+                                                        .lineLimit(2)
+                                                        .multilineTextAlignment(.center)
+                                                        .padding(.horizontal, 8)
+                                                }
+                                            }
+                                        }
+                                        .aspectRatio(isLandscape ? (16.0 / 9.0) : (2.0 / 3.0), contentMode: .fit)
+                                        .clipped()
+                                        .clipShape(LgShapes.s)
+
+                                        Spacer().frame(height: 8)
+                                        Text(item.title)
+                                            .lgTextStyle(LgType.subhead)
+                                            .foregroundColor(LgColors.label)
+                                            .lineLimit(1)
+
+                                        if !item.subtitle.isEmpty {
+                                            Spacer().frame(height: 2)
+                                            Text(item.subtitle)
+                                                .lgTextStyle(LgType.caption1, tabularNums: true)
+                                                .foregroundColor(LgColors.label2)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    .contentShape(Rectangle())
+                                    .lgPressScale(onPressDown: { onItemPressDown?(item) }) { onItemClick(item) }
+                                    .lgWarmVisiblePoster(id: item.id, imageURL: item.imageURL)
+                                    .accessibilityIdentifier("category_item_\(item.id)")
+                                    .onAppear {
+                                        onItemAppear?(item)
+                                    }
+                                }
+                            }
+                            .id(isLandscape)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+                    .padding(.bottom, 32)
+                }
+                .clipped()
+                .refreshable {
+                    if let onPullRefresh {
+                        await onPullRefresh()
+                    }
                 }
             }
 
