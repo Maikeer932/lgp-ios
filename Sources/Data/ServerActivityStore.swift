@@ -7,9 +7,11 @@ final class ServerActivityStore: ObservableObject {
     static let shared = ServerActivityStore()
     private static let decimalFormatter: NumberFormatter = {
         let formatter = NumberFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.locale = Locale(identifier: "en_US")
         formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = true
         formatter.groupingSeparator = ","
+        formatter.groupingSize = 3
         return formatter
     }()
 
