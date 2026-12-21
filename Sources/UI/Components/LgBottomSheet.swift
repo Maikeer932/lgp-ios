@@ -5,10 +5,11 @@ enum LgSheetDetent {
     case full
 }
 
-/// 全局统一底部弹出菜单容器：
-/// - 遮罩与卡片彻底分层，各自直接绑定独立 `if isPresented` + `.transition(...)`
-///   （遮罩纯淡入淡出、卡片从屏底顺滑弹簧滑出/滑回，零双动效重叠、零 GeometryReader 拦截过渡）
-/// - 覆盖全屏并拦截底层交互，仅轻点卡片外空白关闭最上层，无下滑拖拽条、禁止下滑关闭
+/// 全局统一液态玻璃居中弹出容器：
+/// - 原生 iOS 26 `.lgNativeGlass` 液态玻璃材质（绝不使用 `.compositingGroup()` 破坏折射）
+/// - 居中紧凑包裹，短菜单无冗余顶部栏/外框，长内容限高自动内部滚动
+/// - 遮罩纯淡入淡出、卡片独立快速微缩淡入（0.18s）/ 淡出（0.14s），零双动效重叠
+/// - 覆盖全屏并拦截底层交互，仅轻点卡片外空白关闭最上层，无下滑关闭
 struct LgBottomSheet<Content: View>: View {
     @Binding var isPresented: Bool
     var title: String? = nil
@@ -20,7 +21,7 @@ struct LgBottomSheet<Content: View>: View {
     var initialDetent: LgSheetDetent = .half
     var allowFullExpand: Bool = true
     var fitContent: Bool = false
-    var maxHeightRatio: CGFloat = 0.82
+    var maxHeightRatio: CGFloat = 0.78
     var useMaterial: Bool = true
     var topCornerRadius: CGFloat = 24
     @ViewBuilder let content: () -> Content
@@ -28,45 +29,36 @@ struct LgBottomSheet<Content: View>: View {
     @Environment(\.lgDecorativeMotionEnabled) private var motionEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var useSlideMotion: Bool {
+    private var useScaleMotion: Bool {
         motionEnabled && !reduceMotion
     }
 
     private var openAnimation: Animation {
-        useSlideMotion
-            ? .spring(response: 0.28, dampingFraction: 0.88, blendDuration: 0)
-            : .easeOut(duration: 0.16)
+        .easeOut(duration: 0.18)
     }
 
     private var closeAnimation: Animation {
-        useSlideMotion
-            ? .easeIn(duration: 0.18)
-            : .easeIn(duration: 0.14)
+        .easeIn(duration: 0.14)
     }
 
     var body: some View {
         GeometryReader { proxy in
             let isLandscape = proxy.size.width > proxy.size.height
-            let horizontalMargin: CGFloat = isLandscape ? 0 : 12
-            let panelWidth: CGFloat = isLandscape
-                ? min(max(proxy.size.width * 0.56, 340), 500)
-                : max(proxy.size.width - horizontalMargin * 2, 260)
-            let bottomLift: CGFloat = proxy.safeAreaInsets.bottom > 0
-                ? max(proxy.safeAreaInsets.bottom - 14, 16)
-                : 14
-            let topAllowance = max(proxy.safeAreaInsets.top + 20, 40)
+            let dialogWidth: CGFloat = isLandscape
+                ? min(max(proxy.size.width * 0.50, 320), 440)
+                : min(max(proxy.size.width - 48, 280), 356)
             let effectiveRatio: CGFloat = initialDetent == .full
-                ? min(max(maxHeightRatio, 0.80), 0.88)
-                : min(max(maxHeightRatio, 0.68), 0.84)
-            let maxPanelHeight = max(min(proxy.size.height * effectiveRatio, proxy.size.height - topAllowance - bottomLift), 180)
+                ? (isLandscape ? 0.84 : min(max(maxHeightRatio, 0.76), 0.82))
+                : (isLandscape ? 0.76 : min(max(maxHeightRatio, 0.66), 0.74))
             let hasHeader = showHeader && (title?.isEmpty == false)
             let headerReserve: CGFloat = hasHeader ? 56 : 0
+            let maxPanelHeight = max(proxy.size.height * effectiveRatio, 180)
             let maxContentHeight = max(maxPanelHeight - headerReserve, 120)
             let sheetShape = RoundedRectangle(cornerRadius: topCornerRadius, style: .continuous)
 
-            ZStack(alignment: .bottom) {
+            ZStack {
                 if isPresented {
-                    // 全屏遮罩：独立淡入淡出，绝不随卡片上下移动
+                    // 全屏遮罩：纯淡入淡出，拦截底层操作，轻点空白关闭最上层
                     LgColors.modalScrim
                         .ignoresSafeArea()
                         .contentShape(Rectangle())
@@ -80,7 +72,7 @@ struct LgBottomSheet<Content: View>: View {
                 }
 
                 if isPresented {
-                    // 悬浮圆角卡片：从底部独立滑入/滑出
+                    // 居中原生液态玻璃卡片：独立快速微缩淡入/淡出
                     VStack(alignment: .leading, spacing: 0) {
                         if hasHeader, let title {
                             ZStack {
@@ -95,8 +87,8 @@ struct LgBottomSheet<Content: View>: View {
                                         Image(systemName: "xmark")
                                             .font(.system(size: 13, weight: .semibold))
                                             .foregroundColor(LgColors.label)
-                                            .frame(width: 32, height: 32)
-                                            .background(Color.white.opacity(0.10), in: Circle())
+                                            .frame(width: 30, height: 30)
+                                            .background(Color.white.opacity(0.12), in: Circle())
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityLabel("关闭")
@@ -110,7 +102,7 @@ struct LgBottomSheet<Content: View>: View {
                                                 .foregroundColor(trailingDisabled ? LgColors.label3 : LgColors.tint)
                                                 .padding(.horizontal, 12)
                                                 .padding(.vertical, 6)
-                                                .background(Color.white.opacity(0.10), in: Capsule(style: .continuous))
+                                                .background(Color.white.opacity(0.12), in: Capsule(style: .continuous))
                                         }
                                         .buttonStyle(.plain)
                                         .disabled(trailingDisabled)
@@ -133,26 +125,27 @@ struct LgBottomSheet<Content: View>: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    .frame(width: panelWidth, alignment: .leading)
-                    .background(LgColors.glassFallbackSheetFill, in: sheetShape)
-                    .overlay(
-                        sheetShape
-                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                    .frame(width: dialogWidth, alignment: .leading)
+                    .lgNativeGlass(
+                        in: sheetShape,
+                        tint: LgColors.glassSheetBg,
+                        interactive: false,
+                        fallbackFill: useMaterial ? LgColors.glassSheetBg : LgColors.glassFallbackSheetFill,
+                        fallbackBorder: Color.white.opacity(0.18),
+                        fallbackUseMaterial: useMaterial
                     )
                     .clipShape(sheetShape)
-                    .compositingGroup()
-                    .shadow(color: Color.black.opacity(0.38), radius: 18, x: 0, y: 6)
-                    .padding(.bottom, bottomLift)
+                    .shadow(color: Color.black.opacity(0.42), radius: 22, x: 0, y: 10)
                     .contentShape(Rectangle())
                     .transition(
-                        useSlideMotion
-                            ? .move(edge: .bottom).combined(with: .opacity)
+                        useScaleMotion
+                            ? .opacity.combined(with: .scale(scale: 0.94))
                             : .opacity
                     )
                     .zIndex(2)
                 }
             }
-            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .bottom)
+            .frame(width: proxy.size.width, height: proxy.size.height)
             .animation(isPresented ? openAnimation : closeAnimation, value: isPresented)
         }
         .ignoresSafeArea()
