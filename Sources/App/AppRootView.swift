@@ -134,7 +134,6 @@ struct AppRootView: View {
                     .frame(maxHeight: .infinity)
                     .opacity(env.selectedTab == .settings ? 1 : 0)
                     .allowsHitTesting(env.selectedTab == .settings)
-                    .zIndex(settingsModalPresented ? 40 : 0)
 
                 LgBottomBar(
                     items: LgBottomTab.allCases.map(\.barItem),
@@ -149,6 +148,9 @@ struct AppRootView: View {
                     }
                 )
                 .frame(width: w)
+                .opacity(settingsModalPresented ? 0.35 : 1)
+                .allowsHitTesting(!settingsModalPresented)
+                .animation(.easeOut(duration: 0.16), value: settingsModalPresented)
                 .zIndex(10)
 
                 // 切换服务器底部弹层：将 ServerActivityStore 观察与列表映射局部化到弹层内部，未显示时不映射全部服务器
