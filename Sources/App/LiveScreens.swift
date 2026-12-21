@@ -26,6 +26,7 @@ private struct HomeAmbientBackdropLayer: View {
 }
 
 /// 首页行模型增量缓存与 O(1) 条目查找索引（按服务器、用户、线路、图片版本、布局偏好和播放进度失效）。
+@MainActor
 private final class HomeProjectionCache: ObservableObject {
     struct ResumeKey: Equatable {
         let contextKey: String
@@ -99,11 +100,11 @@ private final class HomeProjectionCache: ObservableObject {
     private var lookupDirty = true
 
     private static func imageSignature(_ item: EmbyItem) -> String {
-        let primary = item.imageTags?["Primary"] ?? ""
-        let thumb = item.imageTags?["Thumb"] ?? ""
-        let parentThumb = item.parentThumbImageTag ?? ""
-        let backdrop = item.backdropImageTags?.first ?? ""
-        return "\(primary)|\(thumb)|\(parentThumb)|\(backdrop)"
+        let primary = item.imageTags["Primary"] ?? ""
+        let thumb = item.imageTags["Thumb"] ?? ""
+        let seriesPrimary = item.seriesPrimaryImageTag ?? ""
+        let backdrop = item.backdropImageTags.first ?? ""
+        return "\(primary)|\(thumb)|\(seriesPrimary)|\(backdrop)"
     }
 
     func sync(env: AppEnvironment, vm: HomeViewModel) {
