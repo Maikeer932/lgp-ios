@@ -462,7 +462,8 @@ final class EmbyApiClient: HomeDataSource, @unchecked Sendable {
     func getPlaybackInfo(
         userId: String,
         itemId: String,
-        reason: PlaybackInfoReason = .startPlayback
+        reason: PlaybackInfoReason = .startPlayback,
+        startTimeTicks: Int64 = 0
     ) async throws -> PlaybackInfoResponse {
         requestCounter.recordPlaybackInfoReason(reason, serverId: activeServerId())
         let isPlayback = (reason != .prefetch)
@@ -474,12 +475,19 @@ final class EmbyApiClient: HomeDataSource, @unchecked Sendable {
             isPlayback: isPlayback,
             deviceProfile: EmbyDeviceProfile.forMpv()
         )
-        let urlStr = Self.buildURL("\(activeBaseUrl())/Items/\(itemId)/PlaybackInfo", query: [
+        var query: [(String, String)] = [
             ("UserId", userId),
             ("IsPlayback", isPlayback ? "true" : "false"),
-        ])
+        ]
+        if startTimeTicks > 0 {
+            query.append(("StartTimeTicks", String(startTimeTicks)))
+        }
+        let urlStr = Self.buildURL("\(activeBaseUrl())/Items/\(itemId)/PlaybackInfo", query: query)
         var req = try makeRequest(urlString: urlStr, method: "POST")
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        if reason == .prefetch {
+            req.setValue("1", forHTTPHeaderField: "X-LG-Prewarm")
+        }
         req.httpBody = try encoder.encode(body)
         return try await executeJsonOnce(req, decodeAs: PlaybackInfoResponse.self)
     }

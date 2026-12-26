@@ -117,7 +117,12 @@ final class PlaybackPrewarmer: @unchecked Sendable {
         let authHeader = sessionStore.currentAuthHeader()
         let useProxy = sessionStore.isLocalProxyEnabled
         begin(itemId: itemId, server: active, fetch: {
-            try await apiClient.getPlaybackInfo(userId: active.userId, itemId: itemId, reason: .prefetch)
+            try await apiClient.getPlaybackInfo(
+                userId: active.userId,
+                itemId: itemId,
+                reason: .prefetch,
+                startTimeTicks: resumeTicks
+            )
         }, prewarmHead: { info in
             guard useProxy, let source = info.mediaSources.first else { return }
             let resolved = PlaybackStreamResolver.resolve(

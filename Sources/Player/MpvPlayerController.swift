@@ -741,7 +741,12 @@ final class MpvPlayerController: ObservableObject {
         } else {
             try Task.checkCancellation()
             guard matchesSession(server) else { throw CancellationError() }
-            info = try await apiClient.getPlaybackInfo(userId: server.userId, itemId: itemId, reason: .startPlayback)
+            info = try await apiClient.getPlaybackInfo(
+                userId: server.userId,
+                itemId: itemId,
+                reason: .startPlayback,
+                startTimeTicks: initialResumeTicks
+            )
         }
         try Task.checkCancellation()
         guard matchesSession(server) else { throw CancellationError() }
@@ -790,7 +795,12 @@ final class MpvPlayerController: ObservableObject {
                 earlyProbe = prepared.probe
             } else {
                 PlaybackPrewarmer.shared.invalidateAllOnPlaybackStart(exceptItemId: itemId)
-                info = try await apiClient.getPlaybackInfo(userId: active.userId, itemId: itemId, reason: reason)
+                info = try await apiClient.getPlaybackInfo(
+                    userId: active.userId,
+                    itemId: itemId,
+                    reason: reason,
+                    startTimeTicks: initialResumeTicks
+                )
                 metadataReadyMs = elapsedMsSinceStartup()
             }
             guard !isShuttingDown else { return }
