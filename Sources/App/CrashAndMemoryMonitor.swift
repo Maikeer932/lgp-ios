@@ -53,7 +53,11 @@ enum LgVideoToolboxProbe {
 // MARK: - 闪退与 Jetsam 内存心跳记录（Library/Caches/last_crash.txt & last_session.txt）
 
 private var lgCrashFilePathC: UnsafeMutablePointer<CChar>? = nil
-private let lgSignalFrames = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: 20)
+private let lgSignalFrameCapacity: Int32 = 64
+private let lgSignalFrames = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: Int(lgSignalFrameCapacity))
+private let lgBreadcrumbCapacity = 256
+private let lgBreadcrumbBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: lgBreadcrumbCapacity)
+private var lgBreadcrumbLen: Int = 0
 
 private func lgWriteLiteral(_ fd: Int32, _ text: StaticString) {
     text.withUTF8Buffer { buf in
@@ -98,8 +102,13 @@ private func lgSignalHandler(_ sig: Int32) {
         if fd >= 0 {
             lgWriteLiteral(fd, "type=Signal\nsignal=")
             lgWriteInt(fd, sig)
+            let bLen = lgBreadcrumbLen
+            if bLen > 0 && bLen < lgBreadcrumbCapacity {
+                lgWriteLiteral(fd, "\nbreadcrumb=")
+                _ = write(fd, lgBreadcrumbBuf, bLen)
+            }
             lgWriteLiteral(fd, "\nstack:\n")
-            let count = backtrace(lgSignalFrames, 20)
+            let count = backtrace(lgSignalFrames, lgSignalFrameCapacity)
             if count > 0 {
                 backtrace_symbols_fd(lgSignalFrames, count, fd)
             }
@@ -207,6 +216,15 @@ final class LgCrashAndSessionMonitor: ObservableObject {
         )
     }
 
+    static func recordBreadcrumb(_ text: String) {
+        let bytes = Array(text.utf8.prefix(lgBreadcrumbCapacity - 1))
+        for i in 0..<bytes.count {
+            lgBreadcrumbBuf[i] = bytes[i]
+        }
+        lgBreadcrumbBuf[bytes.count] = 0
+        lgBreadcrumbLen = bytes.count
+    }
+
     func setPageProvider(_ provider: @escaping () -> String) {
         currentPageProvider = provider
     }
@@ -226,7 +244,7 @@ final class LgCrashAndSessionMonitor: ObservableObject {
             activity: "crash_monitor",
             exceptionClass: isForcedExit ? "IOSForcedExit" : "IOSAppCrash",
             message: String(firstLine.prefix(280)),
-            stack: String(report.prefix(4000))
+            stack: String(report.prefix(12000))
         )
         PlaybackErrorReporter.shared.uploadAsync(
             payload: payload,

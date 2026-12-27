@@ -260,33 +260,12 @@ struct AppRootView: View {
 /// 将 ServerActivityStore 的观察与服务器列表映射严格隔离在切服菜单内，未展示时不观察也不映射，避免触发首页整体重绘。
 private struct LiveServerSwitchSheetOverlay: View {
     @ObservedObject var env: AppEnvironment
-
-    var body: some View {
-        LgBottomSheet(
-            isPresented: $env.showServerSwitchSheet,
-            title: "切换服务器",
-            trailingTitle: "管理",
-            onTrailingTap: {
-                env.showServerSwitchSheet = false
-                env.navPath.append(.manageServers)
-            },
-            fitContent: true,
-            maxHeightRatio: 0.68,
-            topCornerRadius: 28
-        ) {
-            LiveServerSwitchSheetBody(env: env)
-        }
-    }
-}
-
-private struct LiveServerSwitchSheetBody: View {
-    @ObservedObject var env: AppEnvironment
     @ObservedObject private var serverActivity = ServerActivityStore.shared
     @State private var activityNow = Date()
 
     var body: some View {
-        ServerSwitchSheetContent(
-            servers: env.sessionStore.servers.map { s in
+        let items: [ServerSheetItemUi] = env.showServerSwitchSheet
+            ? env.sessionStore.servers.map { s in
                 let parts = serverActivity.parts(for: s, now: activityNow)
                 return ServerSheetItemUi(
                     id: s.id,
@@ -298,18 +277,44 @@ private struct LiveServerSwitchSheetBody: View {
                     isSelected: s.id == env.activeServer?.id,
                     iconUrl: s.iconUrl
                 )
-            },
-            onSelect: { picked in
-                env.switchServer(to: picked.id)
-            },
-            onAddServer: {
-                env.showServerSwitchSheet = false
-                env.navPath.append(.addServer)
             }
-        )
+            : []
+
+        LgBottomSheet(
+            isPresented: $env.showServerSwitchSheet,
+            title: "切换服务器",
+            trailingTitle: "管理",
+            onTrailingTap: {
+                env.showServerSwitchSheet = false
+                DispatchQueue.main.async {
+                    env.navPath.append(.manageServers)
+                }
+            },
+            fitContent: true,
+            maxHeightRatio: 0.68,
+            topCornerRadius: 28
+        ) {
+            ServerSwitchSheetContent(
+                servers: items,
+                onSelect: { picked in
+                    let targetId = picked.id
+                    env.showServerSwitchSheet = false
+                    DispatchQueue.main.async {
+                        env.switchServer(to: targetId)
+                    }
+                },
+                onAddServer: {
+                    env.showServerSwitchSheet = false
+                    DispatchQueue.main.async {
+                        env.navPath.append(.addServer)
+                    }
+                }
+            )
+        }
         .serverActivityMinuteRefresh(isActive: env.showServerSwitchSheet, now: $activityNow)
         .task(id: env.showServerSwitchSheet) {
             if env.showServerSwitchSheet {
+                LgCrashAndSessionMonitor.recordBreadcrumb("open_server_sheet")
                 await serverActivity.refresh(env.sessionStore.servers, client: env.apiClient)
             }
         }

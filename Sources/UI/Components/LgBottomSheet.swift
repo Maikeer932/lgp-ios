@@ -41,6 +41,14 @@ struct LgBottomSheet<Content: View>: View {
         .easeIn(duration: 0.14)
     }
 
+    private var useAnimatedTransition: Bool {
+        if #available(iOS 17.0, *) {
+            return true
+        }
+        // iOS 16.0–16.1 SwiftUI 在弹层退场 transition 期间若底层大面积重绘（如切服）易触发 ViewGraph SIGTRAP
+        return false
+    }
+
     var body: some View {
         GeometryReader { proxy in
             let isLandscape = proxy.size.width > proxy.size.height
@@ -58,94 +66,93 @@ struct LgBottomSheet<Content: View>: View {
 
             ZStack {
                 if isPresented {
-                    // 全屏遮罩：纯淡入淡出，拦截底层操作，轻点空白关闭最上层
-                    LgColors.modalScrim
-                        .ignoresSafeArea()
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            requestDismiss()
-                        }
-                        .accessibilityAddTraits(.isButton)
-                        .accessibilityLabel("关闭弹窗")
-                        .transition(.opacity)
-                        .zIndex(1)
-                }
+                    ZStack {
+                        // 全屏遮罩：纯淡入淡出，拦截底层操作，轻点空白关闭最上层
+                        LgColors.modalScrim
+                            .ignoresSafeArea()
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                requestDismiss()
+                            }
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityLabel("关闭弹窗")
+                            .zIndex(1)
 
-                if isPresented {
-                    // 居中原生液态玻璃卡片：独立快速微缩淡入/淡出
-                    VStack(alignment: .leading, spacing: 0) {
-                        if hasHeader, let title {
-                            ZStack {
-                                Text(title)
-                                    .lgTextStyle(LgType.headline)
-                                    .foregroundColor(LgColors.label)
-                                    .lineLimit(1)
-                                    .padding(.horizontal, 48)
+                        // 居中原生液态玻璃卡片
+                        VStack(alignment: .leading, spacing: 0) {
+                            if hasHeader, let title {
+                                ZStack {
+                                    Text(title)
+                                        .lgTextStyle(LgType.headline)
+                                        .foregroundColor(LgColors.label)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 48)
 
-                                HStack(spacing: 8) {
-                                    Button(action: requestDismiss) {
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 13, weight: .semibold))
-                                            .foregroundColor(LgColors.label)
-                                            .frame(width: 30, height: 30)
-                                            .background(Color.white.opacity(0.12), in: Circle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("关闭")
-
-                                    Spacer(minLength: 0)
-
-                                    if let trailingTitle, let onTrailingTap {
-                                        Button(action: onTrailingTap) {
-                                            Text(trailingTitle)
-                                                .lgTextStyle(LgType.footnote.withWeight(.medium))
-                                                .foregroundColor(trailingDisabled ? LgColors.label3 : LgColors.tint)
-                                                .padding(.horizontal, 12)
-                                                .padding(.vertical, 6)
-                                                .background(Color.white.opacity(0.12), in: Capsule(style: .continuous))
+                                    HStack(spacing: 8) {
+                                        Button(action: requestDismiss) {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 13, weight: .semibold))
+                                                .foregroundColor(LgColors.label)
+                                                .frame(width: 30, height: 30)
+                                                .background(Color.white.opacity(0.12), in: Circle())
                                         }
                                         .buttonStyle(.plain)
-                                        .disabled(trailingDisabled)
+                                        .accessibilityLabel("关闭")
+
+                                        Spacer(minLength: 0)
+
+                                        if let trailingTitle, let onTrailingTap {
+                                            Button(action: onTrailingTap) {
+                                                Text(trailingTitle)
+                                                    .lgTextStyle(LgType.footnote.withWeight(.medium))
+                                                    .foregroundColor(trailingDisabled ? LgColors.label3 : LgColors.tint)
+                                                    .padding(.horizontal, 12)
+                                                    .padding(.vertical, 6)
+                                                    .background(Color.white.opacity(0.12), in: Capsule(style: .continuous))
+                                            }
+                                            .buttonStyle(.plain)
+                                            .disabled(trailingDisabled)
+                                        }
                                     }
                                 }
+                                .padding(.horizontal, 14)
+                                .padding(.top, 14)
+                                .padding(.bottom, 10)
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.top, 14)
-                            .padding(.bottom, 10)
-                        }
 
-                        if initialDetent == .full {
-                            ScrollView(.vertical, showsIndicators: false) {
-                                content()
-                            }
-                            .frame(maxHeight: maxContentHeight)
-                        } else {
-                            content()
+                            if initialDetent == .full {
+                                ScrollView(.vertical, showsIndicators: false) {
+                                    content()
+                                }
                                 .frame(maxHeight: maxContentHeight)
+                            } else {
+                                content()
+                                    .frame(maxHeight: maxContentHeight)
+                            }
                         }
+                        .frame(width: dialogWidth, alignment: .leading)
+                        .lgNativeGlass(
+                            in: sheetShape,
+                            tint: LgColors.glassSheetBg,
+                            interactive: false,
+                            fallbackFill: useMaterial ? LgColors.glassSheetBg : LgColors.glassFallbackSheetFill,
+                            fallbackBorder: Color.white.opacity(0.18),
+                            fallbackUseMaterial: useMaterial
+                        )
+                        .clipShape(sheetShape)
+                        .shadow(color: Color.black.opacity(0.42), radius: 22, x: 0, y: 10)
+                        .contentShape(Rectangle())
+                        .zIndex(2)
                     }
-                    .frame(width: dialogWidth, alignment: .leading)
-                    .lgNativeGlass(
-                        in: sheetShape,
-                        tint: LgColors.glassSheetBg,
-                        interactive: false,
-                        fallbackFill: useMaterial ? LgColors.glassSheetBg : LgColors.glassFallbackSheetFill,
-                        fallbackBorder: Color.white.opacity(0.18),
-                        fallbackUseMaterial: useMaterial
-                    )
-                    .clipShape(sheetShape)
-                    .shadow(color: Color.black.opacity(0.42), radius: 22, x: 0, y: 10)
-                    .contentShape(Rectangle())
                     .transition(
-                        useScaleMotion
-                            ? .opacity.combined(with: .scale(scale: 0.94))
-                            : .opacity
+                        useAnimatedTransition
+                            ? (useScaleMotion ? .opacity.combined(with: .scale(scale: 0.94)) : .opacity)
+                            : .identity
                     )
-                    .zIndex(2)
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
-            .animation(isPresented ? openAnimation : closeAnimation, value: isPresented)
+            .animation(useAnimatedTransition ? (isPresented ? openAnimation : closeAnimation) : nil, value: isPresented)
         }
         .ignoresSafeArea()
         .allowsHitTesting(isPresented)

@@ -118,20 +118,29 @@ final class AppEnvironment: ObservableObject {
     }
 
     func switchServer(to serverId: String) {
+        LgCrashAndSessionMonitor.recordBreadcrumb("switchServer:\(serverId)")
         guard sessionStore.activeServerId != serverId else {
             showServerSwitchSheet = false
             return
         }
         sessionStore.setActiveServer(id: serverId)
-        showServerSwitchSheet = false
+        if showServerSwitchSheet {
+            showServerSwitchSheet = false
+        }
         clearSecondaryViewModels()
         homeViewModel.resetForServerSwitch()
         favoritesViewModel.reset()
-        navPath = []
-        selectedTab = .home
+        if !navPath.isEmpty {
+            navPath = []
+        }
+        if selectedTab != .home {
+            selectedTab = .home
+        }
         activeServerVersion += 1
         if let active = sessionStore.activeServer, active.hasValidSession {
-            enteredMainShell = true
+            if !enteredMainShell {
+                enteredMainShell = true
+            }
         } else {
             enteredMainShell = false
         }
