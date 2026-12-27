@@ -595,6 +595,7 @@ private struct HomeShowcaseCarouselView: View {
         }
     }
 
+    @ViewBuilder
     private var carouselBody: some View {
         let safeIdx = min(max(showcaseIndex, 0), max(showcaseItems.count - 1, 0))
         let current = showcaseItems[safeIdx]
