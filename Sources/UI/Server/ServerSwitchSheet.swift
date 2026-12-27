@@ -44,69 +44,77 @@ struct ServerSwitchSheetContent: View {
     var onSelect: (ServerSheetItemUi) -> Void = { _ in }
     var onAddServer: () -> Void = {}
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            // 服务器分组列表（较多时可滚动）
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 0) {
-                    ForEach(Array(servers.enumerated()), id: \.element.id) { idx, server in
-                        Button {
-                            onSelect(server)
-                        } label: {
-                            HStack(spacing: 12) {
-                                ServerAvatarBadge(
-                                    iconUrl: server.iconUrl,
-                                    letter: server.avatarLetter,
-                                    backgroundColor: server.isGallery ? LgColors.galleryAvatar : LgColors.otherServerAvatar,
-                                    size: 44,
-                                    fontSize: 16
-                                )
+    private var serverListContent: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(servers.enumerated()), id: \.element.id) { idx, server in
+                Button {
+                    onSelect(server)
+                } label: {
+                    HStack(spacing: 12) {
+                        ServerAvatarBadge(
+                            iconUrl: server.iconUrl,
+                            letter: server.avatarLetter,
+                            backgroundColor: server.isGallery ? LgColors.galleryAvatar : LgColors.otherServerAvatar,
+                            size: 44,
+                            fontSize: 16
+                        )
 
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(alignment: .center, spacing: 6) {
-                                        Text(server.name)
-                                            .lgTextStyle(LgType.headline)
-                                            .foregroundColor(LgColors.label)
-                                            .lineLimit(1)
-                                        Spacer(minLength: 4)
-                                        if let timeText = server.timeText, !timeText.isEmpty {
-                                            Text(timeText)
-                                                .lgTextStyle(LgType.caption1, tabularNums: true)
-                                                .foregroundColor(LgColors.label3)
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                    Text(server.subtitle)
-                                        .lgTextStyle(LgType.footnote, tabularNums: true)
-                                        .foregroundColor(LgColors.label2)
-                                        .lineLimit(2)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                Spacer()
-                                if server.isSelected {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 16, weight: .semibold))
-                                        .foregroundColor(LgColors.tint)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(alignment: .center, spacing: 6) {
+                                Text(server.name)
+                                    .lgTextStyle(LgType.headline)
+                                    .foregroundColor(LgColors.label)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                if let timeText = server.timeText, !timeText.isEmpty {
+                                    Text(timeText)
+                                        .lgTextStyle(LgType.caption1, tabularNums: true)
+                                        .foregroundColor(LgColors.label3)
+                                        .lineLimit(1)
                                 }
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 12)
-                            .contentShape(Rectangle())
+                            Text(server.subtitle)
+                                .lgTextStyle(LgType.footnote, tabularNums: true)
+                                .foregroundColor(LgColors.label2)
+                                .lineLimit(2)
                         }
-                        .buttonStyle(.plain)
-
-                        if idx < servers.count - 1 {
-                            Rectangle()
-                                .fill(LgColors.glassSeparator)
-                                .frame(height: 1)
-                                .padding(.leading, 64)
-                                .padding(.trailing, 14)
+                        Spacer()
+                        if server.isSelected {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundColor(LgColors.tint)
                         }
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if idx < servers.count - 1 {
+                    Rectangle()
+                        .fill(LgColors.glassSeparator)
+                        .frame(height: 1)
+                        .padding(.leading, 64)
+                        .padding(.trailing, 14)
                 }
             }
-            .frame(maxHeight: 340)
-            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // 服务器分组列表（<= 4 台直接展示，> 4 台使用有界高度滚动，避免 iOS 16.1 ScrollView + fixedSize 触发布局 SIGTRAP）
+            Group {
+                if servers.count > 4 {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        serverListContent
+                    }
+                    .frame(height: 300)
+                } else {
+                    serverListContent
+                }
+            }
             .lgGlassSurface(
                 shape: RoundedRectangle(cornerRadius: 20, style: .continuous),
                 fillColor: LgColors.glassFillGroup,

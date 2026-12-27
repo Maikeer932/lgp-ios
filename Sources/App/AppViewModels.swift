@@ -132,9 +132,6 @@ final class AppEnvironment: ObservableObject {
         activeServerVersion += 1
         if let active = sessionStore.activeServer, active.hasValidSession {
             enteredMainShell = true
-            Task {
-                await homeViewModel.ensureLoaded()
-            }
         } else {
             enteredMainShell = false
         }
@@ -624,6 +621,8 @@ final class HomeViewModel: ObservableObject {
     private var loadedServerId: String = ""
     private var inFlightEnsure: Bool = false
     private var inFlightProbe: Bool = false
+    private var switchGeneration: Int = 0
+    private var activeRowTasks: [String: Task<Void, Never>] = [:]
     private var lastLibraryFingerprint: String = ""
     private var showcaseReserveItems: [EmbyItem] = []
     private var showcaseReserveBadges: [String: String] = [:]
@@ -638,7 +637,18 @@ final class HomeViewModel: ObservableObject {
         self.cacheStore = cacheStore
     }
 
+    private func isCurrentGeneration(_ gen: Int, serverId: String) -> Bool {
+        gen == switchGeneration && sessionStore.activeServerId == serverId && !Task.isCancelled
+    }
+
     func resetForServerSwitch() {
+        switchGeneration += 1
+        for task in activeRowTasks.values {
+            task.cancel()
+        }
+        activeRowTasks.removeAll()
+        inFlightEnsure = false
+        inFlightProbe = false
         views = []
         resumeItems = []
         rowsByViewId = [:]
@@ -667,14 +677,22 @@ final class HomeViewModel: ObservableObject {
             return // 从详情/二级页返回：0 请求
         }
         guard !inFlightEnsure else { return }
+        let gen = switchGeneration
+        let serverId = active.id
+        let userId = active.userId
         inFlightEnsure = true
-        defer { inFlightEnsure = false }
+        defer {
+            if gen == switchGeneration {
+                inFlightEnsure = false
+            }
+        }
 
-        loadedServerId = active.id
+        loadedServerId = serverId
         errorMessage = nil
 
         // 1. 优先命中 30 分钟本地缓存（有旧数据先直接上屏）
-        if let cached = cacheStore.loadSync(userId: active.userId, serverId: active.id) {
+        if let cached = cacheStore.loadSync(userId: userId, serverId: serverId) {
+            guard isCurrentGeneration(gen, serverId: serverId) else { return }
             self.views = cached.views
             self.resumeItems = cached.resumeItems
             for (k, v) in cached.latestByViewId {
@@ -686,7 +704,7 @@ final class HomeViewModel: ObservableObject {
             self.seriesCount = cached.seriesCount
             self.totalLibraryCount = cached.movieCount + cached.seriesCount
             self.lastLibraryFingerprint = cached.libraryFingerprint
-            let lastSuccess = cacheStore.lastRefreshSuccessMs(userId: active.userId, serverId: active.id)
+            let lastSuccess = cacheStore.lastRefreshSuccessMs(userId: userId, serverId: serverId)
             if !HomeRefreshPolicy.shouldAutoRefresh(hasInMemoryData: !cached.views.isEmpty, lastRefreshSuccessMs: lastSuccess) {
                 hasLoadedOnce = true
                 isInitialLoading = false
@@ -703,15 +721,17 @@ final class HomeViewModel: ObservableObject {
         }
 
         do {
-            async let countsTask = try? apiClient.getLibraryItemCounts(userId: active.userId)
+            async let countsTask = try? apiClient.getLibraryItemCounts(userId: userId)
             let visible = try await homeLoader.loadInitialVisible(
-                userId: active.userId,
+                userId: userId,
                 initialVisibleCategoryCount: 2
             )
             let fetchedCounts = await countsTask
+            guard isCurrentGeneration(gen, serverId: serverId) else { return }
             if let fetchedCounts { ServerActivityStore.shared.record(fetchedCounts, for: active) }
             let counts = fetchedCounts ?? LibraryItemCounts()
-            let showcase = await loadShowcase(userId: active.userId, views: visible.views, isGallery: active.isGallery)
+            let showcase = await loadShowcase(userId: userId, views: visible.views, isGallery: active.isGallery, generation: gen, serverId: serverId)
+            guard isCurrentGeneration(gen, serverId: serverId) else { return }
 
             // 将展台与分类行一次性发布，避免 showcaseItems 为空时 LazyVStack 把屏外分类行提前压进首屏触发多余 Latest 请求
             self.showcaseItems = showcase.items
@@ -724,21 +744,23 @@ final class HomeViewModel: ObservableObject {
             for (k, v) in visible.rows {
                 self.rowsByViewId[k] = v
             }
-            await applyCustomSortPreferencesForLoadedRows(userId: active.userId)
+            await applyCustomSortPreferencesForLoadedRows(userId: userId, generation: gen, serverId: serverId)
+            guard isCurrentGeneration(gen, serverId: serverId) else { return }
             self.movieCount = counts.movieCount
             self.seriesCount = counts.seriesCount
             self.totalLibraryCount = counts.movieCount + counts.seriesCount
             hasLoadedOnce = true
             isInitialLoading = false
 
-            let snap = await apiClient.probeLibrarySnapshot(userId: active.userId)
+            let snap = await apiClient.probeLibrarySnapshot(userId: userId)
+            guard isCurrentGeneration(gen, serverId: serverId) else { return }
             let fp = Self.makeFingerprint(snap)
             self.lastLibraryFingerprint = fp
-            cacheStore.markProbeNow(serverId: active.id)
+            cacheStore.markProbeNow(serverId: serverId)
 
             let cacheData = HomeCacheData(
-                userId: active.userId,
-                serverId: active.id,
+                userId: userId,
+                serverId: serverId,
                 resumeItems: self.resumeItems,
                 views: self.views,
                 latestByViewId: self.rowsByViewId,
@@ -750,6 +772,7 @@ final class HomeViewModel: ObservableObject {
             )
             cacheStore.save(cacheData, markRefreshSuccess: true)
         } catch {
+            guard isCurrentGeneration(gen, serverId: serverId) else { return }
             isInitialLoading = false
             if views.isEmpty && resumeItems.isEmpty {
                 errorMessage = "加载失败，请下拉刷新或重试"
@@ -760,21 +783,30 @@ final class HomeViewModel: ObservableObject {
     func refresh() async {
         guard let active = sessionStore.activeServer, active.hasValidSession else { return }
         guard !isRefreshing else { return }
+        let gen = switchGeneration
+        let serverId = active.id
+        let userId = active.userId
         isRefreshing = true
         errorMessage = nil
-        defer { isRefreshing = false }
+        defer {
+            if gen == switchGeneration {
+                isRefreshing = false
+            }
+        }
 
         do {
             // 刷新时不清空旧卡片
-            async let countsTask = try? apiClient.getLibraryItemCounts(userId: active.userId)
+            async let countsTask = try? apiClient.getLibraryItemCounts(userId: userId)
             let visible = try await homeLoader.loadInitialVisible(
-                userId: active.userId,
+                userId: userId,
                 initialVisibleCategoryCount: 2
             )
             let fetchedCounts = await countsTask
+            guard isCurrentGeneration(gen, serverId: serverId) else { return }
             if let fetchedCounts { ServerActivityStore.shared.record(fetchedCounts, for: active) }
             let counts = fetchedCounts ?? LibraryItemCounts()
-            let showcase = await loadShowcase(userId: active.userId, views: visible.views, isGallery: active.isGallery)
+            let showcase = await loadShowcase(userId: userId, views: visible.views, isGallery: active.isGallery, generation: gen, serverId: serverId)
+            guard isCurrentGeneration(gen, serverId: serverId) else { return }
 
             self.showcaseItems = showcase.items
             self.showcaseBadges = showcase.badges
@@ -789,24 +821,28 @@ final class HomeViewModel: ObservableObject {
             // 同步刷新其余已展开的栏目行（避免新入库或排序变动后下方已展开行仍是旧数据）
             let initialIds = Set(visible.rows.keys)
             for view in visible.views where !initialIds.contains(view.id) && self.rowsByViewId[view.id] != nil {
-                if let fresh = try? await fetchHomeRowRespectingSort(userId: active.userId, view: view) {
+                guard isCurrentGeneration(gen, serverId: serverId) else { return }
+                if let fresh = try? await fetchHomeRowRespectingSort(userId: userId, view: view) {
+                    guard isCurrentGeneration(gen, serverId: serverId) else { return }
                     self.rowsByViewId[view.id] = fresh
                 }
             }
-            await applyCustomSortPreferencesForLoadedRows(userId: active.userId)
+            await applyCustomSortPreferencesForLoadedRows(userId: userId, generation: gen, serverId: serverId)
+            guard isCurrentGeneration(gen, serverId: serverId) else { return }
             self.movieCount = counts.movieCount
             self.seriesCount = counts.seriesCount
             self.totalLibraryCount = counts.movieCount + counts.seriesCount
             hasLoadedOnce = true
 
-            let snap = await apiClient.probeLibrarySnapshot(userId: active.userId)
+            let snap = await apiClient.probeLibrarySnapshot(userId: userId)
+            guard isCurrentGeneration(gen, serverId: serverId) else { return }
             let fp = Self.makeFingerprint(snap)
             self.lastLibraryFingerprint = fp
-            cacheStore.markProbeNow(serverId: active.id)
+            cacheStore.markProbeNow(serverId: serverId)
 
             let cacheData = HomeCacheData(
-                userId: active.userId,
-                serverId: active.id,
+                userId: userId,
+                serverId: serverId,
                 resumeItems: self.resumeItems,
                 views: self.views,
                 latestByViewId: self.rowsByViewId,
@@ -818,13 +854,15 @@ final class HomeViewModel: ObservableObject {
             )
             cacheStore.save(cacheData, markRefreshSuccess: true)
         } catch {
+            guard isCurrentGeneration(gen, serverId: serverId) else { return }
             if views.isEmpty && resumeItems.isEmpty {
                 errorMessage = "刷新失败，请稍后再试"
             }
         }
     }
 
-    private func loadShowcase(userId: String, views: [EmbyItem], isGallery: Bool) async -> (items: [EmbyItem], badges: [String: String], reserveItems: [EmbyItem], reserveBadges: [String: String]) {
+    private func loadShowcase(userId: String, views: [EmbyItem], isGallery: Bool, generation: Int, serverId: String) async -> (items: [EmbyItem], badges: [String: String], reserveItems: [EmbyItem], reserveBadges: [String: String]) {
+        guard isCurrentGeneration(generation, serverId: serverId) else { return ([], [:], [], [:]) }
         let targetViews = HomeShowcasePolicy.pickShowcaseTargetViews(views: views, isGallery: isGallery)
         guard !targetViews.isEmpty else { return ([], [:], [], [:]) }
 
@@ -834,10 +872,13 @@ final class HomeViewModel: ObservableObject {
 
         if isGallery {
             let wives = Array((await apiClient.getGalleryWives()).prefix(3))
+            guard isCurrentGeneration(generation, serverId: serverId) else { return ([], [:], [], [:]) }
             if !wives.isEmpty {
                 outerWives: for wife in wives {
                     for view in targetViews {
+                        guard isCurrentGeneration(generation, serverId: serverId) else { return ([], [:], [], [:]) }
                         if let fetched = try? await apiClient.getShowcaseItems(userId: userId, parentId: view.id, personName: wife, limit: 12) {
+                            guard isCurrentGeneration(generation, serverId: serverId) else { return ([], [:], [], [:]) }
                             for item in fetched where HomeShowcasePolicy.isPortraitHdCover(item) {
                                 if seenIds.insert(item.id).inserted {
                                     candidateItems.append(item)
@@ -855,7 +896,9 @@ final class HomeViewModel: ObservableObject {
         if candidateItems.isEmpty {
             let fallbackBadge = isGallery ? "女优精选" : "精选推荐"
             for view in targetViews {
+                guard isCurrentGeneration(generation, serverId: serverId) else { return ([], [:], [], [:]) }
                 if let fetched = try? await apiClient.getShowcaseItems(userId: userId, parentId: view.id, personName: nil, limit: 14) {
+                    guard isCurrentGeneration(generation, serverId: serverId) else { return ([], [:], [], [:]) }
                     for item in fetched where HomeShowcasePolicy.isPortraitHdCover(item) {
                         if seenIds.insert(item.id).inserted {
                             candidateItems.append(item)
@@ -866,6 +909,8 @@ final class HomeViewModel: ObservableObject {
                 if candidateItems.count >= 18 { break }
             }
         }
+
+        guard isCurrentGeneration(generation, serverId: serverId) else { return ([], [:], [], [:]) }
 
         let shuffled = candidateItems.shuffled()
         let picked = Array(shuffled.prefix(12))
@@ -891,7 +936,7 @@ final class HomeViewModel: ObservableObject {
                     if let img = await LgImageCache.shared.loadImage(from: url) {
                         let pxW = img.cgImage?.width ?? Int(img.size.width * img.scale)
                         let pxH = img.cgImage?.height ?? Int(img.size.height * img.scale)
-                        await self?.evaluateShowcaseImage(id: itemId, width: pxW, height: pxH)
+                        await self?.evaluateShowcaseImage(id: itemId, width: pxW, height: pxH, generation: generation)
                     }
                 }
             }
@@ -901,7 +946,8 @@ final class HomeViewModel: ObservableObject {
     }
 
     /// P3：记录每张轮播候选图的实际像素尺寸 [E2E] SHOWCASE id= w= h= kept=<0/1>，宽 < 900 剔除并由候选池补位。
-    func evaluateShowcaseImage(id: String, width: Int, height: Int) {
+    func evaluateShowcaseImage(id: String, width: Int, height: Int, generation: Int? = nil) {
+        if let generation, generation != switchGeneration { return }
         let kept = (width >= Self.showcaseMinPixelWidth)
         if loggedShowcaseIds.insert(id).inserted {
             let line = "[E2E] SHOWCASE id=\(id) w=\(width) h=\(height) kept=\(kept ? 1 : 0)"
@@ -922,6 +968,7 @@ final class HomeViewModel: ObservableObject {
         showcaseBadges.removeValue(forKey: id)
 
         let existingIds = Set(showcaseItems.map(\.id))
+        let gen = switchGeneration
         while !showcaseReserveItems.isEmpty {
             let next = showcaseReserveItems.removeFirst()
             if rejectedShowcaseIds.contains(next.id) || existingIds.contains(next.id) {
@@ -937,7 +984,7 @@ final class HomeViewModel: ObservableObject {
                     if let img = await LgImageCache.shared.loadImage(from: url) {
                         let pxW = img.cgImage?.width ?? Int(img.size.width * img.scale)
                         let pxH = img.cgImage?.height ?? Int(img.size.height * img.scale)
-                        await self?.evaluateShowcaseImage(id: nextId, width: pxW, height: pxH)
+                        await self?.evaluateShowcaseImage(id: nextId, width: pxW, height: pxH, generation: gen)
                     }
                 }
             }
@@ -967,11 +1014,13 @@ final class HomeViewModel: ObservableObject {
         return try await homeLoader.loadCategoryRow(userId: userId, view: view, limit: 16)
     }
 
-    private func applyCustomSortPreferencesForLoadedRows(userId: String) async {
+    private func applyCustomSortPreferencesForLoadedRows(userId: String, generation: Int, serverId: String) async {
         for view in views where rowsByViewId[view.id] != nil {
+            guard isCurrentGeneration(generation, serverId: serverId) else { return }
             if let pref = sessionStore.categorySortPreference(for: view.id),
                !(pref.option == .dateCreated && pref.descending) {
                 if let sorted = try? await fetchHomeRowRespectingSort(userId: userId, view: view) {
+                    guard isCurrentGeneration(generation, serverId: serverId) else { return }
                     rowsByViewId[view.id] = sorted
                 }
             }
@@ -996,11 +1045,19 @@ final class HomeViewModel: ObservableObject {
         let lastProbe = cacheStore.lastProbeMs(serverId: active.id)
         guard HomeRefreshPolicy.shouldProbeForChanges(lastProbeMs: lastProbe) else { return }
 
+        let gen = switchGeneration
+        let serverId = active.id
+        let userId = active.userId
         inFlightProbe = true
-        defer { inFlightProbe = false }
+        defer {
+            if gen == switchGeneration {
+                inFlightProbe = false
+            }
+        }
 
-        cacheStore.markProbeNow(serverId: active.id)
-        let snap = await apiClient.probeLibrarySnapshot(userId: active.userId)
+        cacheStore.markProbeNow(serverId: serverId)
+        let snap = await apiClient.probeLibrarySnapshot(userId: userId)
+        guard isCurrentGeneration(gen, serverId: serverId) else { return }
         guard snap.movieCount > 0 || snap.seriesCount > 0 || !snap.latestItemId.isEmpty else { return }
         let nextFp = Self.makeFingerprint(snap)
         if !lastLibraryFingerprint.isEmpty && nextFp != lastLibraryFingerprint {
@@ -1013,30 +1070,47 @@ final class HomeViewModel: ObservableObject {
     func loadCategoryRowIfNeeded(view: EmbyItem) async {
         guard let active = sessionStore.activeServer, active.hasValidSession else { return }
         if rowsByViewId[view.id] != nil || loadingRowIds.contains(view.id) { return }
+        let gen = switchGeneration
+        let serverId = active.id
+        let userId = active.userId
         loadingRowIds.insert(view.id)
-        defer { loadingRowIds.remove(view.id) }
-
-        do {
-            let items = try await fetchHomeRowRespectingSort(userId: active.userId, view: view)
-            rowsByViewId[view.id] = items
-            if var cached = cacheStore.getMemoryCache(userId: active.userId, serverId: active.id) {
-                cached.latestByViewId[view.id] = items
-                cacheStore.save(cached, markRefreshSuccess: false)
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if gen == self.switchGeneration {
+                    self.loadingRowIds.remove(view.id)
+                    self.activeRowTasks.removeValue(forKey: view.id)
+                }
             }
-        } catch {
-            // 单行失败不影响其他行
+            do {
+                let items = try await self.fetchHomeRowRespectingSort(userId: userId, view: view)
+                guard self.isCurrentGeneration(gen, serverId: serverId) else { return }
+                self.rowsByViewId[view.id] = items
+                if var cached = self.cacheStore.getMemoryCache(userId: userId, serverId: serverId) {
+                    cached.latestByViewId[view.id] = items
+                    self.cacheStore.save(cached, markRefreshSuccess: false)
+                }
+            } catch {
+                // 单行失败不影响其他行
+            }
         }
+        activeRowTasks[view.id] = task
+        await task.value
     }
 
     func removeFromResume(itemId: String) async -> Bool {
         guard let active = sessionStore.activeServer, active.hasValidSession else { return false }
+        let gen = switchGeneration
+        let serverId = active.id
         let backup = resumeItems
         resumeItems.removeAll { $0.id == itemId }
         do {
             try await apiClient.removeFromResume(userId: active.userId, itemId: itemId)
             return true
         } catch {
-            resumeItems = backup
+            if isCurrentGeneration(gen, serverId: serverId) {
+                resumeItems = backup
+            }
             return false
         }
     }

@@ -122,7 +122,6 @@ struct LgBottomSheet<Content: View>: View {
                         } else {
                             content()
                                 .frame(maxHeight: maxContentHeight)
-                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     .frame(width: dialogWidth, alignment: .leading)

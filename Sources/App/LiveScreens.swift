@@ -420,7 +420,11 @@ struct LiveHomeScreen: View {
                         }
                     }
                 )
+                .id(server?.id ?? "none")
             }
+        }
+        .onChange(of: env.activeServerVersion) { _ in
+            backdropModel.activeImageURL = nil
         }
         .task(id: env.activeServerVersion) {
             await vm.ensureLoaded()

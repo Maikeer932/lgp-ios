@@ -586,7 +586,16 @@ private struct HomeShowcaseCarouselView: View {
     @State private var showcaseIndex: Int = 0
     @State private var autoAdvanceResetKey: Int = 0
 
+    @ViewBuilder
     var body: some View {
+        if showcaseItems.isEmpty {
+            EmptyView()
+        } else {
+            carouselBody
+        }
+    }
+
+    private var carouselBody: some View {
         let safeIdx = min(max(showcaseIndex, 0), max(showcaseItems.count - 1, 0))
         let current = showcaseItems[safeIdx]
         let taskKey = "\(showcaseItems.count)-\(safeIdx)-\(autoAdvanceResetKey)-\(isShowcaseActive)-\(scenePhase == .active)-\(motionEnabled)"
