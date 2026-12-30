@@ -532,7 +532,14 @@ final class MpvPlayerController: ObservableObject {
         }
         guard let handle = mpv else { return }
         let speedStr = String(format: "%.2f", clamped)
-        setMpvStringAsync(handle: handle, name: "speed", value: speedStr)
+        let isFast = clamped > 1.25
+        mpvCommandQueue.async {
+            Self.assertNotMainThread("set_playback_speed")
+            // 4K60 倍速下跳过非参考 B 帧并允许解码层丢帧，防止 120fps 塞爆 60Hz MoltenVK 队列导致卡顿与松手滞后
+            Self.setStringAsyncOnQueue(handle: handle, name: "vd-lavc-skipframe", value: isFast ? "nonref" : "default")
+            Self.setStringAsyncOnQueue(handle: handle, name: "framedrop", value: isFast ? "decoder+vo" : "vo")
+            Self.setStringAsyncOnQueue(handle: handle, name: "speed", value: speedStr)
+        }
     }
 
     func seekRelative(by deltaSec: Double) {
@@ -1504,6 +1511,9 @@ final class MpvPlayerController: ObservableObject {
             mpv_set_option_string(handle, "vo", "gpu-next")
             mpv_set_option_string(handle, "gpu-api", "vulkan")
             mpv_set_option_string(handle, "gpu-context", "moltenvk")
+            // mailbox 非阻塞三缓冲 + 压低 swapchain-depth=2，避免 4K60 倍速被 60Hz FIFO VSync 堵死导致松手滞后 1-2 秒
+            mpv_set_option_string(handle, "vulkan-swap-mode", "mailbox")
+            mpv_set_option_string(handle, "swapchain-depth", "2")
             LgVideoToolboxProbe.prepareOnce()
             #if targetEnvironment(simulator)
             let hwdec = "no"
