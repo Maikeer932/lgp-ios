@@ -535,8 +535,7 @@ final class MpvPlayerController: ObservableObject {
         let isFast = clamped > 1.25
         mpvCommandQueue.async {
             Self.assertNotMainThread("set_playback_speed")
-            // 4K60 倍速下跳过非参考 B 帧并允许解码层丢帧，防止 120fps 塞爆 60Hz MoltenVK 队列导致卡顿与松手滞后
-            Self.setStringAsyncOnQueue(handle: handle, name: "vd-lavc-skipframe", value: isFast ? "nonref" : "default")
+            // 仅切换运行时 framedrop 标志与 speed（不改 vd-lavc-skipframe，避免触发 VideoToolbox 解码器重建导致起止瞬间卡顿）
             Self.setStringAsyncOnQueue(handle: handle, name: "framedrop", value: isFast ? "decoder+vo" : "vo")
             Self.setStringAsyncOnQueue(handle: handle, name: "speed", value: speedStr)
         }
