@@ -96,11 +96,13 @@ enum PlayerGestureMath {
 /// 1:1 复刻安卓 `PlaybackSpeedSession`：常驻倍速 + 临时长按倍速（1.5x / 2.0x / 3.0x），松手恢复原倍速。
 final class PlaybackSpeedSession {
     static let defaultLongPressSpeed: Double = 2.0
+    static let longPressTiers: [Double] = [1.5, 2.0, 3.0]
     static let presetSpeeds: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0]
 
     private(set) var baseSpeed: Double
     private(set) var isLongPressActive: Bool = false
     private(set) var longPressSpeed: Double = defaultLongPressSpeed
+    private var longPressAnchorSpeed: Double = defaultLongPressSpeed
 
     var activeSpeed: Double {
         isLongPressActive ? longPressSpeed : baseSpeed
@@ -119,7 +121,9 @@ final class PlaybackSpeedSession {
     @discardableResult
     func startLongPress(initialSpeed: Double = defaultLongPressSpeed) -> Double {
         isLongPressActive = true
-        longPressSpeed = min(max(initialSpeed, 1.5), 3.0)
+        let clamped = min(max(initialSpeed, 1.5), 3.0)
+        longPressAnchorSpeed = clamped
+        longPressSpeed = clamped
         return activeSpeed
     }
 
@@ -127,19 +131,19 @@ final class PlaybackSpeedSession {
     func updateLongPressDrag(dxFromAnchor: CGFloat, step: CGFloat = PlayerGestureMath.longPressStepPt) -> Double {
         guard isLongPressActive else { return activeSpeed }
         let threshold = max(step, 1.0)
-        if dxFromAnchor <= -threshold {
-            longPressSpeed = 1.5
-        } else if dxFromAnchor >= threshold {
-            longPressSpeed = 3.0
-        } else {
-            longPressSpeed = 2.0
-        }
+        let anchorIdx = Self.longPressTiers.indices.min(by: {
+            abs(Self.longPressTiers[$0] - longPressAnchorSpeed) < abs(Self.longPressTiers[$1] - longPressAnchorSpeed)
+        }) ?? 1
+        let stepDelta = Int(dxFromAnchor / threshold)
+        let targetIdx = min(max(anchorIdx + stepDelta, 0), Self.longPressTiers.count - 1)
+        longPressSpeed = Self.longPressTiers[targetIdx]
         return activeSpeed
     }
 
     @discardableResult
     func endLongPress() -> Double {
         isLongPressActive = false
+        longPressAnchorSpeed = Self.defaultLongPressSpeed
         longPressSpeed = Self.defaultLongPressSpeed
         return activeSpeed
     }
