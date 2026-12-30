@@ -125,6 +125,10 @@ struct LgBottomSheet<Content: View>: View {
                                     content()
                                 }
                                 .frame(maxHeight: maxContentHeight)
+                            } else if fitContent {
+                                content()
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxHeight: maxContentHeight)
                             } else {
                                 content()
                                     .frame(maxHeight: maxContentHeight)

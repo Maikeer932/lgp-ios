@@ -255,30 +255,13 @@ final class LgCrashAndSessionMonitor: ObservableObject {
 
     private func loadPendingReportIfAny() {
         let fm = FileManager.default
+        // 仅在捕获到真实崩溃堆栈（last_crash.txt）时弹窗；
+        // 普通上滑关闭 App 或覆盖安装测试包触发的 clean=0 不再误报“系统强制关闭”弹窗。
         if fm.fileExists(atPath: crashFileURL.path),
            let content = try? String(contentsOf: crashFileURL, encoding: .utf8),
            !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             pendingReportText = content
             return
-        }
-        if fm.fileExists(atPath: sessionFileURL.path),
-           let content = try? String(contentsOf: sessionFileURL, encoding: .utf8) {
-            let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty && !trimmed.contains("clean=1") {
-                var mem = "?"
-                var page = "?"
-                var mpv = "?"
-                for part in trimmed.split(separator: ";") {
-                    let kv = part.split(separator: "=", maxSplits: 1)
-                    guard kv.count == 2 else { continue }
-                    let k = String(kv[0])
-                    let v = String(kv[1])
-                    if k == "memMB" { mem = v }
-                    else if k == "page" { page = v }
-                    else if k == "mpv" { mpv = v }
-                }
-                pendingReportText = "上次可能是被系统强制关闭的（内存 \(mem) MB，页面 \(page)，mpv 实例 \(mpv)）"
-            }
         }
     }
 
