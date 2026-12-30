@@ -1,0 +1,41 @@
+workflows:
+  ios-unsigned-ipa:
+    name: Build Liuguang iOS Unsigned IPA
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen and generate project
+        script: |
+          set -euo pipefail
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build unsigned Release app (arm64)
+        script: |
+          set -euo pipefail
+          xcodebuild build \
+            -project LiuguangPlayer.xcodeproj \
+            -scheme LiuguangPlayer \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$CM_BUILD_DIR/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ARCHS=arm64
+
+      - name: Package unsigned IPA
+        script: |
+          set -euo pipefail
+          APP_VERSION=$(sed -nE 's/^[[:space:]]*MARKETING_VERSION:[[:space:]]*"([^"]+)".*/\1/p' project.yml | head -n 1)
+          APP_BUNDLE="$CM_BUILD_DIR/DerivedData/Build/Products/Release-iphoneos/LiuguangPlayer.app"
+          test -d "$APP_BUNDLE"
+          mkdir -p "$CM_BUILD_DIR/ipa-stage/Payload" "$CM_BUILD_DIR/out"
+          cp -R "$APP_BUNDLE" "$CM_BUILD_DIR/ipa-stage/Payload/LiuguangPlayer.app"
+          OUT_NAME="liuguang-player-${APP_VERSION}-unsigned.ipa"
+          (cd "$CM_BUILD_DIR/ipa-stage" && zip -qry "$CM_BUILD_DIR/out/$OUT_NAME" Payload)
+          ls -lh "$CM_BUILD_DIR/out/$OUT_NAME"
+    artifacts:
+      - out/*.ipa
