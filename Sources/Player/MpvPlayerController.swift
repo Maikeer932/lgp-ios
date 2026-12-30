@@ -534,8 +534,14 @@ final class MpvPlayerController: ObservableObject {
         let speedStr = String(format: "%.2f", clamped)
         mpvCommandQueue.async {
             Self.assertNotMainThread("set_playback_speed")
-            // 保持 framedrop=vo（绝不在解码层跳过 B 帧造成少帧/抽帧感），依靠 mailbox + swapchain-depth=2 保证 2x 丝滑与松手零滞后
-            Self.setStringAsyncOnQueue(handle: handle, name: "framedrop", value: "vo")
+            var srcFps: Double = 0
+            mpv_get_property(handle, "container-fps", MPV_FORMAT_DOUBLE, &srcFps)
+            let effectiveFps = srcFps > 1.0 ? (srcFps * clamped) : 0
+            let needsDecoderDrop = clamped > 1.25 && effectiveFps > 70.0
+            // 仅当目标帧率超屏幕刷新率（如 4K60×2=120fps）时开启 decoder+vo + display-desync 均匀丢帧保流畅与松手零滞后；
+            // 普通 24/30fps（含 4K30×2=60fps）保持 framedrop=vo + video-sync=audio 满帧零抽帧。
+            Self.setStringAsyncOnQueue(handle: handle, name: "framedrop", value: needsDecoderDrop ? "decoder+vo" : "vo")
+            Self.setStringAsyncOnQueue(handle: handle, name: "video-sync", value: needsDecoderDrop ? "display-desync" : "audio")
             Self.setStringAsyncOnQueue(handle: handle, name: "speed", value: speedStr)
         }
     }
