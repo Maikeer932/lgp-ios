@@ -18,6 +18,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         let headers: [String: String]
         let isGallery: Bool
         let knownTotalLength: Int64?
+        let container: String?
         let indexCache: MP4IndexCache?
         let refreshCallback: (@Sendable () async -> URL?)?
         let onFallbackDirect: (@Sendable () -> Void)?
@@ -360,6 +361,7 @@ final class LocalStreamProxy: @unchecked Sendable {
             headers: headers,
             isGallery: isGallery,
             knownTotalLength: (knownTotalLength ?? 0) > 0 ? knownTotalLength : nil,
+            container: container,
             indexCache: container?.lowercased() == "mp4" ? MP4IndexCache() : nil,
             refreshCallback: refreshCallback,
             onFallbackDirect: onFallbackDirect,
