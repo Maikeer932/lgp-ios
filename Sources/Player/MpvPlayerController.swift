@@ -532,11 +532,10 @@ final class MpvPlayerController: ObservableObject {
         }
         guard let handle = mpv else { return }
         let speedStr = String(format: "%.2f", clamped)
-        let isFast = clamped > 1.25
         mpvCommandQueue.async {
             Self.assertNotMainThread("set_playback_speed")
-            // 仅切换运行时 framedrop 标志与 speed（不改 vd-lavc-skipframe，避免触发 VideoToolbox 解码器重建导致起止瞬间卡顿）
-            Self.setStringAsyncOnQueue(handle: handle, name: "framedrop", value: isFast ? "decoder+vo" : "vo")
+            // 保持 framedrop=vo（绝不在解码层跳过 B 帧造成少帧/抽帧感），依靠 mailbox + swapchain-depth=2 保证 2x 丝滑与松手零滞后
+            Self.setStringAsyncOnQueue(handle: handle, name: "framedrop", value: "vo")
             Self.setStringAsyncOnQueue(handle: handle, name: "speed", value: speedStr)
         }
     }
