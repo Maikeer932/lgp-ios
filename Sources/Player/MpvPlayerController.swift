@@ -1050,6 +1050,8 @@ final class MpvPlayerController: ObservableObject {
                     source: source
                 )
             } else if let handle = mpv {
+                let cTag = source.container ?? (source.path as NSString?)?.pathExtension ?? "unknown"
+                diagLastError = "MPVKit(container=\(cTag))"
                 teardownNativeAVPlayer()
                 let playSeq = e2ePlaySeq
                 let aspectProps = aspectMode.mpvProperties
@@ -1216,6 +1218,7 @@ final class MpvPlayerController: ObservableObject {
                     }
                 case .failed:
                     let msg = observedItem.error?.localizedDescription ?? "unknown"
+                    self.diagLastError = "AVPlayer回退: \(msg)"
                     NSLog("[Player] Native AVPlayer failed (%@), falling back to MPVKit", msg)
                     self.fallbackFromNativeAVPlayerToMpv()
                 default:

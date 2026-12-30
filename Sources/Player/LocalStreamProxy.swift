@@ -375,7 +375,27 @@ final class LocalStreamProxy: @unchecked Sendable {
             for k in excess { sessions.removeValue(forKey: k) }
         }
         lock.unlock()
-        return URL(string: "http://127.0.0.1:\(port)/stream/\(authToken)/\(sessionId)")
+        let ext = Self.fileExtension(for: container)
+        return URL(string: "http://127.0.0.1:\(port)/stream/\(authToken)/\(sessionId)\(ext)")
+    }
+
+    private static func fileExtension(for container: String?) -> String {
+        let norm = (container ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let tokens = norm.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        if tokens.contains("mp4") || tokens.contains("mpeg4") { return ".mp4" }
+        if tokens.contains("m4v") { return ".m4v" }
+        if tokens.contains("mov") { return ".mov" }
+        if tokens.contains("mkv") || tokens.contains("matroska") { return ".mkv" }
+        return ""
+    }
+
+    private static func contentType(for container: String?) -> String {
+        let norm = (container ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let tokens = norm.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        if tokens.contains("mp4") || tokens.contains("m4v") || tokens.contains("mpeg4") { return "video/mp4" }
+        if tokens.contains("mov") { return "video/quicktime" }
+        if tokens.contains("mkv") || tokens.contains("matroska") { return "video/x-matroska" }
+        return "application/octet-stream"
     }
 
     /// 切集/重开/退出前中止全部旧的上游连接与本地连接（绝不停 listener）。
@@ -911,7 +931,8 @@ final class LocalStreamProxy: @unchecked Sendable {
             sendSimpleResponse(status: "403 Forbidden", on: conn)
             return
         }
-        let sessionId = segs[2]
+        let rawSessionSeg = segs[2]
+        let sessionId = rawSessionSeg.split(separator: ".").first.map(String.init) ?? rawSessionSeg
         let connKey = ObjectIdentifier(conn)
         lock.lock()
         let session = sessions[sessionId]
@@ -963,7 +984,8 @@ final class LocalStreamProxy: @unchecked Sendable {
             total = await inflight.waitForMetadata(timeoutMs: 3000)
         }
 
-        var resp = "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n"
+        let ct = Self.contentType(for: session.container)
+        var resp = "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Type: \(ct)\r\nConnection: close\r\n"
         if let total, total > 0 {
             resp += "Content-Length: \(total)\r\n"
         }
@@ -1012,9 +1034,10 @@ final class LocalStreamProxy: @unchecked Sendable {
                     let targetEnd = min(reqEnd ?? (total - 1), total - 1)
                     if targetEnd >= 0 {
                         let totalToSend = targetEnd + 1
+                        let ct = Self.contentType(for: session.container)
                         let header = "HTTP/1.1 206 Partial Content\r\n"
                             + "Accept-Ranges: bytes\r\n"
-                            + "Content-Type: application/octet-stream\r\n"
+                            + "Content-Type: \(ct)\r\n"
                             + "Content-Range: bytes 0-\(targetEnd)/\(total)\r\n"
                             + "Content-Length: \(totalToSend)\r\n"
                             + "Connection: close\r\n\r\n"
@@ -1128,9 +1151,10 @@ final class LocalStreamProxy: @unchecked Sendable {
 
             let tailStart = cursor
             let needsUpstreamTail = (tailStart <= targetEnd)
+            let ct = Self.contentType(for: session.container)
             let header = "HTTP/1.1 206 Partial Content\r\n"
                 + "Accept-Ranges: bytes\r\n"
-                + "Content-Type: application/octet-stream\r\n"
+                + "Content-Type: \(ct)\r\n"
                 + "Content-Range: bytes \(reqStart)-\(targetEnd)/\(total)\r\n"
                 + "Content-Length: \(totalToSend)\r\n"
                 + "Connection: close\r\n\r\n"
@@ -1434,7 +1458,10 @@ final class LocalStreamProxy: @unchecked Sendable {
                 if sendResponseHeaders {
                     let statusText = http.statusCode == 206 ? "206 Partial Content" : "200 OK"
                     var header = "HTTP/1.1 \(statusText)\r\nAccept-Ranges: bytes\r\n"
-                    if let ct = http.value(forHTTPHeaderField: "Content-Type") {
+                    let mappedCt = Self.contentType(for: session.container)
+                    if mappedCt != "application/octet-stream" {
+                        header += "Content-Type: \(mappedCt)\r\n"
+                    } else if let ct = http.value(forHTTPHeaderField: "Content-Type") {
                         header += "Content-Type: \(ct)\r\n"
                     } else {
                         header += "Content-Type: application/octet-stream\r\n"
