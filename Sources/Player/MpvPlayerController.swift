@@ -1176,10 +1176,11 @@ final class MpvPlayerController: ObservableObject {
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
         item.audioTimePitchAlgorithm = .timeDomain
-        item.preferredForwardBufferDuration = 20.0
+        // 首帧直出（对齐旧版 mpv cache-pause-initial=no）：不憋 20s 缓冲，命中本地预热即刻出画
+        item.preferredForwardBufferDuration = 3.0
 
         let player = AVPlayer(playerItem: item)
-        player.automaticallyWaitsToMinimizeStalling = true
+        player.automaticallyWaitsToMinimizeStalling = false
         avPlayer = player
 
         avPlayerLayer?.player = player
@@ -1218,6 +1219,9 @@ final class MpvPlayerController: ObservableObject {
                     self.isBuffering = false
                     self.playbackRestarted = true
                     self.errorMessage = nil
+                    if !self.isPaused, let p = self.avPlayer, p.rate == 0 {
+                        p.playImmediately(atRate: self.avPlaybackSpeed)
+                    }
                     if !self.didReportPlaying {
                         self.didReportPlaying = true
                         self.reportProgressIfAllowed(isEvent: true)
