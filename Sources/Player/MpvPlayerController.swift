@@ -36,6 +36,8 @@ final class MpvPlayerController: ObservableObject {
     @Published var aspectMode: VideoAspectMode = .fit
     @Published var errorMessage: String? = nil
     @Published var e2eDiagDump: String = ""
+    @Published var isUsingSampleBufferEngine: Bool = false
+    @Published var nativeSubtitleText: String = ""
 
     // M1-P5 诊断浮层扩展字段（仅浮层开启时采样）
     @Published var diagEstVfFps: String = "-"
@@ -92,6 +94,14 @@ final class MpvPlayerController: ObservableObject {
     private let mpvCommandQueue = DispatchQueue(label: "com.liuguang.player.mpv.commands", qos: .userInitiated)
     private var isShuttingDown = false
     private var attachedLayer: CAMetalLayer?
+    private weak var sampleBufferLayer: AVSampleBufferDisplayLayer?
+    private var sbEngine: LgSampleBufferEngine?
+    private var sbFallbackMpvParams: (url: String, startSec: Double, readahead: String, authHeader: String, shouldSetAuth: Bool)? = nil
+    private var sbSubtitleCuesById: [Int: [SimpleSubtitleCue]] = [:]
+    private var sbSelectedSubtitleId: Int? = nil
+    private var sbNextSubId: Int = 100
+    private var sbLastProxyBytesTotal: Int64 = 0
+    private var sbLastProxySampleTime: TimeInterval = 0
 
     private var activeMediaSourceId: String = ""
     private var activePlaySessionId: String = ""
@@ -227,6 +237,15 @@ final class MpvPlayerController: ObservableObject {
         #endif
     }
 
+    func attachSampleBufferLayer(_ layer: AVSampleBufferDisplayLayer) {
+        sampleBufferLayer = layer
+        layer.videoGravity = aspectMode.sbVideoGravity
+        if isUsingSampleBufferEngine {
+            layer.isHidden = false
+            attachedLayer?.isHidden = true
+        }
+    }
+
     func attachLayerAndStart(_ layer: CAMetalLayer) {
         guard attachedLayer == nil, !isShuttingDown else { return }
         attachedLayer = layer
@@ -301,7 +320,15 @@ final class MpvPlayerController: ObservableObject {
     }
 
     func setPaused(_ paused: Bool) {
-        guard let handle = mpv, !isShuttingDown else { return }
+        guard !isShuttingDown else { return }
+        if isUsingSampleBufferEngine, let engine = sbEngine {
+            isPaused = paused
+            updateIdleTimer()
+            engine.setPaused(paused)
+            reportProgressIfAllowed(isEvent: true)
+            return
+        }
+        guard let handle = mpv else { return }
         isPaused = paused
         updateIdleTimer()
         setMpvFlagAsync(handle: handle, name: "pause", value: paused)
@@ -322,6 +349,15 @@ final class MpvPlayerController: ObservableObject {
                 self.transcodeStartOffsetSec = clamped
                 let nextUrl = PlaybackStreamResolver.applyStartTimeTicks(url: baseUrl, startTimeTicks: ticks)
                 self.loadUrlIntoMpv(url: nextUrl, startSec: 0)
+                self.reportProgressIfAllowed(isEvent: true)
+            }
+        } else if isUsingSampleBufferEngine, let engine = sbEngine {
+            engine.seek(toSeconds: clamped)
+            updateNativeSubtitleForPosition(clamped)
+            seekProgressReportTask?.cancel()
+            seekProgressReportTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled, let self, !self.isShuttingDown else { return }
                 self.reportProgressIfAllowed(isEvent: true)
             }
         } else {
@@ -377,7 +413,30 @@ final class MpvPlayerController: ObservableObject {
     }
 
     func selectSubtitleTrack(id: Int?) {
-        guard let handle = mpv, !isShuttingDown else { return }
+        guard !isShuttingDown else { return }
+        if isUsingSampleBufferEngine {
+            sbSelectedSubtitleId = id
+            activeSubtitleId = id.map(String.init) ?? "no"
+            if id == nil {
+                isChineseSubtitleSelected = false
+                nativeSubtitleText = ""
+                subtitleTracks = subtitleTracks.map { t in
+                    var copy = t
+                    copy.isSelected = false
+                    return copy
+                }
+            } else if let targetId = id {
+                subtitleTracks = subtitleTracks.map { t in
+                    var copy = t
+                    copy.isSelected = (t.id == targetId)
+                    return copy
+                }
+                updateNativeSubtitleForPosition(positionSeconds)
+            }
+            reportProgressIfAllowed(isEvent: true)
+            return
+        }
+        guard let handle = mpv else { return }
         let val = id.map(String.init) ?? "no"
         activeSubtitleId = val
         if id == nil {
@@ -406,6 +465,8 @@ final class MpvPlayerController: ObservableObject {
         if persist {
             sessionStore.videoAspectModeId = mode.rawValue
         }
+        sampleBufferLayer?.videoGravity = mode.sbVideoGravity
+        if isUsingSampleBufferEngine { return }
         guard let handle = mpv, !isShuttingDown else { return }
         let props = mode.mpvProperties
         let resetZoom = !isPictureInPictureActive
@@ -443,15 +504,31 @@ final class MpvPlayerController: ObservableObject {
     }
 
     func selectAudioTrack(id: Int) {
-        guard let handle = mpv, !isShuttingDown else { return }
+        guard !isShuttingDown else { return }
+        if isUsingSampleBufferEngine, let engine = sbEngine {
+            engine.selectAudioTrack(streamIndex: id)
+            audioTracks = audioTracks.map { t in
+                var copy = t
+                copy.isSelected = (t.id == id)
+                return copy
+            }
+            reportProgressIfAllowed(isEvent: true)
+            return
+        }
+        guard let handle = mpv else { return }
         setMpvStringAsync(handle: handle, name: "aid", value: String(id))
         reloadTrackListAsync(handle: handle)
         reportProgressIfAllowed(isEvent: true)
     }
 
     func setPlaybackSpeed(_ speed: Double) {
-        guard let handle = mpv, !isShuttingDown else { return }
+        guard !isShuttingDown else { return }
         let clamped = min(max(speed, 0.5), 3.0)
+        if isUsingSampleBufferEngine, let engine = sbEngine {
+            engine.setRate(clamped)
+            return
+        }
+        guard let handle = mpv else { return }
         let speedStr = String(format: "%.2f", clamped)
         setMpvStringAsync(handle: handle, name: "speed", value: speedStr)
     }
@@ -640,6 +717,7 @@ final class MpvPlayerController: ObservableObject {
     func shutdown() {
         guard !isShuttingDown else { return }
         isShuttingDown = true
+        teardownSampleBufferEngine()
         cancelStartup()
         UIApplication.shared.isIdleTimerDisabled = false
         LocalStreamProxy.shared.abortActiveUpstreams(clearSessions: true)
@@ -947,10 +1025,31 @@ final class MpvPlayerController: ObservableObject {
             }
             startNoFirstFrameWatchdog()
 
-            if let handle = mpv {
-                let mpvStartSec = resolved.isTranscoding ? 0 : startSec
+            let mpvStartSec = resolved.isTranscoding ? 0 : startSec
+            let shouldSetMpvAuthHeader = !usingProxy
+            let canUseSb = sampleBufferLayer != nil && LgSampleBufferEnginePolicy.canUseSampleBufferEngine(
+                source: source,
+                isTranscoding: resolved.isTranscoding,
+                decodeMode: sessionStore.decodeMode
+            )
+
+            if canUseSb, let sbLayer = sampleBufferLayer {
+                sbFallbackMpvParams = (
+                    url: finalPlayURL,
+                    startSec: mpvStartSec,
+                    readahead: initialReadahead,
+                    authHeader: authHeader,
+                    shouldSetAuth: shouldSetMpvAuthHeader
+                )
+                startSampleBufferPlayback(
+                    layer: sbLayer,
+                    url: finalPlayURL,
+                    startSec: mpvStartSec,
+                    authHeader: shouldSetMpvAuthHeader ? authHeader : nil
+                )
+            } else if let handle = mpv {
+                teardownSampleBufferEngine()
                 let playSeq = e2ePlaySeq
-                let shouldSetMpvAuthHeader = !usingProxy
                 let aspectProps = aspectMode.mpvProperties
                 if stageLoadfileSentMs < 0 {
                     stageLoadfileSentMs = elapsedMsSinceStartup()
@@ -1021,12 +1120,215 @@ final class MpvPlayerController: ObservableObject {
                 guard !Task.isCancelled, !self.isShuttingDown else { return }
                 let fileName = "\(self.itemId)_sub_\(idx).srt"
                 if let localURL = await self.apiClient.downloadExternalSubtitle(urlString: spec.url, localFileName: fileName) {
-                    guard !Task.isCancelled, !self.isShuttingDown, let handle = self.mpv else { return }
-                    self.executeMpvCommandAsync(handle: handle, args: ["sub-add", localURL.path, "auto", spec.title, spec.language ?? ""])
-                    self.reloadTrackListAsync(handle: handle)
+                    guard !Task.isCancelled, !self.isShuttingDown else { return }
+                    if self.isUsingSampleBufferEngine {
+                        if let raw = (try? String(contentsOf: localURL, encoding: .utf8))
+                            ?? (try? String(contentsOf: localURL, encoding: .utf16)) {
+                            let cues = SimpleSubtitleParser.parse(content: raw)
+                            if !cues.isEmpty {
+                                self.registerNativeExternalSubtitle(spec: spec, cues: cues)
+                            }
+                        }
+                    } else if let handle = self.mpv {
+                        self.executeMpvCommandAsync(handle: handle, args: ["sub-add", localURL.path, "auto", spec.title, spec.language ?? ""])
+                        self.reloadTrackListAsync(handle: handle)
+                    }
                 }
             }
         }
+    }
+
+    // MARK: - Apple 原生底层 AVSampleBufferDisplayLayer 直出内核（FFmpeg 拆包 + VideoToolbox 零拷贝直出）
+
+    private func startSampleBufferPlayback(
+        layer: AVSampleBufferDisplayLayer,
+        url: String,
+        startSec: Double,
+        authHeader: String?
+    ) {
+        teardownSampleBufferEngine()
+        isUsingSampleBufferEngine = true
+        nativeSubtitleText = ""
+        sbSubtitleCuesById.removeAll()
+        sbSelectedSubtitleId = nil
+        sbNextSubId = 100
+        subtitleTracks = []
+        audioTracks = []
+        sbLastProxyBytesTotal = LocalStreamProxy.shared.diagnosticsSnapshot(itemId: itemId).bytesTotal
+        sbLastProxySampleTime = ProcessInfo.processInfo.systemUptime
+
+        layer.videoGravity = aspectMode.sbVideoGravity
+        layer.isHidden = false
+        attachedLayer?.isHidden = true
+
+        hwdecCurrent = "VideoToolbox (零拷贝直出)"
+        diagCurrentVo = "AVSampleBufferDisplayLayer"
+        diagGpuApi = "native"
+        diagVideoSync = "AVSampleBufferRenderSynchronizer"
+        diagLastError = ""
+
+        if stageLoadfileSentMs < 0 {
+            stageLoadfileSentMs = elapsedMsSinceStartup()
+        }
+
+        let callbacks = LgSampleBufferEngine.Callbacks(
+            onMetadataReady: { [weak self] meta in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isUsingSampleBufferEngine, !self.isShuttingDown else { return }
+                    if meta.durationSec > 0 { self.durationSeconds = meta.durationSec }
+                    if meta.videoWidth > 0 { self.videoWidth = meta.videoWidth }
+                    if meta.videoHeight > 0 { self.videoHeight = meta.videoHeight }
+                    self.videoCodec = meta.videoCodec
+                    self.diagContainerFps = String(format: "%.2f", meta.fps)
+                    self.diagEstVfFps = String(format: "%.2f", meta.fps)
+                    self.audioTracks = meta.audioTracks
+                }
+            },
+            onFirstFrame: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isUsingSampleBufferEngine, !self.isShuttingDown else { return }
+                    self.noFirstFrameWatchdogTask?.cancel()
+                    self.noFirstFrameWatchdogTask = nil
+                    if !self.firstFrameReported {
+                        self.firstFrameReported = true
+                        self.stageFirstFrameMs = self.elapsedMsSinceStartup()
+                        self.startupElapsedSeconds = Double(self.stageFirstFrameMs) / 1000.0
+                    }
+                    self.isLoading = false
+                    self.isBuffering = false
+                    self.playbackRestarted = true
+                    self.errorMessage = nil
+                    if !self.didReportPlaying {
+                        self.didReportPlaying = true
+                        self.reportProgressIfAllowed(isEvent: true)
+                    }
+                }
+            },
+            onProgress: { [weak self] pos, bufEnd in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isUsingSampleBufferEngine, !self.isShuttingDown else { return }
+                    self.positionSeconds = pos
+                    self.latestRawPositionSeconds = pos
+                    self.bufferEndSeconds = bufEnd
+                    self.bufferAheadSeconds = max(0, bufEnd - pos)
+                    self.updateNativeSubtitleForPosition(pos)
+
+                    // 从 LocalStreamProxy 实时采样下载网速与内存占用
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let dt = now - self.sbLastProxySampleTime
+                    if dt >= 0.5 {
+                        let snap = LocalStreamProxy.shared.diagnosticsSnapshot(itemId: self.itemId)
+                        let deltaBytes = max(0, snap.bytesTotal - self.sbLastProxyBytesTotal)
+                        self.cacheSpeedBytesPerSec = Int64(Double(deltaBytes) / dt)
+                        self.downloadedMB = Double(snap.bytesTotal) / (1024.0 * 1024.0)
+                        self.sbLastProxyBytesTotal = snap.bytesTotal
+                        self.sbLastProxySampleTime = now
+                        self.diagMemoryMB = LgMemoryMetrics.currentPhysFootprintMB()
+                    }
+                    self.reportProgressIfAllowed(isEvent: false)
+                }
+            },
+            onBufferingChanged: { [weak self] buffering in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isUsingSampleBufferEngine, !self.isShuttingDown else { return }
+                    self.isBuffering = buffering
+                }
+            },
+            onEnded: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isUsingSampleBufferEngine, !self.isShuttingDown else { return }
+                    self.isPaused = true
+                    self.updateIdleTimer()
+                    self.reportProgressIfAllowed(isEvent: true)
+                }
+            },
+            onFailure: { [weak self] reason in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isUsingSampleBufferEngine, !self.isShuttingDown else { return }
+                    NSLog("[Player] LgSampleBufferEngine failed (%@), falling back to MPVKit", reason)
+                    self.diagLastError = "直出回退MPV: \(reason)"
+                    self.fallbackFromSampleBufferToMpv()
+                }
+            }
+        )
+
+        let engine = LgSampleBufferEngine(displayLayer: layer, callbacks: callbacks)
+        sbEngine = engine
+        engine.start(url: url, startSec: startSec, authHeader: authHeader)
+    }
+
+    private func registerNativeExternalSubtitle(spec: ExternalSubtitleSpec, cues: [SimpleSubtitleCue]) {
+        let id = sbNextSubId
+        sbNextSubId += 1
+        sbSubtitleCuesById[id] = cues
+
+        let langLower = (spec.language ?? "").lowercased()
+        let titleLower = spec.title.lowercased()
+        let isZh = langLower.contains("zh") || langLower.contains("chi") || langLower.contains("chs") || langLower.contains("cht")
+            || titleLower.contains("中") || titleLower.contains("简体") || titleLower.contains("繁体")
+
+        let shouldSelect = (sbSelectedSubtitleId == nil && isZh)
+        if shouldSelect {
+            sbSelectedSubtitleId = id
+            activeSubtitleId = String(id)
+            isChineseSubtitleSelected = true
+        }
+        let option = TrackOption(
+            id: id,
+            title: spec.title,
+            language: spec.language,
+            isExternal: true,
+            isSelected: shouldSelect,
+            codec: "srt"
+        )
+        subtitleTracks.append(option)
+        if shouldSelect {
+            updateNativeSubtitleForPosition(positionSeconds)
+        }
+    }
+
+    private func updateNativeSubtitleForPosition(_ seconds: Double) {
+        guard isUsingSampleBufferEngine, let sid = sbSelectedSubtitleId, let cues = sbSubtitleCuesById[sid] else {
+            if !nativeSubtitleText.isEmpty { nativeSubtitleText = "" }
+            return
+        }
+        let text = SimpleSubtitleParser.activeText(in: cues, at: seconds)
+        if text != nativeSubtitleText {
+            nativeSubtitleText = text
+        }
+    }
+
+    private func fallbackFromSampleBufferToMpv() {
+        let params = sbFallbackMpvParams
+        sbFallbackMpvParams = nil
+        teardownSampleBufferEngine()
+        guard let params, let handle = mpv, !isShuttingDown else { return }
+        let aspectProps = aspectMode.mpvProperties
+        mpvCommandQueue.async {
+            Self.assertNotMainThread("fallback_sb_to_mpv")
+            Self.setStringAsyncOnQueue(handle: handle, name: "demuxer-readahead-secs", value: params.readahead)
+            Self.setStringAsyncOnQueue(handle: handle, name: "keepaspect", value: aspectProps.keepaspect)
+            Self.setStringAsyncOnQueue(handle: handle, name: "panscan", value: aspectProps.panscan)
+            Self.setStringAsyncOnQueue(handle: handle, name: "video-aspect-override", value: aspectProps.aspectOverride)
+            Self.setStringAsyncOnQueue(handle: handle, name: "video-unscaled", value: aspectProps.unscaled)
+            if params.shouldSetAuth {
+                MpvHeaderPropertyHelper.setSingleHttpHeader(handle, headerLine: "X-Emby-Authorization: \(params.authHeader)")
+            }
+            let startStr = params.startSec > 1.0 ? "+\(Int64(params.startSec))" : "none"
+            Self.setStringAsyncOnQueue(handle: handle, name: "start", value: startStr)
+            Self.executeCommandAsyncOnQueue(handle: handle, args: ["loadfile", params.url, "replace"])
+        }
+    }
+
+    private func teardownSampleBufferEngine() {
+        sbEngine?.stop()
+        sbEngine = nil
+        sampleBufferLayer?.isHidden = true
+        attachedLayer?.isHidden = false
+        isUsingSampleBufferEngine = false
+        nativeSubtitleText = ""
+        sbSubtitleCuesById.removeAll()
+        sbSelectedSubtitleId = nil
     }
 
     // MARK: - libmpv 后台初始化与事件循环（§6.3 & 问题 A/C/D）

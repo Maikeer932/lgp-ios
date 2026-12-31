@@ -130,6 +130,9 @@ struct PlayerCoreScreen: View {
                         pipController.handlePipContainerBoundsChanged(bounds)
                     }
                 },
+                onSampleBufferLayerReady: { sbLayer in
+                    controller.attachSampleBufferLayer(sbLayer)
+                },
                 onLayerReady: { layer in
                     controller.attachLayerAndStart(layer)
                 }
@@ -234,6 +237,21 @@ struct PlayerCoreScreen: View {
                 }
             )
             .ignoresSafeArea()
+
+            // Apple 原生 AVSampleBufferDisplayLayer 外挂字幕渲染层（无背景框，保留清晰阴影）
+            if controller.isUsingSampleBufferEngine && !controller.nativeSubtitleText.isEmpty {
+                VStack {
+                    Spacer()
+                    Text(controller.nativeSubtitleText)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundColor(.white)
+                        .multilineTextAlignment(.center)
+                        .shadow(color: .black.opacity(0.9), radius: 4, x: 0, y: 1)
+                        .padding(.horizontal, 28)
+                        .padding(.bottom, showOverlay ? 92 : 24)
+                }
+                .allowsHitTesting(false)
+            }
 
             // R2：长按倍速顶部胶囊标记（居中）
             if let badge = longPressSpeedBadge {

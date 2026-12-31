@@ -1,3 +1,4 @@
+import AVFoundation
 import QuartzCore
 import SwiftUI
 import UIKit
@@ -35,6 +36,7 @@ final class LgMetalLayer: CAMetalLayer {
 /// mpv 当帧触发 `VO_EVENT_RESIZE` 重算画幅与重建 swapchain，横竖屏切换 0 黑屏、0 重播、0 变形错位。
 final class MpvMetalLayerView: UIView {
     let metalLayer = LgMetalLayer()
+    let sampleBufferLayer = AVSampleBufferDisplayLayer()
 
     var renderPreset: PlayerRenderPreset = .preset8
     var lockDrawableAfterFirstFrame: Bool = false
@@ -64,6 +66,12 @@ final class MpvMetalLayerView: UIView {
         metalLayer.backgroundColor = UIColor.black.cgColor
         metalLayer.frame = bounds
         layer.addSublayer(metalLayer)
+
+        sampleBufferLayer.backgroundColor = UIColor.black.cgColor
+        sampleBufferLayer.videoGravity = .resizeAspect
+        sampleBufferLayer.frame = bounds
+        sampleBufferLayer.isHidden = true
+        layer.addSublayer(sampleBufferLayer)
     }
 
     override func layoutSubviews() {
@@ -84,6 +92,7 @@ final class MpvMetalLayerView: UIView {
             CATransaction.setDisableActions(true)
             metalLayer.contentsScale = scale
             metalLayer.frame = bounds
+            sampleBufferLayer.frame = bounds
             if metalLayer.drawableSize != targetDrawable {
                 metalLayer.drawableSize = targetDrawable
             }
@@ -116,6 +125,7 @@ struct MpvVideoViewRepresentable: UIViewRepresentable {
     var lockDrawableAfterFirstFrame: Bool = false
     var pipController: MpvPipController? = nil
     var onLayoutStats: ((Int, CGSize, CGSize, CGFloat, CGFloat) -> Void)? = nil
+    var onSampleBufferLayerReady: ((AVSampleBufferDisplayLayer) -> Void)? = nil
     let onLayerReady: (CAMetalLayer) -> Void
 
     func makeUIView(context: Context) -> MpvMetalHostContainerView {
@@ -126,6 +136,7 @@ struct MpvVideoViewRepresentable: UIViewRepresentable {
         view.onLayoutStats = onLayoutStats
         DispatchQueue.main.async {
             pipController?.bindViews(hostContainerView: host, metalView: view)
+            onSampleBufferLayerReady?(view.sampleBufferLayer)
             onLayerReady(view.metalLayer)
         }
         return host
