@@ -525,6 +525,7 @@ final class MpvPlayerController: ObservableObject {
         let clamped = min(max(speed, 0.5), 3.0)
         avPlaybackSpeed = Float(clamped)
         if isUsingNativeAVPlayer, let player = avPlayer {
+            player.defaultRate = avPlaybackSpeed
             if !isPaused {
                 player.rate = avPlaybackSpeed
             }
@@ -1046,7 +1047,19 @@ final class MpvPlayerController: ObservableObject {
             let mpvStartSec = resolved.isTranscoding ? 0 : startSec
             let shouldSetMpvAuthHeader = !usingProxy
 
-            if canUseNative, let mediaURL = URL(string: finalPlayURL) {
+            let nativeDirectURL: URL? = {
+                if !resolved.isTranscoding,
+                   let cached = PlaybackPrewarmer.shared.redirectCache.get(key: resolved.url) {
+                    return cached.finalURL
+                }
+                return URL(string: resolved.url)
+            }()
+
+            if canUseNative, let mediaURL = nativeDirectURL {
+                // 原生 AVPlayer 直连上游（使用系统 NSURLSession HTTP/2 长连接，避免 LocalStreamProxy 短连接在 4K60 2x 下抽干缓冲）
+                proxyFirstByteWatchdogTask?.cancel()
+                proxyFirstByteWatchdogTask = nil
+                isUsingProxyForCurrentLoad = false
                 avFallbackMpvParams = (
                     url: finalPlayURL,
                     startSec: mpvStartSec,
@@ -1057,7 +1070,7 @@ final class MpvPlayerController: ObservableObject {
                 startNativeAVPlayback(
                     url: mediaURL,
                     startSec: mpvStartSec,
-                    authHeader: shouldSetMpvAuthHeader ? authHeader : nil,
+                    authHeader: authHeader,
                     source: source
                 )
             } else if let handle = mpv {
@@ -1180,12 +1193,13 @@ final class MpvPlayerController: ObservableObject {
         }
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
-        item.audioTimePitchAlgorithm = .timeDomain
-        // 首帧直出（对齐旧版 mpv cache-pause-initial=no）：不憋 20s 缓冲，命中本地预热即刻出画
-        item.preferredForwardBufferDuration = 3.0
+        item.audioTimePitchAlgorithm = .spectral
+        // 交由系统原生自适应缓冲管理（与 Safari / Cuvee 一致，避免 4K60 2x 下抽干缓冲变成一帧一卡）
+        item.preferredForwardBufferDuration = 0
 
         let player = AVPlayer(playerItem: item)
-        player.automaticallyWaitsToMinimizeStalling = false
+        player.automaticallyWaitsToMinimizeStalling = true
+        player.defaultRate = avPlaybackSpeed
         avPlayer = player
 
         avPlayerLayer?.player = player
