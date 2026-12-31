@@ -1135,8 +1135,7 @@ final class MpvPlayerController: ObservableObject {
                 if let localURL = await self.apiClient.downloadExternalSubtitle(urlString: spec.url, localFileName: fileName) {
                     guard !Task.isCancelled, !self.isShuttingDown else { return }
                     if self.isUsingSampleBufferEngine {
-                        if let raw = (try? String(contentsOf: localURL, encoding: .utf8))
-                            ?? (try? String(contentsOf: localURL, encoding: .utf16)) {
+                        if let raw = SimpleSubtitleParser.decodeText(from: localURL) {
                             let cues = SimpleSubtitleParser.parse(content: raw)
                             if !cues.isEmpty {
                                 self.registerNativeExternalSubtitle(spec: spec, cues: cues)
@@ -1301,8 +1300,10 @@ final class MpvPlayerController: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self, self.isUsingSampleBufferEngine, !self.isShuttingDown else { return }
                     self.sbEmbeddedCues.append(cue)
-                    if self.sbEmbeddedCues.count > 240 {
-                        self.sbEmbeddedCues.removeFirst(self.sbEmbeddedCues.count - 200)
+                    // 仅清理已播完 5 秒的过期字幕，绝不误删当前或未来已缓冲的字幕
+                    let cutoff = self.positionSeconds - 5.0
+                    if self.sbEmbeddedCues.count > 120 {
+                        self.sbEmbeddedCues.removeAll { $0.endSec < cutoff }
                     }
                     self.updateNativeSubtitleForPosition(self.positionSeconds)
                 }
@@ -1363,16 +1364,42 @@ final class MpvPlayerController: ObservableObject {
         sbNextSubId += 1
         sbSubtitleCuesById[id] = cues
 
-        let langLower = (spec.language ?? "").lowercased()
-        let titleLower = spec.title.lowercased()
-        let isZh = langLower.contains("zh") || langLower.contains("chi") || langLower.contains("chs") || langLower.contains("cht")
-            || titleLower.contains("中") || titleLower.contains("简体") || titleLower.contains("繁体")
+        let tempTrack = TrackOption(
+            id: id,
+            title: spec.title,
+            language: spec.language,
+            isExternal: true,
+            isSelected: false,
+            codec: "srt"
+        )
+        let isZh = Self.isChineseTrack(tempTrack)
+        let pref = sessionStore.subtitlePreference
+        let currentSelectedTrack = subtitleTracks.first(where: { $0.id == sbSelectedSubtitleId })
+        let currentIsZh = currentSelectedTrack.map { Self.isChineseTrack($0) } ?? false
 
-        let shouldSelect = (sbSelectedSubtitleId == nil && isZh)
+        let shouldSelect: Bool = {
+            switch pref {
+            case .off:
+                return false
+            case .chinese:
+                // 若当前未选字幕，或当前选的是非中文而新到的外挂是中文，立刻切到外挂中字
+                return sbSelectedSubtitleId == nil || (isZh && !currentIsZh)
+            case .original:
+                return sbSelectedSubtitleId == nil
+            }
+        }()
+
         if shouldSelect {
             sbSelectedSubtitleId = id
             activeSubtitleId = String(id)
-            isChineseSubtitleSelected = true
+            isChineseSubtitleSelected = isZh
+            sbEngine?.selectSubtitleTrack(streamIndex: nil)
+            sbEmbeddedCues.removeAll(keepingCapacity: true)
+            subtitleTracks = subtitleTracks.map { t in
+                var copy = t
+                copy.isSelected = false
+                return copy
+            }
         }
         let option = TrackOption(
             id: id,

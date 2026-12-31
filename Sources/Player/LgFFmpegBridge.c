@@ -258,9 +258,12 @@ LgFFDemuxer *lg_ff_open(const char *url, const char *auth_header, double start_s
     ctx->flags |= AVFMT_FLAG_FAST_SEEK;
 
     AVDictionary *opts = NULL;
-    av_dict_set(&opts, "reconnect", "1", 0);
-    av_dict_set(&opts, "reconnect_streamed", "1", 0);
-    av_dict_set(&opts, "reconnect_delay_max", "5", 0);
+    int is_loopback = (url && (strncmp(url, "http://127.0.0.1", 16) == 0 || strncmp(url, "http://localhost", 16) == 0));
+    if (!is_loopback) {
+        av_dict_set(&opts, "reconnect", "1", 0);
+        av_dict_set(&opts, "reconnect_streamed", "1", 0);
+        av_dict_set(&opts, "reconnect_delay_max", "3", 0);
+    }
     av_dict_set(&opts, "rw_timeout", "15000000", 0);
     if (auth_header && auth_header[0] != '\0') {
         size_t hlen = strlen(auth_header) + 48;

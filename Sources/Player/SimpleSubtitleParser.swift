@@ -6,12 +6,37 @@ struct SimpleSubtitleCue: Equatable, Sendable {
     let text: String
 }
 
-/// 轻量 SRT / WebVTT 外挂字幕解析器（供 AVSampleBufferDisplayLayer 原生直出内核实时渲染）。
+/// 轻量 SRT / WebVTT / ASS / SSA 外挂字幕解析器（支持 UTF-8 / UTF-16 / GB18030 自动解码）。
 enum SimpleSubtitleParser {
+    static func decodeText(from fileURL: URL) -> String? {
+        guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else { return nil }
+        if let utf8 = String(data: data, encoding: .utf8) {
+            return utf8.hasPrefix("\u{FEFF}") ? String(utf8.dropFirst()) : utf8
+        }
+        if let utf16 = String(data: data, encoding: .utf16) {
+            return utf16
+        }
+        let gb18030 = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
+        if let gb = String(data: data, encoding: String.Encoding(rawValue: gb18030)) {
+            return gb
+        }
+        return String(data: data, encoding: .isoLatin1)
+    }
+
     static func parse(content: String) -> [SimpleSubtitleCue] {
         let normalized = content
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
+
+        // Detect ASS / SSA format
+        if normalized.contains("[Events]") || normalized.contains("\nDialogue:") || normalized.hasPrefix("Dialogue:") {
+            let assCues = parseASS(normalized)
+            if !assCues.isEmpty { return assCues }
+        }
+        return parseSRTOrVTT(normalized)
+    }
+
+    private static func parseSRTOrVTT(_ normalized: String) -> [SimpleSubtitleCue] {
         let blocks = normalized.components(separatedBy: "\n\n")
         var cues: [SimpleSubtitleCue] = []
         cues.reserveCapacity(blocks.count)
@@ -40,6 +65,41 @@ enum SimpleSubtitleParser {
         return cues.sorted { $0.startSec < $1.startSec }
     }
 
+    private static func parseASS(_ normalized: String) -> [SimpleSubtitleCue] {
+        var cues: [SimpleSubtitleCue] = []
+        for rawLine in normalized.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("Dialogue:") else { continue }
+            let payload = String(line.dropFirst("Dialogue:".count)).trimmingCharacters(in: .whitespaces)
+            // Standard ASS Dialogue: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text (9 commas before Text)
+            let fields = splitAssFields(payload, maxFields: 10)
+            guard fields.count >= 10,
+                  let start = parseTimestamp(fields[1]),
+                  let end = parseTimestamp(fields[2]),
+                  end > start else { continue }
+            let cleaned = stripTags(
+                fields[9]
+                    .replacingOccurrences(of: "\\N", with: "\n")
+                    .replacingOccurrences(of: "\\n", with: "\n")
+                    .replacingOccurrences(of: "\\h", with: " ")
+            )
+            guard !cleaned.isEmpty else { continue }
+            cues.append(SimpleSubtitleCue(startSec: start, endSec: end, text: cleaned))
+        }
+        return cues.sorted { $0.startSec < $1.startSec }
+    }
+
+    private static func splitAssFields(_ text: String, maxFields: Int) -> [String] {
+        var result: [String] = []
+        var start = text.startIndex
+        while result.count < maxFields - 1, let comma = text[start...].firstIndex(of: ",") {
+            result.append(String(text[start..<comma]).trimmingCharacters(in: .whitespaces))
+            start = text.index(after: comma)
+        }
+        result.append(String(text[start...]))
+        return result
+    }
+
     static func activeText(in cues: [SimpleSubtitleCue], at seconds: Double) -> String {
         guard !cues.isEmpty else { return "" }
         var lo = 0
@@ -56,7 +116,7 @@ enum SimpleSubtitleParser {
         }
         guard idx >= 0 else { return "" }
         var matched: [String] = []
-        let lower = max(0, idx - 3)
+        let lower = max(0, idx - 4)
         for i in lower...idx {
             let cue = cues[i]
             if seconds >= cue.startSec && seconds <= cue.endSec {
