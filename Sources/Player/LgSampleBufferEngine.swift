@@ -144,11 +144,11 @@ final class LgSampleBufferEngine: @unchecked Sendable {
         callbacks: Callbacks
     ) {
         self.displayLayer = displayLayer
-        // 根据设备物理内存动态设定安全上限，既让用户“最大缓存”真正生效，又避免触发 iOS Jetsam 强杀
+        // 根据设备物理内存动态设定安全上限，兼顾大缓存与低内存压缩功耗，避免轻微发热
         let physGB = Double(ProcessInfo.processInfo.physicalMemory) / (1024.0 * 1024.0 * 1024.0)
-        let safeCapMB: Int = physGB >= 5.5 ? 384 : (physGB >= 3.5 ? 256 : 160)
+        let safeCapMB: Int = physGB >= 5.5 ? 192 : (physGB >= 3.5 ? 128 : 96)
         self.maxBufferBytes = max(16 * 1024 * 1024, min(maxBufferBytes, safeCapMB * 1024 * 1024))
-        self.maxBufferAheadSec = max(30.0, min(maxBufferAheadSec, 600.0))
+        self.maxBufferAheadSec = max(30.0, min(maxBufferAheadSec, 300.0))
         self.callbacks = callbacks
         self.audioFormatDesc = Self.makeFloat32Stereo48kFormatDesc()
         audioRenderer.audioTimePitchAlgorithm = .timeDomain
@@ -414,23 +414,41 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                 }
 
                 currentPlaybackPosSec = hit.pts
-                let lowBytes = Int(Double(maxBufferBytes) * 0.70)
-                let lowAhead = maxBufferAheadSec * 0.70
+                let bufEndSnapshot = max(hit.pts, lastQueuedVideoPtsSec)
+                let lowBytes = Int(Double(maxBufferBytes) * 0.50)
+                let lowAhead = maxBufferAheadSec * 0.50
                 if bufferFullPaused && queuedBytes <= lowBytes && (lastQueuedVideoPtsSec - currentPlaybackPosSec) <= lowAhead {
                     bufferFullPaused = false
                     wakeDemuxerLocked()
                 }
-                let activeRate: Float = isPaused ? 0.0 : playbackRate
+                let myGen = seekGeneration
                 let targetCMTime = CMTime(seconds: max(0, hit.pts), preferredTimescale: 90_000)
                 stateLock.unlock()
 
-                feedQueue.async { [weak self] in
+                callbacks.onProgress?(hit.pts, bufEndSnapshot)
+
+                // 严格按 Apple AVSampleBufferRenderSynchronizer 顺序：
+                // 1) 主线程先停表并将时钟精准定格到 targetCMTime
+                // 2) feedQueue 清空旧帧并立刻喂入新关键帧与音频帧
+                // 3) 主线程恢复播放速率（若未暂停）
+                DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
-                    self.displayLayer?.flush()
-                    self.audioRenderer.flush()
-                    self.drainQueuesToRenderers()
-                    DispatchQueue.main.async { [weak self] in
-                        self?.synchronizer.setRate(activeRate, time: targetCMTime)
+                    self.synchronizer.setRate(0.0, time: targetCMTime)
+                    self.feedQueue.async { [weak self] in
+                        guard let self else { return }
+                        self.displayLayer?.flush()
+                        self.audioRenderer.flush()
+                        self.drainQueuesToRenderers()
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self else { return }
+                            self.stateLock.lock()
+                            let stillValid = !self.isStopped && self.startedClock && self.seekGeneration == myGen
+                            let desiredRate: Float = self.isPaused ? 0.0 : self.playbackRate
+                            self.stateLock.unlock()
+                            if stillValid {
+                                self.synchronizer.rate = desiredRate
+                            }
+                        }
                     }
                 }
                 return
@@ -454,13 +472,15 @@ final class LgSampleBufferEngine: @unchecked Sendable {
 
         callbacks.onSeekReset?()
 
-        // 在 feedQueue 串行 flush，避免与 drainQueuesToRenderers 并发操作渲染器导致卡死
-        feedQueue.async { [weak self] in
+        // 先在主线程停表，再在 feedQueue 串行 flush，避免与 drainQueuesToRenderers 并发冲突
+        let seekCMTime = CMTime(seconds: clamped, preferredTimescale: 90_000)
+        DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.displayLayer?.flush()
-            self.audioRenderer.flush()
-            DispatchQueue.main.async { [weak self] in
-                self?.synchronizer.setRate(0.0, time: CMTime(seconds: clamped, preferredTimescale: 90_000))
+            self.synchronizer.setRate(0.0, time: seekCMTime)
+            self.feedQueue.async { [weak self] in
+                guard let self else { return }
+                self.displayLayer?.flush()
+                self.audioRenderer.flush()
             }
         }
     }
@@ -596,8 +616,8 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                 break
             }
             queuedBytes = max(0, queuedBytes - item.bytes)
-            let lowBytes = Int(Double(maxBufferBytes) * 0.70)
-            let lowAhead = maxBufferAheadSec * 0.70
+            let lowBytes = Int(Double(maxBufferBytes) * 0.50)
+            let lowAhead = maxBufferAheadSec * 0.50
             if bufferFullPaused && queuedBytes <= lowBytes && (lastQueuedVideoPtsSec - currentPlaybackPosSec) <= lowAhead {
                 bufferFullPaused = false
                 wakeDemuxerLocked()
@@ -625,8 +645,8 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                 break
             }
             queuedBytes = max(0, queuedBytes - item.bytes)
-            let lowBytes = Int(Double(maxBufferBytes) * 0.70)
-            let lowAhead = maxBufferAheadSec * 0.70
+            let lowBytes = Int(Double(maxBufferBytes) * 0.50)
+            let lowAhead = maxBufferAheadSec * 0.50
             if bufferFullPaused && queuedBytes <= lowBytes && (lastQueuedVideoPtsSec - currentPlaybackPosSec) <= lowAhead {
                 bufferFullPaused = false
                 wakeDemuxerLocked()
@@ -758,6 +778,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
         }
 
         var outPkt = LgFFOutputPacket()
+        var bgPaceCounter: Int = 0
         while true {
             stateLock.lock()
             let stopped = isStopped
@@ -791,13 +812,17 @@ final class LgSampleBufferEngine: @unchecked Sendable {
             }
 
             var shouldSleep = false
+            var isGentleBackgroundFill = false
             stateLock.lock()
             let curMaxBytes = maxBufferBytes
-            let lowBytes = Int(Double(curMaxBytes) * 0.70)
-            let lowAhead = maxBufferAheadSec * 0.70
+            let lowBytes = Int(Double(curMaxBytes) * 0.50)
+            let lowAhead = maxBufferAheadSec * 0.50
             let readGen = seekGeneration
             if !isStopped && seekRequestedSec == nil && audioTrackSwitchStreamIdx == nil && !subtitleTrackSwitchRequested {
                 let liveAhead = lastQueuedVideoPtsSec - currentPlaybackPosSec
+                if liveAhead >= 15.0 {
+                    isGentleBackgroundFill = true
+                }
                 if bufferFullPaused {
                     if queuedBytes > lowBytes || liveAhead > lowAhead {
                         demuxSleeping = true
@@ -835,7 +860,6 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                        convertAnnexB: convertAnnexB
                    ) {
                     var shouldStartClock = false
-                    var rateToStart: Float = 1.0
                     var startPtsSec: Double = outPkt.pts_sec
                     let pktBytes = Int(outPkt.size)
                     stateLock.lock()
@@ -858,7 +882,6 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                         startedClock = true
                         hasCompletedInitialStart = true
                         shouldStartClock = true
-                        rateToStart = isPaused ? 0.0 : playbackRate
                         // 取初始队列里最小的 PTS 启动时钟，避免 B 帧重排导致起播前几帧因迟到被丢弃
                         var minVideoPts: Double? = nil
                         for idx in videoQueueHead..<videoBufferQueue.count {
@@ -873,16 +896,39 @@ final class LgSampleBufferEngine: @unchecked Sendable {
 
                     if shouldStartClock {
                         let startCMTime = CMTime(seconds: max(0, startPtsSec), preferredTimescale: 90_000)
-                        // 先将预缓冲帧喂入硬件管线预热，再启动主时钟，起播与 Seek 零掉帧
-                        feedQueue.async { [weak self] in
-                            self?.drainQueuesToRenderers()
-                            DispatchQueue.main.async { [weak self] in
-                                self?.synchronizer.setRate(rateToStart, time: startCMTime)
+                        // 严格先设时钟到 startCMTime，再喂入预缓冲帧，最后启动主时钟，彻底避免起播/Seek 后画面定格
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self else { return }
+                            self.synchronizer.setRate(0.0, time: startCMTime)
+                            self.feedQueue.async { [weak self] in
+                                guard let self else { return }
+                                self.drainQueuesToRenderers()
+                                DispatchQueue.main.async { [weak self] in
+                                    guard let self else { return }
+                                    self.stateLock.lock()
+                                    let valid = !self.isStopped && self.startedClock && self.seekGeneration == readGen
+                                    let liveRate: Float = self.isPaused ? 0.0 : self.playbackRate
+                                    self.stateLock.unlock()
+                                    if valid {
+                                        self.synchronizer.rate = liveRate
+                                    }
+                                }
                             }
                         }
                         notifyBuffering(false)
                     } else if clockRunningNow && wasEmpty {
                         kickRenderersIfNeeded()
+                    }
+                    // 当已缓冲超过 15 秒进入后台大缓存填充期时，每 8 帧轻微让出 8ms，
+                    // 平缓匀速拉满大缓存，避免长时间顶满 Wi-Fi 射频与 CPU 导致机身轻微发热
+                    if isGentleBackgroundFill {
+                        bgPaceCounter += 1
+                        if bgPaceCounter >= 8 {
+                            bgPaceCounter = 0
+                            Thread.sleep(forTimeInterval: 0.008)
+                        }
+                    } else {
+                        bgPaceCounter = 0
                     }
                 }
             } else if ret == 2 {
