@@ -1361,8 +1361,7 @@ private struct PlayerSeekBar: View {
             let w = max(geo.size.width, 1)
             let thumbX = w * fraction
             let bufW = w * bufferedFraction
-            let trackH: CGFloat = isDragging ? 8 : 5
-            let knobSize: CGFloat = isDragging ? 16 : 12
+            let trackH: CGFloat = isDragging ? 9 : 6
             ZStack(alignment: .leading) {
                 // 未缓冲底轨 白 16%
                 Capsule(style: .continuous)
@@ -1382,13 +1381,6 @@ private struct PlayerSeekBar: View {
                         .fill(Color.white.opacity(0.96))
                         .frame(width: min(w, thumbX), height: trackH)
                 }
-
-                // 跟手拖动手柄圆点（指哪打哪，不随动画偏移）
-                Circle()
-                    .fill(Color.white)
-                    .shadow(color: .black.opacity(0.45), radius: 2, x: 0, y: 1)
-                    .frame(width: knobSize, height: knobSize)
-                    .offset(x: min(max(0, thumbX - knobSize / 2), max(0, w - knobSize)))
             }
             .frame(width: w, height: 44, alignment: .leading)
             .contentShape(Rectangle())

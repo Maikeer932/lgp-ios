@@ -1342,19 +1342,12 @@ final class MpvPlayerController: ObservableObject {
                     }
                     self.latestRawPositionSeconds = pos
                     var effectiveBufEnd = bufEnd
-                    if self.durationSeconds > 1.0 {
-                        let frac = pos / self.durationSeconds
-                        LocalStreamProxy.shared.updateDiskCachePlaybackProgress(
-                            itemId: self.itemId,
-                            fraction: frac,
-                            durationSec: self.durationSeconds
-                        )
-                        if let diskFrac = LocalStreamProxy.shared.diskCacheBufferFraction(
-                            itemId: self.itemId,
-                            approxFraction: frac
-                        ) {
-                            effectiveBufEnd = max(effectiveBufEnd, diskFrac * self.durationSeconds)
-                        }
+                    if self.durationSeconds > 1.0,
+                       let diskFrac = LocalStreamProxy.shared.diskCacheBufferFraction(
+                           itemId: self.itemId,
+                           approxFraction: pos / self.durationSeconds
+                       ) {
+                        effectiveBufEnd = max(effectiveBufEnd, diskFrac * self.durationSeconds)
                     }
                     self.sbLatestBufferedEndSec = effectiveBufEnd
                     // 字幕保持 0.25s 精度查表（仅文案真正变更时才改 @Published nativeSubtitleText）
