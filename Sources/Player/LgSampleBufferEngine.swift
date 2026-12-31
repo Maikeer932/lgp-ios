@@ -300,9 +300,14 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     }
 
     func start(url: String, startSec: Double, authHeader: String?) {
+        let clampedStart = max(0, startSec)
+        stateLock.lock()
+        currentPlaybackPosSec = clampedStart
+        lastQueuedVideoPtsSec = clampedStart
+        stateLock.unlock()
         startProgressTimer()
         demuxQueue.async { [weak self] in
-            self?.runDemuxLoop(url: url, initialStartSec: startSec, authHeader: authHeader)
+            self?.runDemuxLoop(url: url, initialStartSec: clampedStart, authHeader: authHeader)
         }
     }
 
@@ -819,7 +824,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
             let lowBytes = Int(Double(curMaxBytes) * 0.50)
             let lowAhead = maxBufferAheadSec * 0.50
             let readGen = seekGeneration
-            if !isStopped && seekRequestedSec == nil && audioTrackSwitchStreamIdx == nil && !subtitleTrackSwitchRequested {
+            if !isStopped && startedClock && seekRequestedSec == nil && audioTrackSwitchStreamIdx == nil && !subtitleTrackSwitchRequested {
                 let liveAhead = lastQueuedVideoPtsSec - currentPlaybackPosSec
                 if bufferFullPaused {
                     if queuedBytes > lowBytes || liveAhead > lowAhead {
