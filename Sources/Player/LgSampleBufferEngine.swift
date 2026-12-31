@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreMedia
 import Foundation
+import UIKit
 
 /// 判定片源是否适合走 Apple 原生底层硬件直出内核（FFmpeg 拆包 + AVSampleBufferDisplayLayer 零拷贝硬解直出）。
 /// 通吃 MP4 / MKV / MOV / TS 的 H.264 / HEVC（含 4K60 2x/3x、全音轨 AAC/AC3/EAC3/DTS/TrueHD/FLAC）。
@@ -66,6 +67,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
         var onEmbeddedSubtitleCue: (@Sendable (_ cue: SimpleSubtitleCue) -> Void)?
         var onSeekReset: (@Sendable () -> Void)?
         var onBufferingChanged: (@Sendable (_ isBuffering: Bool) -> Void)?
+        var onAutoPaused: (@Sendable () -> Void)?
         var onEnded: (@Sendable () -> Void)?
         var onFailure: (@Sendable (_ reason: String) -> Void)?
     }
@@ -104,6 +106,8 @@ final class LgSampleBufferEngine: @unchecked Sendable {
 
     private var progressTimer: DispatchSourceTimer?
     private let audioFormatDesc: CMAudioFormatDescription?
+    private var notificationObservers: [NSObjectProtocol] = []
+    private var wasPlayingBeforeInterruption = false
 
     init(displayLayer: AVSampleBufferDisplayLayer, maxBufferBytes: Int = 48 * 1024 * 1024, callbacks: Callbacks) {
         self.displayLayer = displayLayer
@@ -114,6 +118,94 @@ final class LgSampleBufferEngine: @unchecked Sendable {
         synchronizer.addRenderer(displayLayer)
         synchronizer.addRenderer(audioRenderer)
         synchronizer.setRate(0.0, time: .zero)
+        installSystemObservers()
+    }
+
+    private func installSystemObservers() {
+        let nc = NotificationCenter.default
+
+        // 1. 回前台检测硬件解码会话是否被系统回收，若需 flush 则在当前位置做一次极速关键帧对齐，防止黑屏
+        notificationObservers.append(
+            nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.recoverDisplayLayerIfNeeded(forceSeekCheck: true)
+            }
+        )
+
+        if let layer = displayLayer {
+            notificationObservers.append(
+                nc.addObserver(
+                    forName: .AVSampleBufferDisplayLayerRequiresFlushToResumeDecodingDidChange,
+                    object: layer,
+                    queue: .main
+                ) { [weak self] _ in
+                    self?.recoverDisplayLayerIfNeeded(forceSeekCheck: false)
+                }
+            )
+        }
+
+        // 2. 来电 / 语音等音频中断：暂停并在中断结束后重新激活音频会话 + flush 音频队列恢复有声
+        notificationObservers.append(
+            nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+                guard let self,
+                      let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+                self.stateLock.lock()
+                let stopped = self.isStopped
+                let currentlyPaused = self.isPaused
+                let desiredRate = self.playbackRate
+                self.stateLock.unlock()
+                if stopped { return }
+
+                switch type {
+                case .began:
+                    self.wasPlayingBeforeInterruption = !currentlyPaused
+                    self.synchronizer.rate = 0.0
+                case .ended:
+                    let optsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                    let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optsRaw).contains(.shouldResume)
+                    try? AVAudioSession.sharedInstance().setActive(true)
+                    self.audioRenderer.flush()
+                    if self.wasPlayingBeforeInterruption && shouldResume {
+                        self.wasPlayingBeforeInterruption = false
+                        self.synchronizer.rate = desiredRate
+                    }
+                @unknown default:
+                    break
+                }
+            }
+        )
+
+        // 3. 拔掉有线/蓝牙耳机自动暂停并同步 UI
+        notificationObservers.append(
+            nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+                guard let self,
+                      let rawReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                      let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason),
+                      reason == .oldDeviceUnavailable else { return }
+                self.stateLock.lock()
+                let shouldPause = !self.isStopped && !self.isPaused
+                self.stateLock.unlock()
+                if shouldPause {
+                    self.setPaused(true)
+                    self.callbacks.onAutoPaused?()
+                }
+            }
+        )
+    }
+
+    private func recoverDisplayLayerIfNeeded(forceSeekCheck: Bool) {
+        stateLock.lock()
+        let stopped = isStopped
+        let hasClock = startedClock
+        let curPos = currentPlaybackPosSec
+        stateLock.unlock()
+        guard !stopped, hasClock, let layer = displayLayer else { return }
+
+        let needsRecover = (layer.status == .failed) || layer.requiresFlushToResumeDecoding
+        if needsRecover || (forceSeekCheck && layer.error != nil) {
+            layer.flush()
+            seek(toSeconds: max(0, curPos))
+        }
     }
 
     func start(url: String, startSec: Double, authHeader: String?) {
@@ -214,6 +306,10 @@ final class LgSampleBufferEngine: @unchecked Sendable {
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            for obs in self.notificationObservers {
+                NotificationCenter.default.removeObserver(obs)
+            }
+            self.notificationObservers.removeAll()
             self.synchronizer.rate = 0.0
             self.displayLayer?.stopRequestingMediaData()
             self.audioRenderer.stopRequestingMediaData()

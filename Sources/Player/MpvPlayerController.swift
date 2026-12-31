@@ -1305,6 +1305,14 @@ final class MpvPlayerController: ObservableObject {
                     self.isBuffering = buffering
                 }
             },
+            onAutoPaused: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isUsingSampleBufferEngine, !self.isShuttingDown else { return }
+                    self.isPaused = true
+                    self.updateIdleTimer()
+                    self.reportProgressIfAllowed(isEvent: true)
+                }
+            },
             onEnded: { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.isUsingSampleBufferEngine, !self.isShuttingDown else { return }
