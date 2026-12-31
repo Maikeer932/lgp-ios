@@ -143,7 +143,7 @@ struct PlayerCoreScreen: View {
             PlayerGestureOverlay(
                 isLocked: isScreenLocked,
                 isOverlayVisible: showOverlay,
-                currentPositionProvider: { controller.positionSeconds },
+                currentPositionProvider: { controller.livePositionSeconds },
                 durationProvider: { controller.durationSeconds },
                 longPressInitialSpeed: sessionStore.longPressSpeed,
                 baseSpeed: fixedBaseSpeed,
@@ -168,7 +168,7 @@ struct PlayerCoreScreen: View {
                         return
                     }
                     let step = sessionStore.doubleTapSeekSeconds
-                    let target = max(0, controller.positionSeconds - Double(step))
+                    let target = max(0, controller.livePositionSeconds - Double(step))
                     controller.seek(toSeconds: target)
                     emitHostState(reason: "seek", explicitPos: target)
                     showDoubleTapToast("« 后退 \(step) 秒")
@@ -180,8 +180,8 @@ struct PlayerCoreScreen: View {
                     }
                     let step = sessionStore.doubleTapSeekSeconds
                     let target = controller.durationSeconds > 0
-                        ? min(controller.durationSeconds, controller.positionSeconds + Double(step))
-                        : controller.positionSeconds + Double(step)
+                        ? min(controller.durationSeconds, controller.livePositionSeconds + Double(step))
+                        : controller.livePositionSeconds + Double(step)
                     controller.seek(toSeconds: target)
                     emitHostState(reason: "seek", explicitPos: target)
                     showDoubleTapToast("前进 \(step) 秒 »")

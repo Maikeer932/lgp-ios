@@ -104,15 +104,28 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     private var subtitleTrackSwitchStreamIdx: Int32? = nil
     private var subtitleTrackSwitchRequested = false
     private var startedClock = false
+    private var hasCompletedInitialStart = false
+    private var seekGeneration: UInt64 = 0
     private var firstFrameNotified = false
     private var lastQueuedVideoPtsSec: Double = 0
     private var currentPlaybackPosSec: Double = 0
     private var isBufferingState = true
 
     // O(1) head-cursor bounded sample queues guarded by stateLock (zero O(N) memmove, immediate ARC release)
-    private var videoBufferQueue: [(sb: CMSampleBuffer, bytes: Int)?] = []
+    private struct QueuedVideoItem {
+        let sb: CMSampleBuffer
+        let bytes: Int
+        let ptsSec: Double
+        let isKeyFrame: Bool
+    }
+    private struct QueuedAudioItem {
+        let sb: CMSampleBuffer
+        let bytes: Int
+        let ptsSec: Double
+    }
+    private var videoBufferQueue: [QueuedVideoItem?] = []
     private var videoQueueHead: Int = 0
-    private var audioBufferQueue: [(sb: CMSampleBuffer, bytes: Int)?] = []
+    private var audioBufferQueue: [QueuedAudioItem?] = []
     private var audioQueueHead: Int = 0
     private var queuedBytes: Int = 0
     private var maxBufferBytes: Int
@@ -150,7 +163,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     private var videoQueueCountLocked: Int { videoBufferQueue.count - videoQueueHead }
     private var audioQueueCountLocked: Int { audioBufferQueue.count - audioQueueHead }
 
-    private func popVideoLocked() -> (sb: CMSampleBuffer, bytes: Int)? {
+    private func popVideoLocked() -> QueuedVideoItem? {
         guard videoQueueHead < videoBufferQueue.count else { return nil }
         let item = videoBufferQueue[videoQueueHead]
         videoBufferQueue[videoQueueHead] = nil
@@ -165,7 +178,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
         return item
     }
 
-    private func popAudioLocked() -> (sb: CMSampleBuffer, bytes: Int)? {
+    private func popAudioLocked() -> QueuedAudioItem? {
         guard audioQueueHead < audioBufferQueue.count else { return nil }
         let item = audioBufferQueue[audioQueueHead]
         audioBufferQueue[audioQueueHead] = nil
@@ -326,6 +339,107 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     func seek(toSeconds targetSec: Double) {
         let clamped = max(0, targetSec)
         stateLock.lock()
+
+        // 优先尝试热缓冲内瞬时 Seek（如双击快进 10s/20s 命中已缓存队列）：
+        // 零网络重连、100% 保留后续缓存、50ms 内直出关键帧！
+        if startedClock && videoQueueHead < videoBufferQueue.count && clamped <= lastQueuedVideoPtsSec - 0.3 {
+            let curPos = currentPlaybackPosSec
+            var bestKeyIdx: Int? = nil
+            var bestKeyPts: Double = clamped
+            var firstKeyAfterIdx: Int? = nil
+            var firstKeyAfterPts: Double = clamped
+
+            for i in videoQueueHead..<videoBufferQueue.count {
+                guard let entry = videoBufferQueue[i] else { continue }
+                if entry.isKeyFrame {
+                    if entry.ptsSec <= clamped + 0.5 {
+                        bestKeyIdx = i
+                        bestKeyPts = entry.ptsSec
+                    } else if firstKeyAfterIdx == nil && entry.ptsSec <= clamped + 4.5 {
+                        firstKeyAfterIdx = i
+                        firstKeyAfterPts = entry.ptsSec
+                        break
+                    } else {
+                        break
+                    }
+                }
+            }
+
+            // 若目标在当前播放点之后，避免因大 GOP 选到当前位置之前的旧关键帧而原地不动
+            let chosen: (idx: Int, pts: Double)? = {
+                if let bIdx = bestKeyIdx {
+                    if clamped > curPos + 1.0 && bestKeyPts <= curPos + 0.5, let aIdx = firstKeyAfterIdx {
+                        return (aIdx, firstKeyAfterPts)
+                    }
+                    return (bIdx, bestKeyPts)
+                }
+                if let aIdx = firstKeyAfterIdx {
+                    return (aIdx, firstKeyAfterPts)
+                }
+                return nil
+            }()
+
+            if let hit = chosen {
+                // 仅弹出目标关键帧之前的旧包，后续几十/上百 MB 缓存完整保留
+                while videoQueueHead < hit.idx {
+                    if let old = videoBufferQueue[videoQueueHead] {
+                        queuedBytes = max(0, queuedBytes - old.bytes)
+                        videoBufferQueue[videoQueueHead] = nil
+                    }
+                    videoQueueHead += 1
+                }
+                if videoQueueHead >= 256 && videoQueueHead * 2 >= videoBufferQueue.count {
+                    videoBufferQueue.removeFirst(videoQueueHead)
+                    videoQueueHead = 0
+                }
+                while audioQueueHead < audioBufferQueue.count {
+                    guard let aItem = audioBufferQueue[audioQueueHead] else {
+                        audioQueueHead += 1
+                        continue
+                    }
+                    if aItem.ptsSec < hit.pts - 0.04 {
+                        queuedBytes = max(0, queuedBytes - aItem.bytes)
+                        audioBufferQueue[audioQueueHead] = nil
+                        audioQueueHead += 1
+                    } else {
+                        break
+                    }
+                }
+                if audioQueueHead == audioBufferQueue.count {
+                    audioBufferQueue.removeAll(keepingCapacity: true)
+                    audioQueueHead = 0
+                } else if audioQueueHead >= 256 && audioQueueHead * 2 >= audioBufferQueue.count {
+                    audioBufferQueue.removeFirst(audioQueueHead)
+                    audioQueueHead = 0
+                }
+
+                currentPlaybackPosSec = hit.pts
+                let lowBytes = Int(Double(maxBufferBytes) * 0.70)
+                let lowAhead = maxBufferAheadSec * 0.70
+                if bufferFullPaused && queuedBytes <= lowBytes && (lastQueuedVideoPtsSec - currentPlaybackPosSec) <= lowAhead {
+                    bufferFullPaused = false
+                    wakeDemuxerLocked()
+                }
+                let activeRate: Float = isPaused ? 0.0 : playbackRate
+                let targetCMTime = CMTime(seconds: max(0, hit.pts), preferredTimescale: 90_000)
+                stateLock.unlock()
+
+                feedQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.displayLayer?.flush()
+                    self.audioRenderer.flush()
+                    self.drainQueuesToRenderers()
+                    DispatchQueue.main.async { [weak self] in
+                        self?.synchronizer.setRate(activeRate, time: targetCMTime)
+                    }
+                }
+                return
+            }
+        }
+
+        // 缓冲未命中（如大幅拖动或双击后退）：递增 seekGeneration 隔离旧帧，并立即停表防止 progressTimer 竞态
+        seekGeneration &+= 1
+        startedClock = false
         seekRequestedSec = clamped
         videoBufferQueue.removeAll(keepingCapacity: true)
         videoQueueHead = 0
@@ -333,17 +447,21 @@ final class LgSampleBufferEngine: @unchecked Sendable {
         audioQueueHead = 0
         queuedBytes = 0
         bufferFullPaused = false
+        lastQueuedVideoPtsSec = clamped
         currentPlaybackPosSec = clamped
         wakeDemuxerLocked()
         stateLock.unlock()
 
         callbacks.onSeekReset?()
 
-        DispatchQueue.main.async { [weak self] in
+        // 在 feedQueue 串行 flush，避免与 drainQueuesToRenderers 并发操作渲染器导致卡死
+        feedQueue.async { [weak self] in
             guard let self else { return }
             self.displayLayer?.flush()
             self.audioRenderer.flush()
-            self.synchronizer.setRate(0.0, time: CMTime(seconds: clamped, preferredTimescale: 90_000))
+            DispatchQueue.main.async { [weak self] in
+                self?.synchronizer.setRate(0.0, time: CMTime(seconds: clamped, preferredTimescale: 90_000))
+            }
         }
     }
 
@@ -661,13 +779,15 @@ final class LgSampleBufferEngine: @unchecked Sendable {
             }
 
             if let targetSec = pendingSeek {
+                notifyBuffering(true)
                 _ = lg_ff_seek(handle, targetSec)
                 stateLock.lock()
-                startedClock = false
-                lastQueuedVideoPtsSec = targetSec
-                currentPlaybackPosSec = targetSec
+                if seekRequestedSec == nil {
+                    startedClock = false
+                    lastQueuedVideoPtsSec = targetSec
+                    currentPlaybackPosSec = targetSec
+                }
                 stateLock.unlock()
-                notifyBuffering(true)
             }
 
             var shouldSleep = false
@@ -675,6 +795,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
             let curMaxBytes = maxBufferBytes
             let lowBytes = Int(Double(curMaxBytes) * 0.70)
             let lowAhead = maxBufferAheadSec * 0.70
+            let readGen = seekGeneration
             if !isStopped && seekRequestedSec == nil && audioTrackSwitchStreamIdx == nil && !subtitleTrackSwitchRequested {
                 let liveAhead = lastQueuedVideoPtsSec - currentPlaybackPosSec
                 if bufferFullPaused {
@@ -701,6 +822,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
 
             let ret = lg_ff_read_next(handle, &outPkt)
             if ret == 1 {
+                let isKey = (outPkt.is_keyframe != 0)
                 if let ptr = outPkt.data, outPkt.size > 0,
                    let sb = Self.createVideoSampleBuffer(
                        data: ptr,
@@ -709,7 +831,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                        ptsSec: outPkt.pts_sec,
                        dtsSec: outPkt.dts_sec,
                        durationSec: outPkt.duration_sec,
-                       isKeyFrame: outPkt.is_keyframe != 0,
+                       isKeyFrame: isKey,
                        convertAnnexB: convertAnnexB
                    ) {
                     var shouldStartClock = false
@@ -717,26 +839,31 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                     var startPtsSec: Double = outPkt.pts_sec
                     let pktBytes = Int(outPkt.size)
                     stateLock.lock()
+                    // 若读取期间发生了新的 Seek，直接丢弃旧位置包，防止污染新队列
+                    if readGen != seekGeneration || isStopped {
+                        stateLock.unlock()
+                        continue
+                    }
                     let wasEmpty = (videoQueueCountLocked == 0)
-                    videoBufferQueue.append((sb, pktBytes))
+                    videoBufferQueue.append(QueuedVideoItem(sb: sb, bytes: pktBytes, ptsSec: outPkt.pts_sec, isKeyFrame: isKey))
                     queuedBytes += pktBytes
                     if outPkt.pts_sec > lastQueuedVideoPtsSec {
                         lastQueuedVideoPtsSec = outPkt.pts_sec
                     }
                     let hasAudioTrack = info.audio_track_count > 0
-                    let audioReady = !hasAudioTrack || audioQueueCountLocked >= 2 || videoQueueCountLocked >= 18
-                    if !startedClock && videoQueueCountLocked >= 10 && audioReady {
+                    let needVideoFrames = hasCompletedInitialStart ? 4 : 10
+                    let needAudioFrames = hasCompletedInitialStart ? 1 : 2
+                    let audioReady = !hasAudioTrack || audioQueueCountLocked >= needAudioFrames || videoQueueCountLocked >= (needVideoFrames + 8)
+                    if !startedClock && videoQueueCountLocked >= needVideoFrames && audioReady {
                         startedClock = true
+                        hasCompletedInitialStart = true
                         shouldStartClock = true
                         rateToStart = isPaused ? 0.0 : playbackRate
                         // 取初始队列里最小的 PTS 启动时钟，避免 B 帧重排导致起播前几帧因迟到被丢弃
                         var minVideoPts: Double? = nil
                         for idx in videoQueueHead..<videoBufferQueue.count {
-                            if let entry = videoBufferQueue[idx] {
-                                let pts = CMSampleBufferGetPresentationTimeStamp(entry.sb).seconds
-                                if pts.isFinite && pts >= 0 {
-                                    minVideoPts = minVideoPts.map { min($0, pts) } ?? pts
-                                }
+                            if let entry = videoBufferQueue[idx], entry.ptsSec.isFinite && entry.ptsSec >= 0 {
+                                minVideoPts = minVideoPts.map { min($0, entry.ptsSec) } ?? entry.ptsSec
                             }
                         }
                         startPtsSec = minVideoPts ?? max(0, outPkt.pts_sec)
@@ -746,7 +873,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
 
                     if shouldStartClock {
                         let startCMTime = CMTime(seconds: max(0, startPtsSec), preferredTimescale: 90_000)
-                        // 先将预缓冲的前 10 帧喂入硬件管线预热，再启动主时钟，起播零掉帧
+                        // 先将预缓冲帧喂入硬件管线预热，再启动主时钟，起播与 Seek 零掉帧
                         feedQueue.async { [weak self] in
                             self?.drainQueuesToRenderers()
                             DispatchQueue.main.async { [weak self] in
@@ -769,8 +896,12 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                    ) {
                     let pktBytes = Int(outPkt.size)
                     stateLock.lock()
+                    if readGen != seekGeneration || isStopped {
+                        stateLock.unlock()
+                        continue
+                    }
                     let wasAudioEmpty = (audioQueueCountLocked == 0)
-                    audioBufferQueue.append((sb, pktBytes))
+                    audioBufferQueue.append(QueuedAudioItem(sb: sb, bytes: pktBytes, ptsSec: outPkt.pts_sec))
                     queuedBytes += pktBytes
                     let clockRunningNow = startedClock
                     stateLock.unlock()

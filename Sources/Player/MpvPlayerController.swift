@@ -351,6 +351,10 @@ final class MpvPlayerController: ObservableObject {
         diagScaleText = String(format: "%.2f/%.2f", scale, nativeScale)
     }
 
+    var livePositionSeconds: Double {
+        latestRawPositionSeconds > 0 ? latestRawPositionSeconds : positionSeconds
+    }
+
     func syncPlaybackPositionNow() {
         guard isUsingSampleBufferEngine else { return }
         positionSeconds = latestRawPositionSeconds
