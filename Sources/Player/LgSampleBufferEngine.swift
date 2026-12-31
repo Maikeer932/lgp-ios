@@ -103,6 +103,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     private var queuedBytes: Int = 0
     private let maxBufferBytes: Int
     private let maxBufferAheadSec: Double = 90.0
+    private var bufferFullPaused = false
 
     private var progressTimer: DispatchSourceTimer?
     private let audioFormatDesc: CMAudioFormatDescription?
@@ -563,9 +564,19 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                 notifyBuffering(true)
             }
 
-            if curBytes >= maxBufferBytes || aheadSec >= maxBufferAheadSec {
+            if bufferFullPaused {
+                let lowBytes = Int(Double(maxBufferBytes) * 0.80)
+                let lowAhead = maxBufferAheadSec * 0.80
+                if curBytes > lowBytes || aheadSec > lowAhead {
+                    kickRenderersIfNeeded()
+                    Thread.sleep(forTimeInterval: 0.05)
+                    continue
+                }
+                bufferFullPaused = false
+            } else if curBytes >= maxBufferBytes || aheadSec >= maxBufferAheadSec {
+                bufferFullPaused = true
                 kickRenderersIfNeeded()
-                Thread.sleep(forTimeInterval: 0.01)
+                Thread.sleep(forTimeInterval: 0.05)
                 continue
             }
 

@@ -103,6 +103,7 @@ final class MpvPlayerController: ObservableObject {
     private var sbNextSubId: Int = 1000
     private var sbLastProxyBytesTotal: Int64 = 0
     private var sbLastProxySampleTime: TimeInterval = 0
+    private var sbZeroSpeedTicks: Int = 0
 
     private var activeMediaSourceId: String = ""
     private var activePlaySessionId: String = ""
@@ -1169,6 +1170,7 @@ final class MpvPlayerController: ObservableObject {
         audioTracks = []
         sbLastProxyBytesTotal = LocalStreamProxy.shared.diagnosticsSnapshot(itemId: itemId).bytesTotal
         sbLastProxySampleTime = ProcessInfo.processInfo.systemUptime
+        sbZeroSpeedTicks = 0
 
         let maxCacheBytes: Int = {
             if sessionStore.isPlayerMaxCacheEnabled {
@@ -1267,13 +1269,26 @@ final class MpvPlayerController: ObservableObject {
                     self.bufferAheadSeconds = max(0, bufEnd - pos)
                     self.updateNativeSubtitleForPosition(pos)
 
-                    // 从 LocalStreamProxy 实时采样下载网速与内存占用
+                    // 从 LocalStreamProxy 以 1s 窗口 + EMA 平滑采样下载网速，消除瞬时 0/非0 反复跳动
                     let now = ProcessInfo.processInfo.systemUptime
                     let dt = now - self.sbLastProxySampleTime
-                    if dt >= 0.5 {
+                    if dt >= 1.0 {
                         let snap = LocalStreamProxy.shared.diagnosticsSnapshot(itemId: self.itemId)
                         let deltaBytes = max(0, snap.bytesTotal - self.sbLastProxyBytesTotal)
-                        self.cacheSpeedBytesPerSec = Int64(Double(deltaBytes) / dt)
+                        let instantBps = Double(deltaBytes) / dt
+                        if deltaBytes == 0 {
+                            self.sbZeroSpeedTicks += 1
+                            if self.sbZeroSpeedTicks >= 3 {
+                                self.cacheSpeedBytesPerSec = 0
+                            } else {
+                                self.cacheSpeedBytesPerSec = Int64(Double(self.cacheSpeedBytesPerSec) * 0.5)
+                            }
+                        } else {
+                            self.sbZeroSpeedTicks = 0
+                            let prev = Double(self.cacheSpeedBytesPerSec)
+                            let smoothed = prev > 0 ? (prev * 0.55 + instantBps * 0.45) : instantBps
+                            self.cacheSpeedBytesPerSec = Int64(smoothed)
+                        }
                         self.downloadedMB = Double(snap.bytesTotal) / (1024.0 * 1024.0)
                         self.sbLastProxyBytesTotal = snap.bytesTotal
                         self.sbLastProxySampleTime = now
