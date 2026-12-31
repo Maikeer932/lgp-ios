@@ -832,16 +832,9 @@ struct PlayerCoreScreen: View {
     @ViewBuilder
     private var bottomControlsBar: some View {
         let displayPos = draggingProgress ?? controller.positionSeconds
-        let rawBuffered = max(controller.bufferEndSeconds, controller.positionSeconds + max(0, controller.bufferAheadSeconds))
         let dur = max(controller.durationSeconds, 1)
-        let effectiveBuffered: Double = {
-            if let dragPos = draggingProgress {
-                if dragPos < controller.positionSeconds - 15.0 || dragPos > rawBuffered {
-                    return min(dur, max(0, dragPos))
-                }
-            }
-            return min(dur, max(rawBuffered, displayPos))
-        }()
+        // 缓冲条严格只展示真实已缓冲终点（bufferEndSeconds），绝不随拖动预览或双击快进的 positionSeconds 一起平移
+        let effectiveBuffered = min(dur, max(0, controller.bufferEndSeconds))
         LgGlassContainer(spacing: 12) {
             HStack(spacing: 12) {
                 LgLiquidGlassIconButton(

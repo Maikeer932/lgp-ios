@@ -420,6 +420,8 @@ final class MpvPlayerController: ObservableObject {
             sbSeekHoldTargetSec = clamped
             sbSeekHoldDeadline = ProcessInfo.processInfo.systemUptime + 1.2
             sbLastUiPosPublishTime = ProcessInfo.processInfo.systemUptime
+            // 同步更新剩余领先秒数，绝不让 positionSeconds + bufferAheadSeconds 把缓冲条往前虚拉
+            bufferAheadSeconds = max(0, bufferEndSeconds - clamped)
             engine.seek(toSeconds: clamped)
             updateNativeSubtitleForPosition(clamped)
             seekProgressReportTask?.cancel()
@@ -1245,9 +1247,9 @@ final class MpvPlayerController: ObservableObject {
         sbLastProxySampleTime = ProcessInfo.processInfo.systemUptime
         sbZeroSpeedTicks = 0
 
-        // 原生直出内核内存队列保持 64 MiB / 25s（稳妥覆盖 4K60 双击快进 10s 热队列瞬切，同时不发热）；
-        // 150M / 1G 大缓存由 LocalStreamDiskCache 落盘承担
-        let maxCacheBytes = 64 * 1024 * 1024
+        // 原生直出内核内存队列保持 48 MiB / 25s（与 0.5.19 冰凉配置一致）；
+        // 150M / 1G / 2G 大缓存由 LocalStreamDiskCache 落盘承担
+        let maxCacheBytes = 48 * 1024 * 1024
         let maxAheadSec: Double = 25.0
 
         layer.videoGravity = aspectMode.sbVideoGravity
@@ -1341,15 +1343,6 @@ final class MpvPlayerController: ObservableObject {
                         }
                     }
                     self.latestRawPositionSeconds = pos
-                    var effectiveBufEnd = bufEnd
-                    if self.durationSeconds > 1.0,
-                       let diskFrac = LocalStreamProxy.shared.diskCacheBufferFraction(
-                           itemId: self.itemId,
-                           approxFraction: pos / self.durationSeconds
-                       ) {
-                        effectiveBufEnd = max(effectiveBufEnd, diskFrac * self.durationSeconds)
-                    }
-                    self.sbLatestBufferedEndSec = effectiveBufEnd
                     // 字幕保持 0.25s 精度查表（仅文案真正变更时才改 @Published nativeSubtitleText）
                     self.updateNativeSubtitleForPosition(pos)
 
@@ -1358,6 +1351,15 @@ final class MpvPlayerController: ObservableObject {
                     let uiInterval: TimeInterval = (self.isControlsOverlayVisible || self.isDiagOverlayVisible) ? 0.5 : 2.0
                     if now - self.sbLastUiPosPublishTime >= uiInterval {
                         self.sbLastUiPosPublishTime = now
+                        var effectiveBufEnd = bufEnd
+                        if self.durationSeconds > 1.0,
+                           let diskFrac = LocalStreamProxy.shared.diskCacheBufferFraction(
+                               itemId: self.itemId,
+                               approxFraction: pos / self.durationSeconds
+                           ) {
+                            effectiveBufEnd = max(effectiveBufEnd, diskFrac * self.durationSeconds)
+                        }
+                        self.sbLatestBufferedEndSec = effectiveBufEnd
                         self.positionSeconds = pos
                         self.bufferEndSeconds = effectiveBufEnd
                         self.bufferAheadSeconds = max(0, effectiveBufEnd - pos)
