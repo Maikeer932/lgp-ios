@@ -78,7 +78,6 @@ static int lg_is_text_subtitle_codec(enum AVCodecID cid) {
         case AV_CODEC_ID_WEBVTT:
         case AV_CODEC_ID_MOV_TEXT:
         case AV_CODEC_ID_TEXT:
-        case AV_CODEC_ID_UTF8:
             return 1;
         default:
             return 0;
