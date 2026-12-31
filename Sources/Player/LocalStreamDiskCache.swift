@@ -3,13 +3,13 @@ import Foundation
 import Network
 
 /// 基于 POSIX `pread` / `pwrite` 的会话级磁盘稀疏缓存（`cache-on-disk`）：
-/// - 专为原生直出内核实现真正的 `Wi-Fi 1G / 移动 150M` 大缓存，同时保持 RAM 占用接近 0、不提前软解音频、不引起发热；
-/// - 区间表记录所有已落盘字节范围，支持双击快进/后退/拖动零网络重连秒读；
-/// - 会话结束或 App 重启时自动 `unlink` 清理临时文件，不残留磁盘占用。
+/// - 配合 `SingleDiskStreamProducer` 实现真正的**单流**“上游 → 磁盘缓存 → 下游”解耦泵；
+/// - 永远只有 1 条上游 TCP 连接（0 重复流量、0 并发抢速、0 双倍 TLS 发热）；
+/// - 真正支持 Wi-Fi 1G / 移动 150M 落盘，RAM 峰值 < 512KB，创建即 `unlink` 退出/强杀永不残留垃圾文件；
+/// - 区间表记录所有已落盘字节（包括文件头预热与 MKV 文件尾 Cues 索引），快进/后退/拖动零网络重连秒读。
 final class LocalStreamDiskCache: @unchecked Sendable {
     let itemId: String
     let maxBytes: Int64
-    private let fileURL: URL
 
     private let metaLock = NSLock()
     private var fd: Int32 = -1
@@ -19,13 +19,15 @@ final class LocalStreamDiskCache: @unchecked Sendable {
     /// 有序且互不重叠的已落盘半开区间 `[start, end)`
     private var intervals: [(start: Int64, end: Int64)] = []
     private var storedBytes: Int64 = 0
+    /// 等待新数据写入的下游协程列表
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var producerEnded = false
 
     static func cacheDirectoryURL() -> URL? {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
             .appendingPathComponent("lg_stream_disk_cache", isDirectory: true)
     }
 
-    /// 清理所有残留磁盘缓存文件（退出播放或启动时异步调用）。
     static func clearAllAsync() {
         guard let dir = cacheDirectoryURL() else { return }
         DispatchQueue.global(qos: .utility).async {
@@ -43,12 +45,11 @@ final class LocalStreamDiskCache: @unchecked Sendable {
             Darwin.open(cPath, O_RDWR | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR)
         }
         guard openedFd >= 0 else { return nil }
-        // 立刻 unlink：文件描述符打开期间可正常 pread/pwrite，进程崩溃或关闭 fd 后操作系统自动回收磁盘空间，永不残留垃圾文件
+        // 立刻 unlink：fd 打开期间可正常 pread/pwrite，关闭或崩溃后由内核自动回收磁盘空间
         url.path.withCString { _ = Darwin.unlink($0) }
 
         self.itemId = itemId
         self.maxBytes = maxBytes
-        self.fileURL = url
         self.fd = openedFd
         self.totalLength = (knownTotalLength ?? 0) > 0 ? knownTotalLength : nil
     }
@@ -84,38 +85,67 @@ final class LocalStreamDiskCache: @unchecked Sendable {
         return isClosed || storedBytes >= maxBytes
     }
 
+    func markProducerActive() {
+        metaLock.lock()
+        producerEnded = false
+        metaLock.unlock()
+    }
+
+    func markProducerEnded() {
+        metaLock.lock()
+        producerEnded = true
+        let list = waiters
+        waiters.removeAll()
+        metaLock.unlock()
+        for w in list { w.resume() }
+    }
+
+    func isProducerEndedOrClosed() -> Bool {
+        metaLock.lock()
+        defer { metaLock.unlock() }
+        return isClosed || producerEnded
+    }
+
+    /// 真正无泄漏的信号等待：等待 `offset` 处出现新数据或生产者结束，绝不 double-resume。
+    func waitForNewData(at offset: Int64) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            metaLock.lock()
+            if isClosed || producerEnded || contiguousEndLocked(from: offset) > offset {
+                metaLock.unlock()
+                cont.resume()
+                return
+            }
+            waiters.append(cont)
+            metaLock.unlock()
+        }
+    }
+
     /// 返回包含 `offset` 的连续已缓存区间的结束偏移（半开）；若 `offset` 未缓存返回 `offset`。
     func contiguousCachedEnd(from offset: Int64) -> Int64 {
         metaLock.lock()
         defer { metaLock.unlock() }
-        for seg in intervals {
-            if offset >= seg.start && offset < seg.end {
-                return seg.end
-            }
-            if seg.start > offset {
-                break
-            }
-        }
-        return offset
+        return contiguousEndLocked(from: offset)
     }
 
-    /// 返回从 `offset` 起下一个尚未缓存的起始字节（供后台预拉器续拉）。
     func nextUncachedOffset(from offset: Int64) -> Int64 {
         contiguousCachedEnd(from: max(0, offset))
     }
 
-    /// 写入原始字节到指定文件偏移（超上限或已关闭则静默跳过）。
+    /// 写入原始字节到指定文件偏移；即使已满，文件尾 4MB 索引块仍允许写入。
     @discardableResult
-    func write(offset: Int64, data: Data) -> Bool {
+    func write(offset: Int64, data: Data, allowOverBudget: Bool = false) -> Bool {
         guard offset >= 0, !data.isEmpty else { return false }
         let len = Int64(data.count)
 
         metaLock.lock()
-        if isClosed || fd < 0 || storedBytes >= maxBytes {
+        if isClosed || fd < 0 {
             metaLock.unlock()
             return false
         }
-        // 若该区间已完全覆盖，直接跳过磁盘写
+        if !allowOverBudget && storedBytes >= maxBytes {
+            metaLock.unlock()
+            return false
+        }
         if isCoveredLocked(start: offset, end: offset + len) {
             metaLock.unlock()
             return true
@@ -143,10 +173,16 @@ final class LocalStreamDiskCache: @unchecked Sendable {
         guard written == data.count else { return false }
 
         metaLock.lock()
+        var toWake: [CheckedContinuation<Void, Never>] = []
         if !isClosed {
             mergeIntervalLocked(start: offset, end: offset + len)
+            if !waiters.isEmpty {
+                toWake = waiters
+                waiters.removeAll(keepingCapacity: true)
+            }
         }
         metaLock.unlock()
+        for w in toWake { w.resume() }
         return true
     }
 
@@ -200,12 +236,16 @@ final class LocalStreamDiskCache: @unchecked Sendable {
             return
         }
         isClosed = true
+        producerEnded = true
         let fdToClose: Int32 = (activeIOOps == 0) ? fd : -1
         if fdToClose >= 0 { fd = -1 }
+        let toWake = waiters
+        waiters.removeAll()
         intervals.removeAll()
         storedBytes = 0
         metaLock.unlock()
 
+        for w in toWake { w.resume() }
         if fdToClose >= 0 {
             Darwin.close(fdToClose)
         }
@@ -279,71 +319,105 @@ final class LocalStreamDiskCache: @unchecked Sendable {
     }
 }
 
-/// 低优先级磁盘缓存后台预拉器（仅在开启“最大缓存”时启动）：
-/// - 直接用原生 HTTP/1.1 `NWConnection` 把原始字节写入 `LocalStreamDiskCache`（不拆包、不解码、RAM < 512KB）；
-/// - 延迟 2.5 秒启动避免与首帧抢带宽，拉满用户设定的 Wi-Fi 1G / 移动 150M 上限后自动断开连接并彻底休眠。
-final class DiskCachePrefetcher: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.liuguang.diskcache.prefetch", qos: .utility)
+/// 唯一上游单流磁盘生产者（Single-Stream Disk Producer）：
+/// - 同一部影片在任意时刻**最多只存在 1 条上游 TCP 连接**，彻底杜绝双流重叠拉取与带宽互抢；
+/// - 满速将原始字节写入 `LocalStreamDiskCache`（RAM < 512KB，不拆包不解码音频），写满用户设定的 Wi-Fi 1G / 移动 150M 上限后自动断开连接并彻底休眠；
+/// - 下游播放器通过 `LocalStreamProxy` 直接从 `LocalStreamDiskCache` 流式读取，实现真 `cache-on-disk` 体验。
+final class SingleDiskStreamProducer: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.liuguang.diskcache.producer", qos: .utility)
     private let diskCache: LocalStreamDiskCache
-    private let baseURL: URL
+    private var currentBaseURL: URL
     private let headers: [String: String]
+    private let refreshCallback: (@Sendable () async -> URL?)?
     private let onBytesRead: (@Sendable (Int64) -> Void)?
+    private let onFirstByte: (@Sendable () -> Void)?
     private let isSessionActive: @Sendable () -> Bool
 
     private let lock = NSLock()
     private var cancelled = false
+    private var generation: UInt64 = 0
     private var currentConn: NWConnection?
     private var runTask: Task<Void, Never>?
-    private var activeAnchorOffset: Int64 = -1
+    private var activeRangeStart: Int64 = -1
+    private var activeCursor: Int64 = -1
+    private var didRefreshAuth = false
 
     init(
         diskCache: LocalStreamDiskCache,
         baseURL: URL,
         headers: [String: String],
+        refreshCallback: (@Sendable () async -> URL?)?,
         onBytesRead: (@Sendable (Int64) -> Void)?,
+        onFirstByte: (@Sendable () -> Void)?,
         isSessionActive: @escaping @Sendable () -> Bool
     ) {
         self.diskCache = diskCache
-        self.baseURL = baseURL
+        self.currentBaseURL = baseURL
         self.headers = headers
+        self.refreshCallback = refreshCallback
         self.onBytesRead = onBytesRead
+        self.onFirstByte = onFirstByte
         self.isSessionActive = isSessionActive
     }
 
-    func start(fromOffset: Int64, delaySec: Double = 2.5) {
-        let clampedStart = max(0, fromOffset)
+    /// 确保唯一上游流正在覆盖 `offset`（或马上会拉到 `offset`）：
+    /// - 若当前已有活跃流且正在 `offset` 附近（向前 8MB 内）推进，复用原流绝不重建；
+    /// - 若用户大幅拖动到新区间且未命中磁盘缓存，立刻取消旧流并切到新偏移续拉（保留旧磁盘数据不清空）。
+    func ensureStreaming(from offset: Int64) {
+        let nextUncached = diskCache.nextUncachedOffset(from: max(0, offset))
+        if let total = diskCache.currentTotalLength(), nextUncached >= total {
+            return
+        }
+        if diskCache.isFull() {
+            return
+        }
+
         lock.lock()
         if cancelled {
             lock.unlock()
             return
         }
-        // 已有活跃预拉且目标偏移在 4MB 内时，不打断正在进行的磁盘预拉连接
-        if runTask != nil && activeAnchorOffset >= 0 && abs(clampedStart - activeAnchorOffset) < 4 * 1024 * 1024 {
+        // 已有活跃流正在覆盖或很快覆盖该位置：直接复用，绝不开第二条连接！
+        if runTask != nil && activeCursor >= 0 && nextUncached >= activeRangeStart && nextUncached <= activeCursor + 8 * 1024 * 1024 {
             lock.unlock()
             return
         }
-        activeAnchorOffset = clampedStart
-        runTask?.cancel()
+
+        generation &+= 1
+        let myGen = generation
+        activeRangeStart = nextUncached
+        activeCursor = nextUncached
+        let oldTask = runTask
         let oldConn = currentConn
         currentConn = nil
+        diskCache.markProducerActive()
+
         let task = Task.detached(priority: .utility) { [weak self] in
-            if delaySec > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
-            }
-            guard !Task.isCancelled, let self else { return }
-            await self.prefetchLoop(initialOffset: clampedStart)
+            guard let self else { return }
+            await self.produceLoop(startOffset: nextUncached, myGen: myGen)
+            var shouldMarkEnded = false
             self.lock.lock()
-            self.runTask = nil
+            if self.generation == myGen {
+                self.runTask = nil
+                shouldMarkEnded = true
+            }
             self.lock.unlock()
+            if shouldMarkEnded {
+                self.diskCache.markProducerEnded()
+            }
         }
         runTask = task
         lock.unlock()
+
+        oldTask?.cancel()
+        oldConn?.stateUpdateHandler = nil
         oldConn?.cancel()
     }
 
     func cancel() {
         lock.lock()
         cancelled = true
+        generation &+= 1
         let task = runTask
         runTask = nil
         let conn = currentConn
@@ -352,35 +426,38 @@ final class DiskCachePrefetcher: @unchecked Sendable {
         task?.cancel()
         conn?.stateUpdateHandler = nil
         conn?.cancel()
+        diskCache.markProducerEnded()
     }
 
-    private func isCancelledOrInactive() -> Bool {
+    private func isStillValid(gen: UInt64) -> Bool {
         lock.lock()
-        let c = cancelled
+        let ok = !cancelled && generation == gen
         lock.unlock()
-        return c || Task.isCancelled || !isSessionActive() || diskCache.isFull()
+        return ok && !Task.isCancelled && isSessionActive() && !diskCache.isFull()
     }
 
-    private func setConn(_ conn: NWConnection?) {
+    private func setConn(_ conn: NWConnection?, gen: UInt64) {
         lock.lock()
+        let valid = !cancelled && generation == gen
         let old = currentConn
-        let stop = cancelled
-        currentConn = stop ? nil : conn
+        currentConn = valid ? conn : nil
         lock.unlock()
         if old !== conn {
             old?.stateUpdateHandler = nil
             old?.cancel()
         }
-        if stop {
+        if !valid {
             conn?.stateUpdateHandler = nil
             conn?.cancel()
         }
     }
 
-    private func prefetchLoop(initialOffset: Int64) async {
-        var cursor = diskCache.nextUncachedOffset(from: initialOffset)
+    private func produceLoop(startOffset: Int64, myGen: UInt64) async {
+        var cursor = diskCache.nextUncachedOffset(from: startOffset)
         var attempts = 0
-        while !isCancelledOrInactive() && attempts < 3 {
+        var notifiedFirstByte = false
+
+        while isStillValid(gen: myGen) && attempts < 4 {
             attempts += 1
             if let total = diskCache.currentTotalLength(), cursor >= total {
                 break
@@ -388,128 +465,201 @@ final class DiskCachePrefetcher: @unchecked Sendable {
             let remainingBudget = diskCache.maxBytes - diskCache.currentStoredBytes()
             if remainingBudget <= 0 { break }
 
-            let targetURL = PlaybackPrewarmer.shared.redirectCache.get(key: baseURL.absoluteString)?.finalURL ?? baseURL
-            guard let scheme = targetURL.scheme?.lowercased(),
-                  (scheme == "https" || scheme == "http"),
-                  let host = targetURL.host, !host.isEmpty else {
-                break
-            }
-            let isHttps = (scheme == "https")
-            let defaultPort = isHttps ? 443 : 80
-            let portVal = targetURL.port ?? defaultPort
-            guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: portVal)) else { break }
-
-            let tcpOptions = NWProtocolTCP.Options()
-            tcpOptions.noDelay = true
-            tcpOptions.connectionTimeout = 8
-            let params: NWParameters
-            if isHttps {
-                let tls = NWProtocolTLS.Options()
-                sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
-                sec_protocol_options_set_tls_resumption_enabled(tls.securityProtocolOptions, true)
-                params = NWParameters(tls: tls, tcp: tcpOptions)
-            } else {
-                params = NWParameters(tls: nil, tcp: tcpOptions)
-            }
-
-            let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
-            setConn(conn)
-            guard await waitReady(conn: conn, timeoutSec: 8.0) else {
-                setConn(nil)
-                try? await Task.sleep(nanoseconds: 800_000_000)
-                continue
-            }
-
-            let reqEnd: Int64 = {
-                let desiredEnd = cursor + remainingBudget - 1
-                if let total = diskCache.currentTotalLength() {
-                    return min(desiredEnd, total - 1)
-                }
-                return desiredEnd
+            let baseURL: URL = {
+                lock.lock()
+                defer { lock.unlock() }
+                return currentBaseURL
             }()
-            guard reqEnd >= cursor else {
-                setConn(nil)
-                break
-            }
+            var targetURL = PlaybackPrewarmer.shared.redirectCache.get(key: baseURL.absoluteString)?.finalURL ?? baseURL
+            var redirectCount = 0
 
-            let comps = URLComponents(url: targetURL, resolvingAgainstBaseURL: true)
-            let rawPath = (comps?.percentEncodedPath.isEmpty == false) ? comps!.percentEncodedPath : "/"
-            let reqTarget = (comps?.percentEncodedQuery?.isEmpty == false) ? "\(rawPath)?\(comps!.percentEncodedQuery!)" : rawPath
-            let hostHeader = (portVal == defaultPort) ? host : "\(host):\(portVal)"
-            var req = "GET \(reqTarget) HTTP/1.1\r\n"
-            req += "Host: \(hostHeader)\r\n"
-            req += "User-Agent: LiuguangPlayer/1.0\r\n"
-            req += "Accept: */*\r\n"
-            req += "Accept-Encoding: identity\r\n"
-            req += "Range: bytes=\(cursor)-\(reqEnd)\r\n"
-            let sameHost = (baseURL.host?.lowercased() == host.lowercased())
-            for (k, v) in headers {
-                let lk = k.lowercased()
-                if lk == "host" || lk == "range" || lk == "accept-encoding" || lk == "connection" || lk == "user-agent" { continue }
-                if !sameHost && (lk == "x-emby-authorization" || lk == "authorization") { continue }
-                req += "\(k): \(v)\r\n"
-            }
-            req += "Connection: close\r\n\r\n"
+            redirectLoop: while redirectCount <= 5 && isStillValid(gen: myGen) {
+                guard let scheme = targetURL.scheme?.lowercased(),
+                      (scheme == "https" || scheme == "http"),
+                      let host = targetURL.host, !host.isEmpty else {
+                    break redirectLoop
+                }
+                let isHttps = (scheme == "https")
+                let defaultPort = isHttps ? 443 : 80
+                let portVal = targetURL.port ?? defaultPort
+                guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: portVal)) else { break redirectLoop }
 
-            guard await sendAll(Data(req.utf8), on: conn) else {
-                setConn(nil)
-                continue
-            }
-            guard let (status, hdrs, leftover) = await readHeaders(on: conn) else {
-                setConn(nil)
-                continue
-            }
-            guard status == 206 || (status == 200 && cursor == 0) else {
-                setConn(nil)
-                break
-            }
-            if let cr = hdrs["content-range"], let slash = cr.lastIndex(of: "/"),
-               let total = Int64(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)), total > 0 {
-                diskCache.updateTotalLength(total)
-            }
+                let tcpOptions = NWProtocolTCP.Options()
+                tcpOptions.noDelay = true
+                tcpOptions.enableKeepalive = true
+                tcpOptions.connectionTimeout = 8
+                let params: NWParameters
+                if isHttps {
+                    let tls = NWProtocolTLS.Options()
+                    sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
+                    sec_protocol_options_set_tls_resumption_enabled(tls.securityProtocolOptions, true)
+                    sec_protocol_options_set_tls_tickets_enabled(tls.securityProtocolOptions, true)
+                    params = NWParameters(tls: tls, tcp: tcpOptions)
+                } else {
+                    params = NWParameters(tls: nil, tcp: tcpOptions)
+                }
 
-            var writeOffset = cursor
-            var batchReported: Int64 = 0
-            if !leftover.isEmpty {
-                let want = Int(min(Int64(leftover.count), reqEnd - writeOffset + 1))
-                if want > 0 {
-                    let slice = want < leftover.count ? leftover.prefix(want) : leftover
-                    if diskCache.write(offset: writeOffset, data: slice) {
-                        writeOffset += Int64(slice.count)
-                        batchReported += Int64(slice.count)
+                let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+                setConn(conn, gen: myGen)
+                guard await waitReady(conn: conn, timeoutSec: 8.0) else {
+                    setConn(nil, gen: myGen)
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    break redirectLoop
+                }
+
+                let reqEnd: Int64 = {
+                    let budgetEnd = cursor + remainingBudget - 1
+                    if let total = diskCache.currentTotalLength() {
+                        return min(budgetEnd, total - 1)
                     }
+                    return budgetEnd
+                }()
+                guard reqEnd >= cursor else {
+                    setConn(nil, gen: myGen)
+                    return
                 }
-            }
 
-            while !isCancelledOrInactive() && writeOffset <= reqEnd {
-                guard let (chunk, isComplete) = await recvOnce(on: conn, maxLen: 262_144) else {
-                    break
+                let comps = URLComponents(url: targetURL, resolvingAgainstBaseURL: true)
+                let rawPath = (comps?.percentEncodedPath.isEmpty == false) ? comps!.percentEncodedPath : "/"
+                let reqTarget = (comps?.percentEncodedQuery?.isEmpty == false) ? "\(rawPath)?\(comps!.percentEncodedQuery!)" : rawPath
+                let hostHeader = (portVal == defaultPort) ? host : "\(host):\(portVal)"
+                var req = "GET \(reqTarget) HTTP/1.1\r\n"
+                req += "Host: \(hostHeader)\r\n"
+                req += "User-Agent: LiuguangPlayer/1.0\r\n"
+                req += "Accept: */*\r\n"
+                req += "Accept-Encoding: identity\r\n"
+                req += "Range: bytes=\(cursor)-\(reqEnd)\r\n"
+                let sameHost = (baseURL.host?.lowercased() == host.lowercased())
+                for (k, v) in headers {
+                    let lk = k.lowercased()
+                    if lk == "host" || lk == "range" || lk == "accept-encoding" || lk == "connection" || lk == "user-agent" { continue }
+                    if !sameHost && (lk == "x-emby-authorization" || lk == "authorization") { continue }
+                    req += "\(k): \(v)\r\n"
                 }
-                if let chunk, !chunk.isEmpty {
-                    let want = Int(min(Int64(chunk.count), reqEnd - writeOffset + 1))
+                req += "Connection: close\r\n\r\n"
+
+                guard await sendAll(Data(req.utf8), on: conn) else {
+                    setConn(nil, gen: myGen)
+                    break redirectLoop
+                }
+                guard let (status, hdrs, leftover) = await readHeaders(on: conn) else {
+                    setConn(nil, gen: myGen)
+                    break redirectLoop
+                }
+
+                if [301, 302, 303, 307, 308].contains(status),
+                   let loc = hdrs["location"], !loc.isEmpty,
+                   let nextURL = URL(string: loc, relativeTo: targetURL)?.absoluteURL {
+                    setConn(nil, gen: myGen)
+                    targetURL = nextURL
+                    redirectCount += 1
+                    continue redirectLoop
+                }
+
+                if [401, 403, 410].contains(status) {
+                    setConn(nil, gen: myGen)
+                    PlaybackPrewarmer.shared.redirectCache.invalidate(key: baseURL.absoluteString)
+                    let shouldRefresh: Bool = {
+                        lock.lock()
+                        defer { lock.unlock() }
+                        if didRefreshAuth { return false }
+                        didRefreshAuth = true
+                        return true
+                    }()
+                    if shouldRefresh, let refresh = refreshCallback, let newURL = await refresh() {
+                        lock.lock()
+                        currentBaseURL = newURL
+                        lock.unlock()
+                        break redirectLoop
+                    }
+                    return
+                }
+
+                guard status == 206 || (status == 200 && cursor == 0) else {
+                    setConn(nil, gen: myGen)
+                    return
+                }
+
+                var parsedTotal: Int64? = nil
+                if let cr = hdrs["content-range"], let slash = cr.lastIndex(of: "/"),
+                   let t = Int64(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)), t > 0 {
+                    parsedTotal = t
+                    diskCache.updateTotalLength(t)
+                } else if status == 200, let cl = hdrs["content-length"], let t = Int64(cl), t > 0 {
+                    parsedTotal = t
+                    diskCache.updateTotalLength(t)
+                }
+                PlaybackPrewarmer.shared.redirectCache.put(
+                    key: baseURL.absoluteString,
+                    entry: PrewarmedRedirectEntry(
+                        finalURL: targetURL,
+                        totalLength: parsedTotal,
+                        etag: hdrs["etag"],
+                        lastModified: hdrs["last-modified"],
+                        cachedAt: Date()
+                    )
+                )
+
+                var writeOffset = cursor
+                var batchReported: Int64 = 0
+                if !leftover.isEmpty {
+                    let want = Int(min(Int64(leftover.count), reqEnd - writeOffset + 1))
                     if want > 0 {
-                        let slice = want < chunk.count ? chunk.prefix(want) : chunk
-                        if !diskCache.write(offset: writeOffset, data: slice) {
-                            break
-                        }
-                        writeOffset += Int64(slice.count)
-                        batchReported += Int64(slice.count)
-                        if batchReported >= 256 * 1024 {
-                            onBytesRead?(batchReported)
-                            batchReported = 0
+                        let slice = want < leftover.count ? leftover.prefix(want) : leftover
+                        if diskCache.write(offset: writeOffset, data: slice) {
+                            writeOffset += Int64(slice.count)
+                            batchReported += Int64(slice.count)
+                            lock.lock()
+                            if generation == myGen { activeCursor = writeOffset }
+                            lock.unlock()
+                            if !notifiedFirstByte {
+                                notifiedFirstByte = true
+                                onFirstByte?()
+                            }
                         }
                     }
                 }
-                if isComplete { break }
+
+                while isStillValid(gen: myGen) && writeOffset <= reqEnd {
+                    guard let (chunk, isComplete) = await recvOnce(on: conn, maxLen: 262_144) else {
+                        break
+                    }
+                    if let chunk, !chunk.isEmpty {
+                        let want = Int(min(Int64(chunk.count), reqEnd - writeOffset + 1))
+                        if want > 0 {
+                            let slice = want < chunk.count ? chunk.prefix(want) : chunk
+                            if !diskCache.write(offset: writeOffset, data: slice) {
+                                break
+                            }
+                            writeOffset += Int64(slice.count)
+                            batchReported += Int64(slice.count)
+                            lock.lock()
+                            if generation == myGen { activeCursor = writeOffset }
+                            lock.unlock()
+                            if !notifiedFirstByte {
+                                notifiedFirstByte = true
+                                onFirstByte?()
+                            }
+                            if batchReported >= 256 * 1024 {
+                                onBytesRead?(batchReported)
+                                batchReported = 0
+                            }
+                        }
+                    }
+                    if isComplete { break }
+                }
+
+                if batchReported > 0 {
+                    onBytesRead?(batchReported)
+                }
+                setConn(nil, gen: myGen)
+                cursor = diskCache.nextUncachedOffset(from: writeOffset)
+                if diskCache.isFull() { return }
+                if let total = diskCache.currentTotalLength(), cursor >= total { return }
+                break redirectLoop
             }
-            if batchReported > 0 {
-                onBytesRead?(batchReported)
-            }
-            setConn(nil)
-            cursor = diskCache.nextUncachedOffset(from: writeOffset)
-            if diskCache.isFull() { break }
         }
-        setConn(nil)
+        setConn(nil, gen: myGen)
     }
 
     private func waitReady(conn: NWConnection, timeoutSec: TimeInterval) async -> Bool {
@@ -548,18 +698,8 @@ final class DiskCachePrefetcher: @unchecked Sendable {
 
     private func recvOnce(on conn: NWConnection, maxLen: Int) async -> (Data?, Bool)? {
         await withCheckedContinuation { cont in
-            let rLock = NSLock()
-            var done = false
-            let finish: ((Data?, Bool)?) -> Void = { val in
-                rLock.lock()
-                let go = !done
-                done = true
-                rLock.unlock()
-                guard go else { return }
-                cont.resume(returning: val)
-            }
             conn.receive(minimumIncompleteLength: 1, maximumLength: maxLen) { data, _, isComplete, err in
-                if err != nil { finish(nil) } else { finish((data, isComplete)) }
+                if err != nil { cont.resume(returning: nil) } else { cont.resume(returning: (data, isComplete)) }
             }
         }
     }

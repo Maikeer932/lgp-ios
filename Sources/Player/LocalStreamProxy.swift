@@ -20,7 +20,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         let knownTotalLength: Int64?
         let indexCache: MP4IndexCache?
         let diskCache: LocalStreamDiskCache?
-        let diskPrefetcher: DiskCachePrefetcher?
+        let diskProducer: SingleDiskStreamProducer?
         let refreshCallback: (@Sendable () async -> URL?)?
         let onFallbackDirect: (@Sendable () -> Void)?
         let onFirstByte: (@Sendable () -> Void)?
@@ -364,13 +364,17 @@ final class LocalStreamProxy: @unchecked Sendable {
                 knownTotalLength: resolvedTotal
             )
             : nil
-        let diskPrefetcher: DiskCachePrefetcher? = diskCache.map { dc in
-            DiskCachePrefetcher(
+        let diskProducer: SingleDiskStreamProducer? = diskCache.map { dc in
+            SingleDiskStreamProducer(
                 diskCache: dc,
                 baseURL: upstreamURL,
                 headers: headers,
+                refreshCallback: refreshCallback,
                 onBytesRead: { [weak self] n in
                     self?.addUpstreamBytes(n, itemId: itemId)
+                },
+                onFirstByte: {
+                    onFirstByte?()
                 },
                 isSessionActive: { [weak self] in
                     self?.isSessionActive(sessionId) ?? false
@@ -387,7 +391,7 @@ final class LocalStreamProxy: @unchecked Sendable {
             knownTotalLength: resolvedTotal,
             indexCache: container?.lowercased() == "mp4" ? MP4IndexCache() : nil,
             diskCache: diskCache,
-            diskPrefetcher: diskPrefetcher,
+            diskProducer: diskProducer,
             refreshCallback: refreshCallback,
             onFallbackDirect: onFallbackDirect,
             onFirstByte: onFirstByte,
@@ -408,7 +412,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         }
         lock.unlock()
         for old in evictedSessions {
-            old.diskPrefetcher?.cancel()
+            old.diskProducer?.cancel()
             old.diskCache?.close()
         }
         return URL(string: "http://127.0.0.1:\(port)/stream/\(authToken)/\(sessionId)")
@@ -444,7 +448,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         lock.unlock()
 
         for s in closedSessions {
-            s.diskPrefetcher?.cancel()
+            s.diskProducer?.cancel()
             s.diskCache?.close()
         }
         for r in relays { r.cancelActiveTask() }
@@ -1062,8 +1066,9 @@ final class LocalStreamProxy: @unchecked Sendable {
             staleHead?.cancel()
         }
 
-        // 1) 如果 mpv 请求头部（reqStart == 0）且缓存尚未就绪，但头部预热正在下载中，直接接管这份进行中的下载流，秒开零等待
-        if reqStart == 0,
+        // 1) 如果未启用磁盘大缓存且请求头部（reqStart == 0），接管进行中的头部预热下载流
+        if session.diskCache == nil,
+           reqStart == 0,
            readFromAnyCache(cacheKey: session.cacheKey, offset: 0, maxLength: 1) == nil,
            let inflight = activeHeadPrewarm(for: session.itemId), inflight.matches(session) {
             let snap = inflight.snapshotState()
@@ -1163,13 +1168,60 @@ final class LocalStreamProxy: @unchecked Sendable {
         }
         let totalToSend: Int64 = targetEnd - reqStart + 1
 
-        // 2) 磁盘大缓存命中（Wi-Fi 1G / 移动 150M）：直接按 256KB 流式从本地闪存秒喂给播放器，0 内存膨胀、0 网络请求
-        if let diskCache = session.diskCache {
-            let diskEnd = diskCache.contiguousCachedEnd(from: reqStart)
-            if diskEnd > reqStart {
-                let clampedDiskEnd = min(diskEnd - 1, targetEnd)
-                let tailStart = clampedDiskEnd + 1
-                let needsUpstreamTail = (tailStart <= targetEnd)
+        // 2) 单流“上游 → 磁盘缓存 → 下游”解耦模式（开启“最大缓存”时启用，永远只有 1 条上游 TCP 连接，0 并发抢速！）
+        let isTailIndexProbe = (total - reqStart) <= 4 * 1024 * 1024
+        if let diskCache = session.diskCache, let diskProducer = session.diskProducer {
+            // 若为文件尾小索引探测（如 MKV Cues），命中磁盘则秒回，未命中则走短连接透传并落盘，绝不打断正片主预拉流
+            if isTailIndexProbe {
+                let diskEnd = diskCache.contiguousCachedEnd(from: reqStart)
+                if diskEnd > reqStart {
+                    let clampedEnd = min(diskEnd - 1, targetEnd)
+                    let header = "HTTP/1.1 206 Partial Content\r\n"
+                        + "Accept-Ranges: bytes\r\n"
+                        + "Content-Type: application/octet-stream\r\n"
+                        + "Content-Range: bytes \(reqStart)-\(targetEnd)/\(total)\r\n"
+                        + "Content-Length: \(totalToSend)\r\n"
+                        + "Connection: close\r\n\r\n"
+                    if await sendChunk(Data(header.utf8), on: conn) {
+                        var cursor = reqStart
+                        while cursor <= clampedEnd {
+                            let want = Int(min(Int64(262_144), clampedEnd - cursor + 1))
+                            guard let chunk = diskCache.read(offset: cursor, maxLength: want), !chunk.isEmpty else { break }
+                            guard isConnectionActive(conn), await sendChunk(chunk, on: conn) else {
+                                closeConnection(conn)
+                                return
+                            }
+                            cursor += Int64(chunk.count)
+                        }
+                        if cursor > targetEnd {
+                            closeConnection(conn)
+                            return
+                        }
+                        let tailLabel = reqEnd.map { "bytes=\(cursor)-\($0)" } ?? "bytes=\(cursor)-"
+                        await streamWithHttp11Direct(
+                            session: session, reqStart: cursor, reqEnd: reqEnd, hasRangeHeader: true,
+                            sendResponseHeaders: false, reqStartTime: ProcessInfo.processInfo.systemUptime,
+                            rangeLabel: tailLabel, on: conn
+                        )
+                        return
+                    }
+                    closeConnection(conn)
+                    return
+                }
+            } else {
+                // 正片主请求：先将已有头部预热缓存（如 0..1.5MB）顺手写入磁盘缓存，避免重下头部
+                if reqStart < 2 * 1024 * 1024 {
+                    var warmCursor: Int64 = reqStart
+                    while warmCursor < min(total, 2 * 1024 * 1024) {
+                        guard let cached = readFromAnyCache(cacheKey: session.cacheKey, offset: warmCursor, maxLength: 512 * 1024),
+                              !cached.isEmpty else { break }
+                        diskCache.write(offset: warmCursor, data: cached)
+                        warmCursor += Int64(cached.count)
+                    }
+                }
+                // 启动/复用唯一上游单流生产者
+                diskProducer.ensureStreaming(from: reqStart)
+
                 let header = "HTTP/1.1 206 Partial Content\r\n"
                     + "Accept-Ranges: bytes\r\n"
                     + "Content-Type: application/octet-stream\r\n"
@@ -1180,46 +1232,41 @@ final class LocalStreamProxy: @unchecked Sendable {
                     closeConnection(conn)
                     return
                 }
+
                 var cursor = reqStart
                 var firstByteSent = false
-                while cursor <= clampedDiskEnd {
-                    let want = Int(min(Int64(262_144), clampedDiskEnd - cursor + 1))
-                    guard let chunk = diskCache.read(offset: cursor, maxLength: want), !chunk.isEmpty else {
-                        break
+                while cursor <= targetEnd && isConnectionActive(conn) && isSessionActive(session.sessionId) {
+                    let want = Int(min(Int64(262_144), targetEnd - cursor + 1))
+                    if let chunk = diskCache.read(offset: cursor, maxLength: want), !chunk.isEmpty {
+                        guard await sendChunk(chunk, on: conn) else {
+                            closeConnection(conn)
+                            return
+                        }
+                        if !firstByteSent {
+                            firstByteSent = true
+                            recordFirstByteSuccess(session: session, reqStart: reqStart)
+                        }
+                        cursor += Int64(chunk.count)
+                        continue
                     }
-                    guard isConnectionActive(conn), await sendChunk(chunk, on: conn) else {
-                        closeConnection(conn)
+                    // 磁盘已满用户上限（如 1GB）且播放进度已超出已落盘范围：无缝切单流直连续传
+                    if diskCache.isFull() {
+                        let tailLabel = reqEnd.map { "bytes=\(cursor)-\($0)" } ?? "bytes=\(cursor)-"
+                        await streamWithHttp11Direct(
+                            session: session, reqStart: cursor, reqEnd: reqEnd, hasRangeHeader: true,
+                            sendResponseHeaders: false, reqStartTime: ProcessInfo.processInfo.systemUptime,
+                            rangeLabel: tailLabel, on: conn
+                        )
                         return
                     }
-                    if !firstByteSent {
-                        firstByteSent = true
-                        recordFirstByteSuccess(session: session, reqStart: reqStart)
+                    if diskCache.isProducerEndedOrClosed() {
+                        break
                     }
-                    cursor += Int64(chunk.count)
+                    diskProducer.ensureStreaming(from: cursor)
+                    await diskCache.waitForNewData(at: cursor)
                 }
-                if !needsUpstreamTail || cursor > targetEnd {
-                    closeConnection(conn)
-                    return
-                }
-                if !diskCache.isFull() {
-                    session.diskPrefetcher?.start(fromOffset: cursor, delaySec: 1.5)
-                }
-                let tailRangeLabel = reqEnd.map { "bytes=\(cursor)-\($0)" } ?? "bytes=\(cursor)-"
-                await streamWithHttp11Direct(
-                    session: session,
-                    reqStart: cursor,
-                    reqEnd: reqEnd,
-                    hasRangeHeader: true,
-                    sendResponseHeaders: false,
-                    reqStartTime: ProcessInfo.processInfo.systemUptime,
-                    rangeLabel: tailRangeLabel,
-                    on: conn
-                )
+                closeConnection(conn)
                 return
-            }
-            // 未命中磁盘缓存（如远距离拖动）：若开启大缓存且未满，延迟 1.5s 从新位置继续后台落盘
-            if !diskCache.isFull() && reqEnd == nil {
-                session.diskPrefetcher?.start(fromOffset: reqStart, delaySec: 2.5)
             }
         }
 
@@ -1331,10 +1378,6 @@ final class LocalStreamProxy: @unchecked Sendable {
     ) async {
         let sessShort = String(session.sessionId.prefix(6))
         let itemId = session.itemId
-        if reqEnd == nil, let dc = session.diskCache, !dc.isFull() {
-            // 延迟 4 秒再启动后台磁盘预拉，避免与起播主连接抢带宽；起始偏移自动跳过主连接已落盘部分
-            session.diskPrefetcher?.start(fromOffset: reqStart, delaySec: 4.0)
-        }
         let streamer = Http11DirectStreamRelay(
             queue: queue,
             session: session,
@@ -3094,9 +3137,10 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                             state.inFlightSends += 1
                             chunkToSend = slice
                             if let dc = diskCache {
-                                // 锁外异步/直接落盘，先记录 offset
+                                // 锁外直接落盘（文件尾索引块允许超预算写入，避免重复回源查 MKV Cues）
+                                let isTail = (dc.currentTotalLength().map { $0 - writeOff <= 4 * 1024 * 1024 } ?? false)
                                 state.lock.unlock()
-                                dc.write(offset: writeOff, data: slice)
+                                dc.write(offset: writeOff, data: slice, allowOverBudget: isTail)
                                 state.lock.lock()
                             }
                         }
