@@ -591,7 +591,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                     if outPkt.pts_sec > lastQueuedVideoPtsSec {
                         lastQueuedVideoPtsSec = outPkt.pts_sec
                     }
-                    if !startedClock && videoBufferQueue.count >= 4 {
+                    if !startedClock && videoBufferQueue.count >= 1 {
                         startedClock = true
                         shouldStartClock = true
                         rateToStart = isPaused ? 0.0 : playbackRate

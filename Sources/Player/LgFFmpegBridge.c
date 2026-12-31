@@ -253,8 +253,10 @@ LgFFDemuxer *lg_ff_open(const char *url, const char *auth_header, double start_s
     }
     ctx->interrupt_callback.callback = lg_interrupt_cb;
     ctx->interrupt_callback.opaque = d;
-    ctx->probesize = 2 * 1024 * 1024;
-    ctx->max_analyze_duration = 1500000;
+    // 512 KiB / 0.5s 探针：100% 命中详情页 2MiB 本地预热缓存，零额外网络等待秒开
+    ctx->probesize = 512 * 1024;
+    ctx->max_analyze_duration = 500000;
+    ctx->flags |= AVFMT_FLAG_FAST_SEEK;
 
     AVDictionary *opts = NULL;
     av_dict_set(&opts, "reconnect", "1", 0);
