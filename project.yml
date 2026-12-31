@@ -19,6 +19,10 @@ targets:
       - path: Sources
         excludes:
           - "**/.gitkeep"
+          - "Player/LgFFmpegBridge.c"
+      - path: Sources/Player/LgFFmpegBridge.c
+        compilerFlags:
+          - "-fno-modules"
       - path: Resources/Assets.xcassets
       - path: Resources/cacert.pem
       - path: Resources/SnapshotFixtures
@@ -51,6 +55,7 @@ targets:
         MARKETING_VERSION: "0.5.13"
         CURRENT_PROJECT_VERSION: "14"
         SWIFT_VERSION: "5.9"
+        SWIFT_OBJC_BRIDGING_HEADER: "Sources/Player/LgFFmpegBridge.h"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGNING_ALLOWED: "NO"
         CODE_SIGNING_REQUIRED: "NO"
