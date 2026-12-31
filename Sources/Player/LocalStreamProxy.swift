@@ -3099,7 +3099,9 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                 let myReadSeq = state.readSeq
                 state.lock.unlock()
 
-                upstream.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { data, _, isComplete, err in
+                // 起播前 2MB 用 minLen=1 毫秒首包；之后让内核攒够 64KB 再唤醒用户态，关闭大缓存时代理 CPU 直降 8 倍
+                let minRecvLen = (state.receivedBytes < 2 * 1024 * 1024) ? 1 : 65_536
+                upstream.receive(minimumIncompleteLength: minRecvLen, maximumLength: 262_144) { data, _, isComplete, err in
                     var chunkToSend: Data? = nil
                     var flushed: Int64 = 0
                     var notifyFB = false

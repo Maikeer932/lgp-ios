@@ -104,6 +104,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     private var subtitleTrackSwitchStreamIdx: Int32? = nil
     private var subtitleTrackSwitchRequested = false
     private var startedClock = false
+    private var pullLoopsStarted = false
     private var hasCompletedInitialStart = false
     private var seekGeneration: UInt64 = 0
     private var firstFrameNotified = false
@@ -148,7 +149,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
         self.maxBufferBytes = max(16 * 1024 * 1024, min(maxBufferBytes, 64 * 1024 * 1024))
         self.maxBufferAheadSec = max(15.0, min(maxBufferAheadSec, 30.0))
         self.callbacks = callbacks
-        self.audioFormatDesc = Self.makeFloat32Stereo48kFormatDesc()
+        self.audioFormatDesc = Self.makeInt16Stereo48kFormatDesc()
         audioRenderer.audioTimePitchAlgorithm = .timeDomain
         synchronizer.addRenderer(displayLayer)
         synchronizer.addRenderer(audioRenderer)
@@ -587,6 +588,13 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     // MARK: - Renderer Pull Loops
 
     private func startRendererPullLoops() {
+        stateLock.lock()
+        if pullLoopsStarted || isStopped {
+            stateLock.unlock()
+            return
+        }
+        pullLoopsStarted = true
+        stateLock.unlock()
         guard let layer = displayLayer else { return }
         layer.requestMediaDataWhenReady(on: feedQueue) { [weak self] in
             self?.drainQueuesToRenderers()
@@ -605,7 +613,8 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     private func drainQueuesToRenderers() {
         while let dl = displayLayer, dl.isReadyForMoreMediaData {
             stateLock.lock()
-            if isStopped {
+            // 严禁在主时钟尚未对齐启动前偷吃预热帧，彻底消除续播/起播画面定格不动
+            if isStopped || !startedClock {
                 stateLock.unlock()
                 break
             }
@@ -634,7 +643,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
 
         while audioRenderer.isReadyForMoreMediaData {
             stateLock.lock()
-            if isStopped {
+            if isStopped || !startedClock {
                 stateLock.unlock()
                 break
             }
@@ -771,10 +780,6 @@ final class LgSampleBufferEngine: @unchecked Sendable {
             )
         )
 
-        DispatchQueue.main.async { [weak self] in
-            self?.startRendererPullLoops()
-        }
-
         var outPkt = LgFFOutputPacket()
         while true {
             stateLock.lock()
@@ -889,10 +894,11 @@ final class LgSampleBufferEngine: @unchecked Sendable {
 
                     if shouldStartClock {
                         let startCMTime = CMTime(seconds: max(0, startPtsSec), preferredTimescale: 90_000)
-                        // 严格先设时钟到 startCMTime，再喂入预缓冲帧，最后启动主时钟，彻底避免起播/Seek 后画面定格
+                        // 严格先设时钟到 startCMTime、再挂拉流循环并喂入预热帧、最后启动主时钟，彻底消除续播定格
                         DispatchQueue.main.async { [weak self] in
                             guard let self else { return }
                             self.synchronizer.setRate(0.0, time: startCMTime)
+                            self.startRendererPullLoops()
                             self.feedQueue.async { [weak self] in
                                 guard let self else { return }
                                 self.drainQueuesToRenderers()
@@ -983,16 +989,16 @@ final class LgSampleBufferEngine: @unchecked Sendable {
 
     // MARK: - CoreMedia Format & SampleBuffer Builders
 
-    private static func makeFloat32Stereo48kFormatDesc() -> CMAudioFormatDescription? {
+    private static func makeInt16Stereo48kFormatDesc() -> CMAudioFormatDescription? {
         var asbd = AudioStreamBasicDescription(
             mSampleRate: 48_000,
             mFormatID: kAudioFormatLinearPCM,
-            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
-            mBytesPerPacket: 8,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4,
             mFramesPerPacket: 1,
-            mBytesPerFrame: 8,
+            mBytesPerFrame: 4,
             mChannelsPerFrame: 2,
-            mBitsPerChannel: 32,
+            mBitsPerChannel: 16,
             mReserved: 0
         )
         var desc: CMAudioFormatDescription?

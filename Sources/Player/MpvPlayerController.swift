@@ -1331,7 +1331,7 @@ final class MpvPlayerController: ObservableObject {
                 }
             },
             onProgress: { [weak self] pos, bufEnd in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     guard let self, self.isUsingSampleBufferEngine, !self.isShuttingDown else { return }
                     let now = ProcessInfo.processInfo.systemUptime
                     // 若刚刚执行过 seek，在 1.2s 窗口内丢弃明显属于旧位置的在途回调，彻底杜绝松手回弹

@@ -205,7 +205,7 @@ static int lg_open_audio_decoder(LgFFDemuxer *d, int32_t stream_idx) {
     int ret = swr_alloc_set_opts2(
         &swr,
         &out_layout,
-        AV_SAMPLE_FMT_FLT,
+        AV_SAMPLE_FMT_S16,
         LG_AUDIO_OUT_RATE,
         &ctx->ch_layout,
         ctx->sample_fmt,
@@ -497,7 +497,7 @@ static int32_t lg_pop_decoded_audio_frame(LgFFDemuxer *d, LgFFOutputPacket *out_
         int64_t in_rate = d->audio_ctx->sample_rate > 0 ? d->audio_ctx->sample_rate : LG_AUDIO_OUT_RATE;
         int64_t delay = swr_get_delay(d->swr_ctx, in_rate);
         int max_out = (int)av_rescale_rnd(delay + in_samples, LG_AUDIO_OUT_RATE, in_rate, AV_ROUND_UP);
-        int need_bytes = max_out * LG_AUDIO_OUT_CHANNELS * (int)sizeof(float);
+        int need_bytes = max_out * LG_AUDIO_OUT_CHANNELS * (int)sizeof(int16_t);
         if (need_bytes > d->pcm_buf_cap) {
             uint8_t *nb = (uint8_t *)realloc(d->pcm_buf, (size_t)need_bytes);
             if (!nb) {
@@ -523,15 +523,6 @@ static int32_t lg_pop_decoded_audio_frame(LgFFDemuxer *d, LgFFOutputPacket *out_
         av_frame_unref(frm);
 
         if (converted > 0) {
-            // Clamp Float32 PCM samples to [-1.0, 1.0] to prevent digital clipping noise
-            float *samples = (float *)d->pcm_buf;
-            int total_floats = converted * LG_AUDIO_OUT_CHANNELS;
-            for (int i = 0; i < total_floats; i++) {
-                float v = samples[i];
-                if (v > 1.0f) samples[i] = 1.0f;
-                else if (v < -1.0f) samples[i] = -1.0f;
-            }
-
             // Sample-accurate monotonic audio clock: eliminates ±0.5ms MKV millisecond PTS jitter crackling
             int64_t raw_sample_pts = (int64_t)(pts * (double)LG_AUDIO_OUT_RATE + 0.5);
             if (!d->audio_cursor_initialized ||
@@ -546,7 +537,7 @@ static int32_t lg_pop_decoded_audio_frame(LgFFDemuxer *d, LgFFOutputPacket *out_
             memset(out_pkt, 0, sizeof(*out_pkt));
             out_pkt->kind = 2;
             out_pkt->data = d->pcm_buf;
-            out_pkt->size = converted * LG_AUDIO_OUT_CHANNELS * (int32_t)sizeof(float);
+            out_pkt->size = converted * LG_AUDIO_OUT_CHANNELS * (int32_t)sizeof(int16_t);
             out_pkt->sample_count = converted;
             out_pkt->pts_sec = smooth_pts;
             out_pkt->dts_sec = smooth_pts;
