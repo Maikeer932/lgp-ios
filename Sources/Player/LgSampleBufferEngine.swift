@@ -139,16 +139,14 @@ final class LgSampleBufferEngine: @unchecked Sendable {
 
     init(
         displayLayer: AVSampleBufferDisplayLayer,
-        maxBufferBytes: Int = 48 * 1024 * 1024,
-        maxBufferAheadSec: Double = 45.0,
+        maxBufferBytes: Int = 24 * 1024 * 1024,
+        maxBufferAheadSec: Double = 25.0,
         callbacks: Callbacks
     ) {
         self.displayLayer = displayLayer
-        // 根据设备物理内存动态设定安全上限，兼顾大缓存与低内存压缩功耗，避免轻微发热
-        let physGB = Double(ProcessInfo.processInfo.physicalMemory) / (1024.0 * 1024.0 * 1024.0)
-        let safeCapMB: Int = physGB >= 5.5 ? 192 : (physGB >= 3.5 ? 128 : 96)
-        self.maxBufferBytes = max(16 * 1024 * 1024, min(maxBufferBytes, safeCapMB * 1024 * 1024))
-        self.maxBufferAheadSec = max(30.0, min(maxBufferAheadSec, 300.0))
+        // 内存队列固定保持轻量冰凉（16–32 MiB / 20–30s），大缓存统一由 LocalStreamDiskCache 落盘承担，彻底告别发热
+        self.maxBufferBytes = max(16 * 1024 * 1024, min(maxBufferBytes, 32 * 1024 * 1024))
+        self.maxBufferAheadSec = max(15.0, min(maxBufferAheadSec, 30.0))
         self.callbacks = callbacks
         self.audioFormatDesc = Self.makeFloat32Stereo48kFormatDesc()
         audioRenderer.audioTimePitchAlgorithm = .timeDomain
@@ -778,7 +776,6 @@ final class LgSampleBufferEngine: @unchecked Sendable {
         }
 
         var outPkt = LgFFOutputPacket()
-        var bgPaceCounter: Int = 0
         while true {
             stateLock.lock()
             let stopped = isStopped
@@ -812,7 +809,6 @@ final class LgSampleBufferEngine: @unchecked Sendable {
             }
 
             var shouldSleep = false
-            var isGentleBackgroundFill = false
             stateLock.lock()
             let curMaxBytes = maxBufferBytes
             let lowBytes = Int(Double(curMaxBytes) * 0.50)
@@ -820,9 +816,6 @@ final class LgSampleBufferEngine: @unchecked Sendable {
             let readGen = seekGeneration
             if !isStopped && seekRequestedSec == nil && audioTrackSwitchStreamIdx == nil && !subtitleTrackSwitchRequested {
                 let liveAhead = lastQueuedVideoPtsSec - currentPlaybackPosSec
-                if liveAhead >= 15.0 {
-                    isGentleBackgroundFill = true
-                }
                 if bufferFullPaused {
                     if queuedBytes > lowBytes || liveAhead > lowAhead {
                         demuxSleeping = true
@@ -918,17 +911,6 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                         notifyBuffering(false)
                     } else if clockRunningNow && wasEmpty {
                         kickRenderersIfNeeded()
-                    }
-                    // 当已缓冲超过 15 秒进入后台大缓存填充期时，每 8 帧轻微让出 8ms，
-                    // 平缓匀速拉满大缓存，避免长时间顶满 Wi-Fi 射频与 CPU 导致机身轻微发热
-                    if isGentleBackgroundFill {
-                        bgPaceCounter += 1
-                        if bgPaceCounter >= 8 {
-                            bgPaceCounter = 0
-                            Thread.sleep(forTimeInterval: 0.008)
-                        }
-                    } else {
-                        bgPaceCounter = 0
                     }
                 }
             } else if ret == 2 {

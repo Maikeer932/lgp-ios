@@ -796,6 +796,7 @@ final class MpvPlayerController: ObservableObject {
         LocalStreamProxy.shared.abortActiveUpstreams(clearSessions: true)
         PlaybackPrewarmer.shared.cancelDetailPrewarm(itemId: itemId)
         ShortTermRangeCache.shared.pruneExpired()
+        LocalStreamDiskCache.clearAllAsync()
         Self.clearMpvDiskCacheDirAsync()
         let capturedItemIdForDiag = itemId
         Task.detached(priority: .utility) {
@@ -1020,6 +1021,18 @@ final class MpvPlayerController: ObservableObject {
                     let capturedItemId = itemId
                     let capturedBaseUrl = active.activeUrl
                     let capturedToken = active.accessToken
+                    let wantSampleBufferDiskCache = sampleBufferLayer != nil && LgSampleBufferEnginePolicy.canUseSampleBufferEngine(
+                        source: source,
+                        isTranscoding: resolved.isTranscoding,
+                        decodeMode: sessionStore.decodeMode
+                    )
+                    let diskCacheMaxBytes: Int64 = {
+                        guard wantSampleBufferDiskCache, sessionStore.isPlayerMaxCacheEnabled else { return 0 }
+                        let mb = LgNetworkMonitor.shared.isWiFiOrWired
+                            ? sessionStore.playerMaxCacheWifiMb
+                            : sessionStore.playerMaxCacheMobileMb
+                        return Int64(max(0, mb)) * 1024 * 1024
+                    }()
                     if let proxyURL = await LocalStreamProxy.shared.registerSession(
                         itemId: itemId,
                         upstreamURL: upstreamURL,
@@ -1027,6 +1040,7 @@ final class MpvPlayerController: ObservableObject {
                         isGallery: active.isGallery,
                         knownTotalLength: source.size,
                         container: source.container ?? (source.path as NSString?)?.pathExtension,
+                        diskCacheMaxBytes: diskCacheMaxBytes,
                         preferredPort: probeOutcome.port,
                         refreshCallback: {
                             guard let refreshed = try? await capturedApiClient.getPlaybackInfo(
@@ -1225,17 +1239,9 @@ final class MpvPlayerController: ObservableObject {
         sbLastProxySampleTime = ProcessInfo.processInfo.systemUptime
         sbZeroSpeedTicks = 0
 
-        let maxCacheEnabled = sessionStore.isPlayerMaxCacheEnabled
-        let maxCacheBytes: Int = {
-            if maxCacheEnabled {
-                let mb = LgNetworkMonitor.shared.isWiFiOrWired
-                    ? sessionStore.playerMaxCacheWifiMb
-                    : sessionStore.playerMaxCacheMobileMb
-                return max(48, mb) * 1024 * 1024
-            }
-            return 48 * 1024 * 1024
-        }()
-        let maxAheadSec: Double = maxCacheEnabled ? 600.0 : 45.0
+        // 原生直出内核内存队列固定保持轻量冰凉（24 MiB / 25s），大缓存（Wi-Fi 1G / 移动 150M）由 LocalStreamDiskCache 落盘承担
+        let maxCacheBytes = 24 * 1024 * 1024
+        let maxAheadSec: Double = 25.0
 
         layer.videoGravity = aspectMode.sbVideoGravity
         layer.isHidden = false
@@ -1319,7 +1325,15 @@ final class MpvPlayerController: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self, self.isUsingSampleBufferEngine, !self.isShuttingDown else { return }
                     self.latestRawPositionSeconds = pos
-                    self.sbLatestBufferedEndSec = bufEnd
+                    var effectiveBufEnd = bufEnd
+                    if self.durationSeconds > 1.0,
+                       let diskFrac = LocalStreamProxy.shared.diskCacheBufferFraction(
+                           itemId: self.itemId,
+                           approxFraction: pos / self.durationSeconds
+                       ) {
+                        effectiveBufEnd = max(effectiveBufEnd, diskFrac * self.durationSeconds)
+                    }
+                    self.sbLatestBufferedEndSec = effectiveBufEnd
                     // 字幕保持 0.25s 精度查表（仅文案真正变更时才改 @Published nativeSubtitleText）
                     self.updateNativeSubtitleForPosition(pos)
 
@@ -1330,8 +1344,8 @@ final class MpvPlayerController: ObservableObject {
                     if now - self.sbLastUiPosPublishTime >= uiInterval {
                         self.sbLastUiPosPublishTime = now
                         self.positionSeconds = pos
-                        self.bufferEndSeconds = bufEnd
-                        self.bufferAheadSeconds = max(0, bufEnd - pos)
+                        self.bufferEndSeconds = effectiveBufEnd
+                        self.bufferAheadSeconds = max(0, effectiveBufEnd - pos)
                     }
 
                     // 从 LocalStreamProxy 以 1.5s 窗口 + EMA 平滑采样下载网速，仅变化显著时才触发 UI 更新

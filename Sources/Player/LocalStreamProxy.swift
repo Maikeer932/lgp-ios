@@ -19,6 +19,8 @@ final class LocalStreamProxy: @unchecked Sendable {
         let isGallery: Bool
         let knownTotalLength: Int64?
         let indexCache: MP4IndexCache?
+        let diskCache: LocalStreamDiskCache?
+        let diskPrefetcher: DiskCachePrefetcher?
         let refreshCallback: (@Sendable () async -> URL?)?
         let onFallbackDirect: (@Sendable () -> Void)?
         let onFirstByte: (@Sendable () -> Void)?
@@ -338,6 +340,7 @@ final class LocalStreamProxy: @unchecked Sendable {
         isGallery: Bool,
         knownTotalLength: Int64? = nil,
         container: String? = nil,
+        diskCacheMaxBytes: Int64 = 0,
         preferredPort: UInt16? = nil,
         refreshCallback: (@Sendable () async -> URL?)? = nil,
         onFallbackDirect: (@Sendable () -> Void)? = nil,
@@ -352,6 +355,28 @@ final class LocalStreamProxy: @unchecked Sendable {
         }
         guard port > 0 else { return nil }
         let sessionId = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let resolvedTotal: Int64? = (knownTotalLength ?? 0) > 0 ? knownTotalLength : nil
+        let diskCache: LocalStreamDiskCache? = diskCacheMaxBytes >= 16 * 1024 * 1024
+            ? LocalStreamDiskCache(
+                itemId: itemId,
+                sessionId: sessionId,
+                maxBytes: diskCacheMaxBytes,
+                knownTotalLength: resolvedTotal
+            )
+            : nil
+        let diskPrefetcher: DiskCachePrefetcher? = diskCache.map { dc in
+            DiskCachePrefetcher(
+                diskCache: dc,
+                baseURL: upstreamURL,
+                headers: headers,
+                onBytesRead: { [weak self] n in
+                    self?.addUpstreamBytes(n, itemId: itemId)
+                },
+                isSessionActive: { [weak self] in
+                    self?.isSessionActive(sessionId) ?? false
+                }
+            )
+        }
         let cfg = SessionConfig(
             sessionId: sessionId,
             itemId: itemId,
@@ -359,8 +384,10 @@ final class LocalStreamProxy: @unchecked Sendable {
             upstreamURL: upstreamURL,
             headers: headers,
             isGallery: isGallery,
-            knownTotalLength: (knownTotalLength ?? 0) > 0 ? knownTotalLength : nil,
+            knownTotalLength: resolvedTotal,
             indexCache: container?.lowercased() == "mp4" ? MP4IndexCache() : nil,
+            diskCache: diskCache,
+            diskPrefetcher: diskPrefetcher,
             refreshCallback: refreshCallback,
             onFallbackDirect: onFallbackDirect,
             onFirstByte: onFirstByte,
@@ -370,11 +397,20 @@ final class LocalStreamProxy: @unchecked Sendable {
         consecutiveTimeoutsByItem[itemId] = 0
         upstreamBytesByItem[itemId] = 0
         sessions[sessionId] = cfg
+        var evictedSessions: [SessionConfig] = []
         if sessions.count > 8 {
             let excess = sessions.keys.filter { $0 != sessionId }.prefix(sessions.count - 8)
-            for k in excess { sessions.removeValue(forKey: k) }
+            for k in excess {
+                if let old = sessions.removeValue(forKey: k) {
+                    evictedSessions.append(old)
+                }
+            }
         }
         lock.unlock()
+        for old in evictedSessions {
+            old.diskPrefetcher?.cancel()
+            old.diskCache?.close()
+        }
         return URL(string: "http://127.0.0.1:\(port)/stream/\(authToken)/\(sessionId)")
     }
 
@@ -382,7 +418,9 @@ final class LocalStreamProxy: @unchecked Sendable {
     /// - Parameter clearSessions: 退出播放器或切回直连时传 true，立即作废全部旧会话，防止 mpv 异步 quit 完成前继续发新 Range 请求复活上游流。
     func abortActiveUpstreams(clearSessions: Bool = false) {
         lock.lock()
+        var closedSessions: [SessionConfig] = []
         if clearSessions {
+            closedSessions = Array(sessions.values)
             sessions.removeAll()
         }
         let tasks = Array(activeUpstreamTasks.values)
@@ -405,6 +443,10 @@ final class LocalStreamProxy: @unchecked Sendable {
         inflightHeadPrewarms.removeAll()
         lock.unlock()
 
+        for s in closedSessions {
+            s.diskPrefetcher?.cancel()
+            s.diskCache?.close()
+        }
         for r in relays { r.cancelActiveTask() }
         for st in streamers { st.cancel() }
         for t in tasks { t.cancel() }
@@ -570,6 +612,23 @@ final class LocalStreamProxy: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return (activeUpstreamTasks.count, upstreamBytesByItem[itemId] ?? 0)
+    }
+
+    /// 返回当前影片磁盘大缓存从 `approxFraction` 所在字节起的连续已缓存进度比例（0...1），未启用返回 nil。
+    func diskCacheBufferFraction(itemId: String, approxFraction: Double) -> Double? {
+        lock.lock()
+        let matched = sessions.values.first(where: { $0.itemId == itemId && $0.diskCache != nil })
+        lock.unlock()
+        guard let dc = matched?.diskCache,
+              let total = dc.currentTotalLength() ?? matched?.knownTotalLength,
+              total > 0 else {
+            return nil
+        }
+        let clampedFrac = min(max(approxFraction, 0.0), 1.0)
+        let probeOffset = Int64(Double(total) * clampedFrac)
+        let cachedEnd = dc.contiguousCachedEnd(from: probeOffset)
+        guard cachedEnd > probeOffset else { return nil }
+        return min(1.0, Double(cachedEnd) / Double(total))
     }
 
     private func addUpstreamBytes(_ count: Int64, itemId: String) {
@@ -1096,6 +1155,66 @@ final class LocalStreamProxy: @unchecked Sendable {
         }
         let totalToSend: Int64 = targetEnd - reqStart + 1
 
+        // 2) 磁盘大缓存命中（Wi-Fi 1G / 移动 150M）：直接按 256KB 流式从本地闪存秒喂给播放器，0 内存膨胀、0 网络请求
+        if let diskCache = session.diskCache {
+            let diskEnd = diskCache.contiguousCachedEnd(from: reqStart)
+            if diskEnd > reqStart {
+                let clampedDiskEnd = min(diskEnd - 1, targetEnd)
+                let tailStart = clampedDiskEnd + 1
+                let needsUpstreamTail = (tailStart <= targetEnd)
+                let header = "HTTP/1.1 206 Partial Content\r\n"
+                    + "Accept-Ranges: bytes\r\n"
+                    + "Content-Type: application/octet-stream\r\n"
+                    + "Content-Range: bytes \(reqStart)-\(targetEnd)/\(total)\r\n"
+                    + "Content-Length: \(totalToSend)\r\n"
+                    + "Connection: close\r\n\r\n"
+                guard await sendChunk(Data(header.utf8), on: conn) else {
+                    closeConnection(conn)
+                    return
+                }
+                var cursor = reqStart
+                var firstByteSent = false
+                while cursor <= clampedDiskEnd {
+                    let want = Int(min(Int64(262_144), clampedDiskEnd - cursor + 1))
+                    guard let chunk = diskCache.read(offset: cursor, maxLength: want), !chunk.isEmpty else {
+                        break
+                    }
+                    guard isConnectionActive(conn), await sendChunk(chunk, on: conn) else {
+                        closeConnection(conn)
+                        return
+                    }
+                    if !firstByteSent {
+                        firstByteSent = true
+                        recordFirstByteSuccess(session: session, reqStart: reqStart)
+                    }
+                    cursor += Int64(chunk.count)
+                }
+                if !needsUpstreamTail || cursor > targetEnd {
+                    closeConnection(conn)
+                    return
+                }
+                if !diskCache.isFull() {
+                    session.diskPrefetcher?.start(fromOffset: cursor, delaySec: 1.5)
+                }
+                let tailRangeLabel = reqEnd.map { "bytes=\(cursor)-\($0)" } ?? "bytes=\(cursor)-"
+                await streamWithHttp11Direct(
+                    session: session,
+                    reqStart: cursor,
+                    reqEnd: reqEnd,
+                    hasRangeHeader: true,
+                    sendResponseHeaders: false,
+                    reqStartTime: ProcessInfo.processInfo.systemUptime,
+                    rangeLabel: tailRangeLabel,
+                    on: conn
+                )
+                return
+            }
+            // 未命中磁盘缓存（如远距离拖动）：若开启大缓存且未满，延迟 1.5s 从新位置继续后台落盘
+            if !diskCache.isFull() && reqEnd == nil {
+                session.diskPrefetcher?.start(fromOffset: reqStart, delaySec: 2.5)
+            }
+        }
+
         // 续播前的非零区间探测：只取已完整到达的区间，不为文件中段等待头部下载。
         let readyHead = reqStart > 0 && reqEnd != nil && totalToSend <= 1536 * 1024
             ? activeHeadPrewarm(for: session.itemId)?.readyRange(
@@ -1203,6 +1322,9 @@ final class LocalStreamProxy: @unchecked Sendable {
     ) async {
         let sessShort = String(session.sessionId.prefix(6))
         let itemId = session.itemId
+        if reqEnd == nil, let dc = session.diskCache, !dc.isFull() {
+            session.diskPrefetcher?.start(fromOffset: reqStart, delaySec: 2.5)
+        }
         let streamer = Http11DirectStreamRelay(
             queue: queue,
             session: session,
@@ -2614,6 +2736,7 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
 
                     // 缓存 302 最终直链与元信息
                     let parsedTotal = Self.parseTotalLength(headers: parsed.headers, statusCode: status)
+                    session.diskCache?.updateTotalLength(parsedTotal)
                     PlaybackPrewarmer.shared.redirectCache.put(
                         key: baseURL.absoluteString,
                         entry: PrewarmedRedirectEntry(
@@ -2654,12 +2777,14 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                     let (sent, fbUptime, downstreamFailed, _) = await pumpBody(
                         upstream: upstream,
                         downstream: downstream,
+                        streamBaseOffset: curStart,
                         initialChunk: parsed.leftoverBody,
                         expectedBodyBytes: pumpExpected,
                         capture: session.indexCache?.capture(
                             start: curStart, end: reqEnd, total: session.knownTotalLength,
                             status: status, headers: parsed.headers
                         ),
+                        diskCache: session.diskCache,
                         onFirstByte: onFirstByte
                     )
                     setCurrentUpstream(nil)
@@ -2814,9 +2939,11 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
     private func pumpBody(
         upstream: NWConnection,
         downstream: NWConnection,
+        streamBaseOffset: Int64,
         initialChunk: Data,
         expectedBodyBytes: Int64?,
         capture: MP4IndexCache.Capture?,
+        diskCache: LocalStreamDiskCache?,
         onFirstByte: @escaping @Sendable () -> Void
     ) async -> (Int64, TimeInterval?, Bool, Bool) {
         await withCheckedContinuation { cont in
@@ -2941,6 +3068,7 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                             }
                         }
                         if !slice.isEmpty {
+                            let writeOff = streamBaseOffset + state.receivedBytes
                             capture?.append(slice)
                             state.receivedBytes += Int64(slice.count)
                             state.pendingReportBytes += Int64(slice.count)
@@ -2955,6 +3083,12 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                             }
                             state.inFlightSends += 1
                             chunkToSend = slice
+                            if let dc = diskCache {
+                                // 锁外异步/直接落盘，先记录 offset
+                                state.lock.unlock()
+                                dc.write(offset: writeOff, data: slice)
+                                state.lock.lock()
+                            }
                         }
                         if let expected = expectedBodyBytes, state.receivedBytes >= expected {
                             reachedExpected = true
@@ -3004,6 +3138,7 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                 }
                 if !slice.isEmpty {
                     capture?.append(slice)
+                    diskCache?.write(offset: streamBaseOffset, data: slice)
                     state.lock.lock()
                     state.receivedBytes += Int64(slice.count)
                     state.pendingReportBytes += Int64(slice.count)
