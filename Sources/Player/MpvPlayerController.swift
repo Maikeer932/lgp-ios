@@ -1221,15 +1221,17 @@ final class MpvPlayerController: ObservableObject {
         sbLastProxySampleTime = ProcessInfo.processInfo.systemUptime
         sbZeroSpeedTicks = 0
 
+        let maxCacheEnabled = sessionStore.isPlayerMaxCacheEnabled
         let maxCacheBytes: Int = {
-            if sessionStore.isPlayerMaxCacheEnabled {
+            if maxCacheEnabled {
                 let mb = LgNetworkMonitor.shared.isWiFiOrWired
                     ? sessionStore.playerMaxCacheWifiMb
                     : sessionStore.playerMaxCacheMobileMb
-                return max(20, min(mb, 48)) * 1024 * 1024
+                return max(48, mb) * 1024 * 1024
             }
-            return 24 * 1024 * 1024
+            return 48 * 1024 * 1024
         }()
+        let maxAheadSec: Double = maxCacheEnabled ? 600.0 : 45.0
 
         layer.videoGravity = aspectMode.sbVideoGravity
         layer.isHidden = false
@@ -1412,7 +1414,12 @@ final class MpvPlayerController: ObservableObject {
             }
         )
 
-        let engine = LgSampleBufferEngine(displayLayer: layer, maxBufferBytes: maxCacheBytes, callbacks: callbacks)
+        let engine = LgSampleBufferEngine(
+            displayLayer: layer,
+            maxBufferBytes: maxCacheBytes,
+            maxBufferAheadSec: maxAheadSec,
+            callbacks: callbacks
+        )
         sbEngine = engine
         engine.start(url: url, startSec: startSec, authHeader: authHeader)
     }

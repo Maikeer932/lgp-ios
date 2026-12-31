@@ -115,8 +115,8 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     private var audioBufferQueue: [(sb: CMSampleBuffer, bytes: Int)?] = []
     private var audioQueueHead: Int = 0
     private var queuedBytes: Int = 0
-    private let maxBufferBytes: Int
-    private let maxBufferAheadSec: Double = 30.0
+    private var maxBufferBytes: Int
+    private let maxBufferAheadSec: Double
     private var bufferFullPaused = false
 
     private var progressTimer: DispatchSourceTimer?
@@ -124,9 +124,18 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     private var notificationObservers: [NSObjectProtocol] = []
     private var wasPlayingBeforeInterruption = false
 
-    init(displayLayer: AVSampleBufferDisplayLayer, maxBufferBytes: Int = 24 * 1024 * 1024, callbacks: Callbacks) {
+    init(
+        displayLayer: AVSampleBufferDisplayLayer,
+        maxBufferBytes: Int = 48 * 1024 * 1024,
+        maxBufferAheadSec: Double = 45.0,
+        callbacks: Callbacks
+    ) {
         self.displayLayer = displayLayer
-        self.maxBufferBytes = max(16 * 1024 * 1024, min(maxBufferBytes, 48 * 1024 * 1024))
+        // 根据设备物理内存动态设定安全上限，既让用户“最大缓存”真正生效，又避免触发 iOS Jetsam 强杀
+        let physGB = Double(ProcessInfo.processInfo.physicalMemory) / (1024.0 * 1024.0 * 1024.0)
+        let safeCapMB: Int = physGB >= 5.5 ? 384 : (physGB >= 3.5 ? 256 : 160)
+        self.maxBufferBytes = max(16 * 1024 * 1024, min(maxBufferBytes, safeCapMB * 1024 * 1024))
+        self.maxBufferAheadSec = max(30.0, min(maxBufferAheadSec, 600.0))
         self.callbacks = callbacks
         self.audioFormatDesc = Self.makeFloat32Stereo48kFormatDesc()
         audioRenderer.audioTimePitchAlgorithm = .timeDomain
@@ -246,6 +255,19 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                     self.setPaused(true)
                     self.callbacks.onAutoPaused?()
                 }
+            }
+        )
+
+        // 4. 收到系统内存告警时自动收敛缓冲上限到 32MiB，杜绝大缓存引发 Jetsam 闪退
+        notificationObservers.append(
+            nc.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                self.stateLock.lock()
+                let cap = 32 * 1024 * 1024
+                if self.maxBufferBytes > cap {
+                    self.maxBufferBytes = cap
+                }
+                self.stateLock.unlock()
             }
         )
     }
@@ -445,9 +467,6 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     }
 
     private func drainQueuesToRenderers() {
-        let lowBytes = Int(Double(maxBufferBytes) * 0.50)
-        let lowAhead = maxBufferAheadSec * 0.50
-
         while let dl = displayLayer, dl.isReadyForMoreMediaData {
             stateLock.lock()
             if isStopped {
@@ -459,6 +478,8 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                 break
             }
             queuedBytes = max(0, queuedBytes - item.bytes)
+            let lowBytes = Int(Double(maxBufferBytes) * 0.70)
+            let lowAhead = maxBufferAheadSec * 0.70
             if bufferFullPaused && queuedBytes <= lowBytes && (lastQueuedVideoPtsSec - currentPlaybackPosSec) <= lowAhead {
                 bufferFullPaused = false
                 wakeDemuxerLocked()
@@ -486,6 +507,8 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                 break
             }
             queuedBytes = max(0, queuedBytes - item.bytes)
+            let lowBytes = Int(Double(maxBufferBytes) * 0.70)
+            let lowAhead = maxBufferAheadSec * 0.70
             if bufferFullPaused && queuedBytes <= lowBytes && (lastQueuedVideoPtsSec - currentPlaybackPosSec) <= lowAhead {
                 bufferFullPaused = false
                 wakeDemuxerLocked()
@@ -647,10 +670,11 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                 notifyBuffering(true)
             }
 
-            let lowBytes = Int(Double(maxBufferBytes) * 0.50)
-            let lowAhead = maxBufferAheadSec * 0.50
             var shouldSleep = false
             stateLock.lock()
+            let curMaxBytes = maxBufferBytes
+            let lowBytes = Int(Double(curMaxBytes) * 0.70)
+            let lowAhead = maxBufferAheadSec * 0.70
             if !isStopped && seekRequestedSec == nil && audioTrackSwitchStreamIdx == nil && !subtitleTrackSwitchRequested {
                 let liveAhead = lastQueuedVideoPtsSec - currentPlaybackPosSec
                 if bufferFullPaused {
@@ -660,7 +684,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                     } else {
                         bufferFullPaused = false
                     }
-                } else if queuedBytes >= maxBufferBytes || liveAhead >= maxBufferAheadSec {
+                } else if queuedBytes >= curMaxBytes || liveAhead >= maxBufferAheadSec {
                     bufferFullPaused = true
                     demuxSleeping = true
                     shouldSleep = true
