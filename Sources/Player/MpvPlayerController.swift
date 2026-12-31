@@ -65,6 +65,8 @@ final class MpvPlayerController: ObservableObject {
     var isControlsOverlayVisible: Bool = true
     private var sbLastUiPosPublishTime: TimeInterval = 0
     private var sbLatestBufferedEndSec: Double = 0
+    private var sbSeekHoldTargetSec: Double? = nil
+    private var sbSeekHoldDeadline: TimeInterval = 0
     let activeRenderPreset: PlayerRenderPreset
     private let swapchainCounter = ThreadSafeIntCounter()
     private let vdLogLock = NSLock()
@@ -414,6 +416,10 @@ final class MpvPlayerController: ObservableObject {
                 self.reportProgressIfAllowed(isEvent: true)
             }
         } else if isUsingSampleBufferEngine, let engine = sbEngine {
+            // 锁定进度条目标 1.2s，防止松手前已在途的旧 onProgress 回写导致进度条先弹回旧位置再跳过去
+            sbSeekHoldTargetSec = clamped
+            sbSeekHoldDeadline = ProcessInfo.processInfo.systemUptime + 1.2
+            sbLastUiPosPublishTime = ProcessInfo.processInfo.systemUptime
             engine.seek(toSeconds: clamped)
             updateNativeSubtitleForPosition(clamped)
             seekProgressReportTask?.cancel()
@@ -1325,14 +1331,30 @@ final class MpvPlayerController: ObservableObject {
             onProgress: { [weak self] pos, bufEnd in
                 Task { @MainActor [weak self] in
                     guard let self, self.isUsingSampleBufferEngine, !self.isShuttingDown else { return }
+                    let now = ProcessInfo.processInfo.systemUptime
+                    // 若刚刚执行过 seek，在 1.2s 窗口内丢弃明显属于旧位置的在途回调，彻底杜绝松手回弹
+                    if let holdTarget = self.sbSeekHoldTargetSec {
+                        if abs(pos - holdTarget) <= 6.0 || now >= self.sbSeekHoldDeadline {
+                            self.sbSeekHoldTargetSec = nil
+                        } else {
+                            return
+                        }
+                    }
                     self.latestRawPositionSeconds = pos
                     var effectiveBufEnd = bufEnd
-                    if self.durationSeconds > 1.0,
-                       let diskFrac = LocalStreamProxy.shared.diskCacheBufferFraction(
-                           itemId: self.itemId,
-                           approxFraction: pos / self.durationSeconds
-                       ) {
-                        effectiveBufEnd = max(effectiveBufEnd, diskFrac * self.durationSeconds)
+                    if self.durationSeconds > 1.0 {
+                        let frac = pos / self.durationSeconds
+                        LocalStreamProxy.shared.updateDiskCachePlaybackProgress(
+                            itemId: self.itemId,
+                            fraction: frac,
+                            durationSec: self.durationSeconds
+                        )
+                        if let diskFrac = LocalStreamProxy.shared.diskCacheBufferFraction(
+                            itemId: self.itemId,
+                            approxFraction: frac
+                        ) {
+                            effectiveBufEnd = max(effectiveBufEnd, diskFrac * self.durationSeconds)
+                        }
                     }
                     self.sbLatestBufferedEndSec = effectiveBufEnd
                     // 字幕保持 0.25s 精度查表（仅文案真正变更时才改 @Published nativeSubtitleText）
@@ -1340,7 +1362,6 @@ final class MpvPlayerController: ObservableObject {
 
                     // 降低全屏无控制栏时的 SwiftUI 重绘频率：控制栏隐藏且无诊断浮层时每 2s 同步一次进度，
                     // 控制栏或诊断浮层展开时保持 0.5s 丝滑刷新，彻底消除 4Hz 全屏视图树重建发热
-                    let now = ProcessInfo.processInfo.systemUptime
                     let uiInterval: TimeInterval = (self.isControlsOverlayVisible || self.isDiagOverlayVisible) ? 0.5 : 2.0
                     if now - self.sbLastUiPosPublishTime >= uiInterval {
                         self.sbLastUiPosPublishTime = now

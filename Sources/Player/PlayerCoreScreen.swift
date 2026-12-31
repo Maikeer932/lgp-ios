@@ -1361,32 +1361,39 @@ private struct PlayerSeekBar: View {
             let w = max(geo.size.width, 1)
             let thumbX = w * fraction
             let bufW = w * bufferedFraction
-            let trackH: CGFloat = isDragging ? 10 : 6
+            let trackH: CGFloat = isDragging ? 8 : 5
+            let knobSize: CGFloat = isDragging ? 16 : 12
             ZStack(alignment: .leading) {
                 // 未缓冲底轨 白 16%
                 Capsule(style: .continuous)
                     .fill(Color.white.opacity(0.16))
-                    .frame(height: trackH)
+                    .frame(width: w, height: trackH)
 
                 // 已缓冲段 白 55%
                 if bufW > 0 {
                     Capsule(style: .continuous)
                         .fill(Color.white.opacity(0.55))
-                        .frame(width: bufW, height: trackH)
+                        .frame(width: min(w, bufW), height: trackH)
                 }
 
                 // 已播放段 白 96%
                 if thumbX > 0 {
                     Capsule(style: .continuous)
                         .fill(Color.white.opacity(0.96))
-                        .frame(width: thumbX, height: trackH)
+                        .frame(width: min(w, thumbX), height: trackH)
                 }
+
+                // 跟手拖动手柄圆点（指哪打哪，不随动画偏移）
+                Circle()
+                    .fill(Color.white)
+                    .shadow(color: .black.opacity(0.45), radius: 2, x: 0, y: 1)
+                    .frame(width: knobSize, height: knobSize)
+                    .offset(x: min(max(0, thumbX - knobSize / 2), max(0, w - knobSize)))
             }
-            .animation(.easeOut(duration: 0.14), value: isDragging)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .frame(width: w, height: 44, alignment: .leading)
             .contentShape(Rectangle())
             .highPriorityGesture(
-                DragGesture(minimumDistance: 0)
+                DragGesture(minimumDistance: 0, coordinateSpace: .named("lg_seek_bar"))
                     .updating($isDragging) { _, active, _ in active = true }
                     .onChanged { g in
                         let pct = min(max(Double(g.location.x / w), 0), 1)
@@ -1398,6 +1405,7 @@ private struct PlayerSeekBar: View {
                     }
             )
         }
+        .coordinateSpace(name: "lg_seek_bar")
         .frame(height: 44)
         // 系统中断拖动时不会调用 onEnded，清除预览且不提交跳转。
         .onChange(of: isDragging) { active in

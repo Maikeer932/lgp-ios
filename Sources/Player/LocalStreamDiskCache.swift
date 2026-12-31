@@ -341,6 +341,10 @@ final class SingleDiskStreamProducer: @unchecked Sendable {
     private var activeRangeStart: Int64 = -1
     private var activeCursor: Int64 = -1
     private var didRefreshAuth = false
+    /// 当前播放进度大致字节偏移（由播放器每秒同步），用于像 MPV `demuxer-readahead-secs=90` 一样限制前向领先，避免一口气狂下 2GB 烤热 Wi-Fi 射频
+    private var playbackByteOffset: Int64 = 0
+    /// 前向最大领先字节（默认按 90 秒动态估算，钳制在 96MiB~200MiB，拉满即断连让 Wi-Fi 彻底休眠；已播过数据仍全量留在 2GB 磁盘缓存内）
+    private var maxAheadBytes: Int64 = 128 * 1024 * 1024
 
     init(
         diskCache: LocalStreamDiskCache,
@@ -360,10 +364,42 @@ final class SingleDiskStreamProducer: @unchecked Sendable {
         self.isSessionActive = isSessionActive
     }
 
+    func updatePlaybackProgress(fraction: Double, durationSec: Double) {
+        guard let total = diskCache.currentTotalLength(), total > 0 else { return }
+        let clampedFrac = min(max(fraction, 0.0), 1.0)
+        let curByte = Int64(Double(total) * clampedFrac)
+        let dynamicAhead: Int64 = {
+            if durationSec > 30.0 {
+                let bytesPerSec = Double(total) / durationSec
+                let ninetySec = Int64(bytesPerSec * 90.0)
+                return min(max(ninetySec, 96 * 1024 * 1024), 200 * 1024 * 1024)
+            }
+            return 128 * 1024 * 1024
+        }()
+        var shouldResumeFrom: Int64? = nil
+        lock.lock()
+        playbackByteOffset = curByte
+        maxAheadBytes = min(dynamicAhead, diskCache.maxBytes)
+        let aheadCap = maxAheadBytes
+        let isIdle = (runTask == nil && !cancelled)
+        lock.unlock()
+
+        // 若此前因前向领先 90s 休眠了，现在领先降到 45s（50%）以下则自动唤醒补拉一波
+        if isIdle && !diskCache.isFull() {
+            let cachedEnd = diskCache.contiguousCachedEnd(from: curByte)
+            if cachedEnd < total && (cachedEnd - curByte) < (aheadCap / 2) {
+                shouldResumeFrom = cachedEnd
+            }
+        }
+        if let resumeOff = shouldResumeFrom {
+            ensureStreaming(from: resumeOff)
+        }
+    }
+
     /// 确保唯一上游流正在覆盖 `offset`（或马上会拉到 `offset`）：
     /// - 若当前已有活跃流且正在 `offset` 附近（向前 8MB 内）推进，复用原流绝不重建；
     /// - 若用户大幅拖动到新区间且未命中磁盘缓存，立刻取消旧流并切到新偏移续拉（保留旧磁盘数据不清空）。
-    func ensureStreaming(from offset: Int64) {
+    func ensureStreaming(from offset: Int64, forceAdvanceWindow: Bool = false) {
         let nextUncached = diskCache.nextUncachedOffset(from: max(0, offset))
         if let total = diskCache.currentTotalLength(), nextUncached >= total {
             return
@@ -374,6 +410,15 @@ final class SingleDiskStreamProducer: @unchecked Sendable {
 
         lock.lock()
         if cancelled {
+            lock.unlock()
+            return
+        }
+        if forceAdvanceWindow && offset > playbackByteOffset {
+            playbackByteOffset = offset
+        }
+        // 已满足前向 90 秒领先水位：直接休眠不建连，省电降发热
+        let aheadTarget = max(playbackByteOffset, max(0, offset)) + maxAheadBytes
+        if !forceAdvanceWindow && nextUncached >= aheadTarget {
             lock.unlock()
             return
         }
@@ -508,7 +553,10 @@ final class SingleDiskStreamProducer: @unchecked Sendable {
                 }
 
                 let reqEnd: Int64 = {
-                    let budgetEnd = cursor + remainingBudget - 1
+                    lock.lock()
+                    let aheadLimit = max(playbackByteOffset, startOffset) + maxAheadBytes
+                    lock.unlock()
+                    let budgetEnd = min(cursor + remainingBudget - 1, aheadLimit - 1)
                     if let total = diskCache.currentTotalLength() {
                         return min(budgetEnd, total - 1)
                     }

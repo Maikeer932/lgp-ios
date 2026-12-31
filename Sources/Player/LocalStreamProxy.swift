@@ -618,6 +618,14 @@ final class LocalStreamProxy: @unchecked Sendable {
         return (activeUpstreamTasks.count, upstreamBytesByItem[itemId] ?? 0)
     }
 
+    /// 同步播放进度给磁盘缓存生产者（对齐 MPV `demuxer-readahead-secs=90`，超前 90s 自动断连让 Wi-Fi 休眠降发热）。
+    func updateDiskCachePlaybackProgress(itemId: String, fraction: Double, durationSec: Double) {
+        lock.lock()
+        let producer = sessions.values.first(where: { $0.itemId == itemId && $0.diskProducer != nil })?.diskProducer
+        lock.unlock()
+        producer?.updatePlaybackProgress(fraction: fraction, durationSec: durationSec)
+    }
+
     /// 返回当前影片磁盘大缓存从 `approxFraction` 所在字节起的连续已缓存进度比例（0...1），未启用返回 nil。
     func diskCacheBufferFraction(itemId: String, approxFraction: Double) -> Double? {
         lock.lock()
@@ -1260,9 +1268,17 @@ final class LocalStreamProxy: @unchecked Sendable {
                         return
                     }
                     if diskCache.isProducerEndedOrClosed() {
+                        // 若因前向 90s 休眠退出但播放器已追到此处，立刻推进窗口并唤醒续拉
+                        if isSessionActive(session.sessionId) && isConnectionActive(conn) && !diskCache.isFull() {
+                            diskProducer.ensureStreaming(from: cursor, forceAdvanceWindow: true)
+                            if !diskCache.isProducerEndedOrClosed() {
+                                await diskCache.waitForNewData(at: cursor)
+                                continue
+                            }
+                        }
                         break
                     }
-                    diskProducer.ensureStreaming(from: cursor)
+                    diskProducer.ensureStreaming(from: cursor, forceAdvanceWindow: true)
                     await diskCache.waitForNewData(at: cursor)
                 }
                 closeConnection(conn)
