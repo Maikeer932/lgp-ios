@@ -107,12 +107,12 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     private var currentPlaybackPosSec: Double = 0
     private var isBufferingState = true
 
-    // Bounded sample queues guarded by stateLock (byte-budgeted so high-speed buffering reaches 30-90s ahead)
+    // Bounded sample queues guarded by stateLock (moderate budget avoids CPU/thermal spikes)
     private var videoBufferQueue: [(sb: CMSampleBuffer, bytes: Int)] = []
     private var audioBufferQueue: [(sb: CMSampleBuffer, bytes: Int)] = []
     private var queuedBytes: Int = 0
     private let maxBufferBytes: Int
-    private let maxBufferAheadSec: Double = 90.0
+    private let maxBufferAheadSec: Double = 40.0
     private var bufferFullPaused = false
 
     private var progressTimer: DispatchSourceTimer?
@@ -120,9 +120,9 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     private var notificationObservers: [NSObjectProtocol] = []
     private var wasPlayingBeforeInterruption = false
 
-    init(displayLayer: AVSampleBufferDisplayLayer, maxBufferBytes: Int = 48 * 1024 * 1024, callbacks: Callbacks) {
+    init(displayLayer: AVSampleBufferDisplayLayer, maxBufferBytes: Int = 32 * 1024 * 1024, callbacks: Callbacks) {
         self.displayLayer = displayLayer
-        self.maxBufferBytes = max(24 * 1024 * 1024, min(maxBufferBytes, 160 * 1024 * 1024))
+        self.maxBufferBytes = max(16 * 1024 * 1024, min(maxBufferBytes, 64 * 1024 * 1024))
         self.callbacks = callbacks
         self.audioFormatDesc = Self.makeFloat32Stereo48kFormatDesc()
         audioRenderer.audioTimePitchAlgorithm = .timeDomain
@@ -608,6 +608,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                     var startPtsSec: Double = outPkt.pts_sec
                     let pktBytes = Int(outPkt.size)
                     stateLock.lock()
+                    let wasEmpty = videoBufferQueue.isEmpty
                     videoBufferQueue.append((sb, pktBytes))
                     queuedBytes += pktBytes
                     if outPkt.pts_sec > lastQueuedVideoPtsSec {
@@ -639,7 +640,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                             }
                         }
                         notifyBuffering(false)
-                    } else if clockRunningNow {
+                    } else if clockRunningNow && wasEmpty {
                         kickRenderersIfNeeded()
                     }
                 }
@@ -654,11 +655,12 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                    ) {
                     let pktBytes = Int(outPkt.size)
                     stateLock.lock()
+                    let wasAudioEmpty = audioBufferQueue.isEmpty
                     audioBufferQueue.append((sb, pktBytes))
                     queuedBytes += pktBytes
                     let clockRunningNow = startedClock
                     stateLock.unlock()
-                    if clockRunningNow {
+                    if clockRunningNow && wasAudioEmpty {
                         kickRenderersIfNeeded()
                     }
                 }
@@ -881,7 +883,9 @@ final class LgSampleBufferEngine: @unchecked Sendable {
         isKeyFrame: Bool,
         convertAnnexB: Bool
     ) -> CMSampleBuffer? {
-        let payloadData: Data
+        // 零中间 Swift Data 拷贝：MP4/MKV 标准 AVCC/HVCC 包直接单次拷入 CMBlockBuffer，大幅降低 4K 功耗与发热
+        let totalLen: Int
+        var blockBuffer: CMBlockBuffer?
         if convertAnnexB {
             let nals = splitAnnexBNalUnits(ptr: data, size: size)
             var avcc = Data(capacity: size + 16)
@@ -891,36 +895,46 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                 avcc.append(nal)
             }
             guard !avcc.isEmpty else { return nil }
-            payloadData = avcc
+            totalLen = avcc.count
+            let bbStatus = CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault,
+                memoryBlock: nil,
+                blockLength: totalLen,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: totalLen,
+                flags: kCMBlockBufferAssureMemoryNowFlag,
+                blockBufferOut: &blockBuffer
+            )
+            guard bbStatus == kCMBlockBufferNoErr, let bb = blockBuffer else { return nil }
+            let copyStatus = avcc.withUnsafeBytes { rawBuf -> OSStatus in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return CMBlockBufferReplaceDataBytes(with: base, blockBuffer: bb, offsetIntoDestination: 0, dataLength: totalLen)
+            }
+            guard copyStatus == kCMBlockBufferNoErr else { return nil }
         } else {
-            payloadData = Data(bytes: data, count: size)
-        }
-
-        let totalLen = payloadData.count
-        var blockBuffer: CMBlockBuffer?
-        let bbStatus = CMBlockBufferCreateWithMemoryBlock(
-            allocator: kCFAllocatorDefault,
-            memoryBlock: nil,
-            blockLength: totalLen,
-            blockAllocator: kCFAllocatorDefault,
-            customBlockSource: nil,
-            offsetToData: 0,
-            dataLength: totalLen,
-            flags: kCMBlockBufferAssureMemoryNowFlag,
-            blockBufferOut: &blockBuffer
-        )
-        guard bbStatus == kCMBlockBufferNoErr, let bb = blockBuffer else { return nil }
-
-        let copyStatus = payloadData.withUnsafeBytes { rawBuf -> OSStatus in
-            guard let base = rawBuf.baseAddress else { return -1 }
-            return CMBlockBufferReplaceDataBytes(
-                with: base,
+            totalLen = size
+            let bbStatus = CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault,
+                memoryBlock: nil,
+                blockLength: totalLen,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: totalLen,
+                flags: kCMBlockBufferAssureMemoryNowFlag,
+                blockBufferOut: &blockBuffer
+            )
+            guard bbStatus == kCMBlockBufferNoErr, let bb = blockBuffer else { return nil }
+            guard CMBlockBufferReplaceDataBytes(
+                with: data,
                 blockBuffer: bb,
                 offsetIntoDestination: 0,
                 dataLength: totalLen
-            )
+            ) == kCMBlockBufferNoErr else { return nil }
         }
-        guard copyStatus == kCMBlockBufferNoErr else { return nil }
+        guard let bb = blockBuffer else { return nil }
 
         var timing = CMSampleTimingInfo(
             duration: durationSec > 0 ? CMTime(seconds: durationSec, preferredTimescale: 90_000) : .invalid,

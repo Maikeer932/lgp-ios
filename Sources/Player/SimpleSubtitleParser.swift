@@ -6,7 +6,9 @@ struct SimpleSubtitleCue: Equatable, Sendable {
     let text: String
 }
 
-/// 轻量 SRT / WebVTT / ASS / SSA 外挂字幕解析器（支持 UTF-8 / UTF-16 / GB18030 自动解码）。
+/// 工业级 SRT / WebVTT / ASS / SSA 外挂字幕解析器：
+/// - 自动识别 UTF-8(含BOM) / UTF-16 / GB18030(GBK)
+/// - SRT/VTT 采用逐行状态机（不依赖 `\n\n` 分块，兼容无空行、带空格空行、箭头无空格、各种小数点/逗号毫秒格式）
 enum SimpleSubtitleParser {
     static func decodeText(from fileURL: URL) -> String? {
         guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else { return nil }
@@ -14,7 +16,7 @@ enum SimpleSubtitleParser {
             return utf8.hasPrefix("\u{FEFF}") ? String(utf8.dropFirst()) : utf8
         }
         if let utf16 = String(data: data, encoding: .utf16) {
-            return utf16
+            return utf16.hasPrefix("\u{FEFF}") ? String(utf16.dropFirst()) : utf16
         }
         let gb18030 = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
         if let gb = String(data: data, encoding: String.Encoding(rawValue: gb18030)) {
@@ -25,44 +27,74 @@ enum SimpleSubtitleParser {
 
     static func parse(content: String) -> [SimpleSubtitleCue] {
         let normalized = content
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
 
-        // Detect ASS / SSA format
         if normalized.contains("[Events]") || normalized.contains("\nDialogue:") || normalized.hasPrefix("Dialogue:") {
             let assCues = parseASS(normalized)
             if !assCues.isEmpty { return assCues }
         }
-        return parseSRTOrVTT(normalized)
+        return parseSRTOrVTTLineByLine(normalized)
     }
 
-    private static func parseSRTOrVTT(_ normalized: String) -> [SimpleSubtitleCue] {
-        let blocks = normalized.components(separatedBy: "\n\n")
-        var cues: [SimpleSubtitleCue] = []
-        cues.reserveCapacity(blocks.count)
-
-        for block in blocks {
-            let lines = block
-                .split(separator: "\n", omittingEmptySubsequences: false)
-                .map { String($0).trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
-            guard !lines.isEmpty else { continue }
-
-            guard let arrowIdx = lines.firstIndex(where: { $0.contains("-->") }) else { continue }
-            let timeLine = lines[arrowIdx]
-            let parts = timeLine.components(separatedBy: "-->")
-            guard parts.count >= 2,
-                  let start = parseTimestamp(parts[0]),
-                  let end = parseTimestamp(parts[1].components(separatedBy: .whitespaces).first ?? parts[1]),
-                  end > start else { continue }
-
-            let textLines = lines[(arrowIdx + 1)...]
-                .map { stripTags($0) }
-                .filter { !$0.isEmpty }
-            guard !textLines.isEmpty else { continue }
-            cues.append(SimpleSubtitleCue(startSec: start, endSec: end, text: textLines.joined(separator: "\n")))
+    /// 逐行状态机解析 SRT / WebVTT：完全不依赖 `\n\n` 分隔，兼容带空格空行、无空行、非标毫秒等各种野生中文字幕。
+    private static func parseSRTOrVTTLineByLine(_ normalized: String) -> [SimpleSubtitleCue] {
+        let rawLines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map {
+            String($0).trimmingCharacters(in: .whitespaces)
         }
+        var cues: [SimpleSubtitleCue] = []
+        cues.reserveCapacity(rawLines.count / 3)
+
+        var curStart: Double? = nil
+        var curEnd: Double? = nil
+        var curTextLines: [String] = []
+
+        func flushCurrent(dropTrailingIndexLine: Bool) {
+            guard let s = curStart, let e = curEnd else {
+                curTextLines.removeAll(keepingCapacity: true)
+                return
+            }
+            var lines = curTextLines
+            // 如果下一条时间轴前紧跟着纯数字序号行（无空行分隔的 SRT），将其剥离
+            if dropTrailingIndexLine, let last = lines.last, !last.isEmpty, last.allSatisfy(\.isNumber) {
+                lines.removeLast()
+            }
+            let cleaned = lines.map { stripTags($0) }.filter { !$0.isEmpty }
+            if !cleaned.isEmpty && e > s {
+                cues.append(SimpleSubtitleCue(startSec: s, endSec: e, text: cleaned.joined(separator: "\n")))
+            }
+            curStart = nil
+            curEnd = nil
+            curTextLines.removeAll(keepingCapacity: true)
+        }
+
+        for line in rawLines {
+            if line.contains("-->"), let (s, e) = parseTimeRangeLine(line) {
+                flushCurrent(dropTrailingIndexLine: true)
+                curStart = s
+                curEnd = e
+            } else if line.isEmpty {
+                if curStart != nil {
+                    flushCurrent(dropTrailingIndexLine: false)
+                }
+            } else if curStart != nil {
+                curTextLines.append(line)
+            }
+        }
+        flushCurrent(dropTrailingIndexLine: false)
         return cues.sorted { $0.startSec < $1.startSec }
+    }
+
+    private static func parseTimeRangeLine(_ line: String) -> (Double, Double)? {
+        guard let arrowRange = line.range(of: "-->") else { return nil }
+        let left = String(line[..<arrowRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+        let rightFull = String(line[arrowRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+        let right = rightFull.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? rightFull
+        guard let start = parseTimestamp(left), let end = parseTimestamp(right), end > start else {
+            return nil
+        }
+        return (start, end)
     }
 
     private static func parseASS(_ normalized: String) -> [SimpleSubtitleCue] {
@@ -71,7 +103,6 @@ enum SimpleSubtitleParser {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             guard line.hasPrefix("Dialogue:") else { continue }
             let payload = String(line.dropFirst("Dialogue:".count)).trimmingCharacters(in: .whitespaces)
-            // Standard ASS Dialogue: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text (9 commas before Text)
             let fields = splitAssFields(payload, maxFields: 10)
             guard fields.count >= 10,
                   let start = parseTimestamp(fields[1]),
@@ -130,6 +161,7 @@ enum SimpleSubtitleParser {
         let cleaned = raw
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: ",", with: ".")
+            .replacingOccurrences(of: "：", with: ":")
         let parts = cleaned.split(separator: ":")
         if parts.count == 3 {
             guard let h = Double(parts[0]), let m = Double(parts[1]), let s = Double(parts[2]) else { return nil }

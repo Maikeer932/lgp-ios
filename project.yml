@@ -34,8 +34,8 @@ targets:
       path: Resources/Info.plist
       properties:
         CFBundleDisplayName: LGplayer
-        CFBundleShortVersionString: "0.5.17"
-        CFBundleVersion: "18"
+        CFBundleShortVersionString: "0.5.18"
+        CFBundleVersion: "19"
         CADisableMinimumFrameDurationOnPhone: true
         UIBackgroundModes:
           - audio
@@ -52,8 +52,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.liuguang.player
-        MARKETING_VERSION: "0.5.17"
-        CURRENT_PROJECT_VERSION: "18"
+        MARKETING_VERSION: "0.5.18"
+        CURRENT_PROJECT_VERSION: "19"
         SWIFT_VERSION: "5.9"
         SWIFT_OBJC_BRIDGING_HEADER: "Sources/Player/LgFFmpegBridge.h"
         TARGETED_DEVICE_FAMILY: "1,2"

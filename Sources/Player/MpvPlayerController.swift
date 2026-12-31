@@ -94,6 +94,8 @@ final class MpvPlayerController: ObservableObject {
     private let mpvCommandQueue = DispatchQueue(label: "com.liuguang.player.mpv.commands", qos: .userInitiated)
     private var isShuttingDown = false
     private var attachedLayer: CAMetalLayer?
+    private var mpvInitialized = false
+    private var pendingMpvLoadAfterInit: (url: String, startSec: Double, readahead: String, authHeader: String, shouldSetAuth: Bool)? = nil
     private weak var sampleBufferLayer: AVSampleBufferDisplayLayer?
     private var sbEngine: LgSampleBufferEngine?
     private var sbFallbackMpvParams: (url: String, startSec: Double, readahead: String, authHeader: String, shouldSetAuth: Bool)? = nil
@@ -266,11 +268,49 @@ final class MpvPlayerController: ObservableObject {
         configureAudioSession()
         updateIdleTimer()
 
-        // 主线程仅取 CAMetalLayer 指针与轻量配置，mpv_create + 40+ 参数 + mpv_initialize 全在后台队列执行
-        let wid = Int64(Int(bitPattern: Unmanaged.passUnretained(layer).toOpaque()))
-        let decodeMode = sessionStore.decodeMode
-        let caPath = Bundle.main.path(forResource: "cacert", ofType: "pem")
-        initMpvAsyncAndRunLoop(wid: wid, decodeMode: decodeMode, caPath: caPath)
+        // 0.5.18：不再提前无条件启动 libmpv + MoltenVK（彻底消除走原生直出内核时的双引擎并发发热）；
+        // 直接启动 startPlayback，仅在需要走 MPVKit 兜底时才按需懒初始化 libmpv。
+        Task { [weak self] in
+            await self?.startPlayback(forceFresh: false, reason: .startPlayback)
+        }
+    }
+
+    private func ensureMpvInitializedAndLoad(
+        url: String,
+        startSec: Double,
+        readahead: String,
+        authHeader: String,
+        shouldSetAuth: Bool
+    ) {
+        guard !isShuttingDown, let layer = attachedLayer else { return }
+        if let handle = mpv {
+            let aspectProps = aspectMode.mpvProperties
+            let playSeq = e2ePlaySeq
+            mpvCommandQueue.async {
+                Self.assertNotMainThread("mpv_load_ready")
+                Self.setStringAsyncOnQueue(handle: handle, name: "demuxer-readahead-secs", value: readahead)
+                Self.setStringAsyncOnQueue(handle: handle, name: "keepaspect", value: aspectProps.keepaspect)
+                Self.setStringAsyncOnQueue(handle: handle, name: "panscan", value: aspectProps.panscan)
+                Self.setStringAsyncOnQueue(handle: handle, name: "video-aspect-override", value: aspectProps.aspectOverride)
+                Self.setStringAsyncOnQueue(handle: handle, name: "video-unscaled", value: aspectProps.unscaled)
+                if shouldSetAuth {
+                    MpvHeaderPropertyHelper.setSingleHttpHeader(handle, headerLine: "X-Emby-Authorization: \(authHeader)")
+                }
+                let startStr = startSec > 1.0 ? "+\(Int64(startSec))" : "none"
+                Self.setStringAsyncOnQueue(handle: handle, name: "start", value: startStr)
+                Self.executeCommandAsyncOnQueue(handle: handle, args: ["loadfile", url, "replace"])
+                E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .loadfileSent)
+            }
+            return
+        }
+        pendingMpvLoadAfterInit = (url: url, startSec: startSec, readahead: readahead, authHeader: authHeader, shouldSetAuth: shouldSetAuth)
+        if !mpvInitialized {
+            mpvInitialized = true
+            let wid = Int64(Int(bitPattern: Unmanaged.passUnretained(layer).toOpaque()))
+            let decodeMode = sessionStore.decodeMode
+            let caPath = Bundle.main.path(forResource: "cacert", ofType: "pem")
+            initMpvAsyncAndRunLoop(wid: wid, decodeMode: decodeMode, caPath: caPath)
+        }
     }
 
     func retry() {
@@ -1060,29 +1100,18 @@ final class MpvPlayerController: ObservableObject {
                     startSec: mpvStartSec,
                     authHeader: shouldSetMpvAuthHeader ? authHeader : nil
                 )
-            } else if let handle = mpv {
+            } else {
                 teardownSampleBufferEngine()
-                let playSeq = e2ePlaySeq
-                let aspectProps = aspectMode.mpvProperties
                 if stageLoadfileSentMs < 0 {
                     stageLoadfileSentMs = elapsedMsSinceStartup()
                 }
-                mpvCommandQueue.async {
-                    Self.assertNotMainThread("startPlayback_configure")
-                    Self.setStringAsyncOnQueue(handle: handle, name: "demuxer-readahead-secs", value: initialReadahead)
-                    Self.setStringAsyncOnQueue(handle: handle, name: "keepaspect", value: aspectProps.keepaspect)
-                    Self.setStringAsyncOnQueue(handle: handle, name: "panscan", value: aspectProps.panscan)
-                    Self.setStringAsyncOnQueue(handle: handle, name: "video-aspect-override", value: aspectProps.aspectOverride)
-                    Self.setStringAsyncOnQueue(handle: handle, name: "video-unscaled", value: aspectProps.unscaled)
-                    if shouldSetMpvAuthHeader {
-                        // 不走中转时用 MPV_FORMAT_NODE_ARRAY 原样设置单条 HTTP 头，避免 Device="iPhone17,1" 逗号被拆分
-                        MpvHeaderPropertyHelper.setSingleHttpHeader(handle, headerLine: "X-Emby-Authorization: \(authHeader)")
-                    }
-                    let startStr = mpvStartSec > 1.0 ? "+\(Int64(mpvStartSec))" : "none"
-                    Self.setStringAsyncOnQueue(handle: handle, name: "start", value: startStr)
-                    Self.executeCommandAsyncOnQueue(handle: handle, args: ["loadfile", finalPlayURL, "replace"])
-                    E2ETraceBuffer.markPlayerStage(seq: playSeq, stage: .loadfileSent)
-                }
+                ensureMpvInitializedAndLoad(
+                    url: finalPlayURL,
+                    startSec: mpvStartSec,
+                    readahead: initialReadahead,
+                    authHeader: authHeader,
+                    shouldSetAuth: shouldSetMpvAuthHeader
+                )
             }
 
             // 后台下载外挂字幕并 sub-add
@@ -1181,9 +1210,9 @@ final class MpvPlayerController: ObservableObject {
                 let mb = LgNetworkMonitor.shared.isWiFiOrWired
                     ? sessionStore.playerMaxCacheWifiMb
                     : sessionStore.playerMaxCacheMobileMb
-                return max(48, min(mb, 160)) * 1024 * 1024
+                return max(24, min(mb, 64)) * 1024 * 1024
             }
-            return 48 * 1024 * 1024
+            return 32 * 1024 * 1024
         }()
 
         layer.videoGravity = aspectMode.sbVideoGravity
@@ -1441,22 +1470,14 @@ final class MpvPlayerController: ObservableObject {
         let params = sbFallbackMpvParams
         sbFallbackMpvParams = nil
         teardownSampleBufferEngine()
-        guard let params, let handle = mpv, !isShuttingDown else { return }
-        let aspectProps = aspectMode.mpvProperties
-        mpvCommandQueue.async {
-            Self.assertNotMainThread("fallback_sb_to_mpv")
-            Self.setStringAsyncOnQueue(handle: handle, name: "demuxer-readahead-secs", value: params.readahead)
-            Self.setStringAsyncOnQueue(handle: handle, name: "keepaspect", value: aspectProps.keepaspect)
-            Self.setStringAsyncOnQueue(handle: handle, name: "panscan", value: aspectProps.panscan)
-            Self.setStringAsyncOnQueue(handle: handle, name: "video-aspect-override", value: aspectProps.aspectOverride)
-            Self.setStringAsyncOnQueue(handle: handle, name: "video-unscaled", value: aspectProps.unscaled)
-            if params.shouldSetAuth {
-                MpvHeaderPropertyHelper.setSingleHttpHeader(handle, headerLine: "X-Emby-Authorization: \(params.authHeader)")
-            }
-            let startStr = params.startSec > 1.0 ? "+\(Int64(params.startSec))" : "none"
-            Self.setStringAsyncOnQueue(handle: handle, name: "start", value: startStr)
-            Self.executeCommandAsyncOnQueue(handle: handle, args: ["loadfile", params.url, "replace"])
-        }
+        guard let params, !isShuttingDown else { return }
+        ensureMpvInitializedAndLoad(
+            url: params.url,
+            startSec: params.startSec,
+            readahead: params.readahead,
+            authHeader: params.authHeader,
+            shouldSetAuth: params.shouldSetAuth
+        )
     }
 
     private func teardownSampleBufferEngine() {
@@ -1692,7 +1713,16 @@ final class MpvPlayerController: ObservableObject {
                     return
                 }
                 self.mpv = handle
-                await self.startPlayback(forceFresh: false, reason: .startPlayback)
+                if let pending = self.pendingMpvLoadAfterInit {
+                    self.pendingMpvLoadAfterInit = nil
+                    self.ensureMpvInitializedAndLoad(
+                        url: pending.url,
+                        startSec: pending.startSec,
+                        readahead: pending.readahead,
+                        authHeader: pending.authHeader,
+                        shouldSetAuth: pending.shouldSetAuth
+                    )
+                }
             }
 
             // 事件循环（独占 mpvQueue）
