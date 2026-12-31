@@ -106,6 +106,12 @@ final class LocalStreamDiskCache: @unchecked Sendable {
         return isClosed || producerEnded
     }
 
+    func hasWaiters() -> Bool {
+        metaLock.lock()
+        defer { metaLock.unlock() }
+        return !waiters.isEmpty
+    }
+
     /// 真正无泄漏的信号等待：等待 `offset` 处出现新数据或生产者结束，绝不 double-resume。
     func waitForNewData(at offset: Int64) async {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
@@ -604,52 +610,80 @@ final class SingleDiskStreamProducer: @unchecked Sendable {
 
                 var writeOffset = cursor
                 var batchReported: Int64 = 0
+                // 1MB 写合并缓冲：将 4–16KB 碎 TCP 包合并为 1MB 大块顺序 pwrite，闪存系统调用直降 100 倍大幅降发热；
+                // 起播前 2MB 或下游正在等待（hasWaiters）时立即刷盘，保证零起播延迟。
+                let coalesceTargetBytes = 1024 * 1024
+                var writeBuf = Data()
+                writeBuf.reserveCapacity(coalesceTargetBytes + 262_144)
+
+                func flushWriteBuf() -> Bool {
+                    guard !writeBuf.isEmpty else { return true }
+                    let ok = diskCache.write(offset: writeOffset, data: writeBuf)
+                    if ok {
+                        let n = Int64(writeBuf.count)
+                        writeOffset += n
+                        batchReported += n
+                        lock.lock()
+                        if generation == myGen { activeCursor = writeOffset }
+                        lock.unlock()
+                        if !notifiedFirstByte {
+                            notifiedFirstByte = true
+                            onFirstByte?()
+                        }
+                        if batchReported >= 512 * 1024 {
+                            onBytesRead?(batchReported)
+                            batchReported = 0
+                        }
+                    }
+                    writeBuf.removeAll(keepingCapacity: true)
+                    return ok
+                }
+
                 if !leftover.isEmpty {
                     let want = Int(min(Int64(leftover.count), reqEnd - writeOffset + 1))
                     if want > 0 {
                         let slice = want < leftover.count ? leftover.prefix(want) : leftover
-                        if diskCache.write(offset: writeOffset, data: slice) {
-                            writeOffset += Int64(slice.count)
-                            batchReported += Int64(slice.count)
-                            lock.lock()
-                            if generation == myGen { activeCursor = writeOffset }
-                            lock.unlock()
-                            if !notifiedFirstByte {
-                                notifiedFirstByte = true
-                                onFirstByte?()
-                            }
+                        writeBuf.append(slice)
+                        if !flushWriteBuf() {
+                            setConn(nil, gen: myGen)
+                            return
                         }
                     }
                 }
 
-                while isStillValid(gen: myGen) && writeOffset <= reqEnd {
-                    guard let (chunk, isComplete) = await recvOnce(on: conn, maxLen: 262_144) else {
+                while isStillValid(gen: myGen) && (writeOffset + Int64(writeBuf.count)) <= reqEnd {
+                    let bufferedTotal = writeOffset + Int64(writeBuf.count)
+                    let inStartupHead = (bufferedTotal < startOffset + 2 * 1024 * 1024)
+                    let remainToEnd = Int(min(Int64(262_144), reqEnd - bufferedTotal + 1))
+                    // 起播前 2MB 用 minLen=1 毫秒首包；之后让内核攒够 64KB 再唤醒用户态，CPU 唤醒暴降 10 倍
+                    let minLen = (inStartupHead || diskCache.hasWaiters()) ? 1 : min(65_536, max(1, remainToEnd))
+                    guard let (chunk, isComplete) = await recvOnce(on: conn, minLen: minLen, maxLen: 262_144) else {
                         break
                     }
                     if let chunk, !chunk.isEmpty {
-                        let want = Int(min(Int64(chunk.count), reqEnd - writeOffset + 1))
+                        let remain = reqEnd - (writeOffset + Int64(writeBuf.count)) + 1
+                        let want = Int(min(Int64(chunk.count), remain))
                         if want > 0 {
-                            let slice = want < chunk.count ? chunk.prefix(want) : chunk
-                            if !diskCache.write(offset: writeOffset, data: slice) {
-                                break
+                            if want < chunk.count {
+                                writeBuf.append(chunk.prefix(want))
+                            } else {
+                                writeBuf.append(chunk)
                             }
-                            writeOffset += Int64(slice.count)
-                            batchReported += Int64(slice.count)
-                            lock.lock()
-                            if generation == myGen { activeCursor = writeOffset }
-                            lock.unlock()
-                            if !notifiedFirstByte {
-                                notifiedFirstByte = true
-                                onFirstByte?()
-                            }
-                            if batchReported >= 256 * 1024 {
-                                onBytesRead?(batchReported)
-                                batchReported = 0
+                            let shouldFlushNow = writeBuf.count >= coalesceTargetBytes
+                                || inStartupHead
+                                || diskCache.hasWaiters()
+                                || isComplete
+                                || (writeOffset + Int64(writeBuf.count)) > reqEnd
+                            if shouldFlushNow {
+                                if !flushWriteBuf() {
+                                    break
+                                }
                             }
                         }
                     }
                     if isComplete { break }
                 }
+                _ = flushWriteBuf()
 
                 if batchReported > 0 {
                     onBytesRead?(batchReported)
@@ -698,9 +732,9 @@ final class SingleDiskStreamProducer: @unchecked Sendable {
         }
     }
 
-    private func recvOnce(on conn: NWConnection, maxLen: Int) async -> (Data?, Bool)? {
+    private func recvOnce(on conn: NWConnection, minLen: Int = 1, maxLen: Int) async -> (Data?, Bool)? {
         await withCheckedContinuation { cont in
-            conn.receive(minimumIncompleteLength: 1, maximumLength: maxLen) { data, _, isComplete, err in
+            conn.receive(minimumIncompleteLength: max(1, min(minLen, maxLen)), maximumLength: maxLen) { data, _, isComplete, err in
                 if err != nil { cont.resume(returning: nil) } else { cont.resume(returning: (data, isComplete)) }
             }
         }
