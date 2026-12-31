@@ -1139,7 +1139,12 @@ final class MpvPlayerController: ObservableObject {
                             let cues = SimpleSubtitleParser.parse(content: raw)
                             if !cues.isEmpty {
                                 self.registerNativeExternalSubtitle(spec: spec, cues: cues)
+                                self.diagLastError = "sub:ext(\(cues.count)句) sel=\(self.sbSelectedSubtitleId.map(String.init) ?? "nil")"
+                            } else {
+                                self.diagLastError = "sub:extParse0 len=\(raw.count)"
                             }
+                        } else {
+                            self.diagLastError = "sub:extDecodeFail"
                         }
                     } else if let handle = self.mpv {
                         self.executeMpvCommandAsync(handle: handle, args: ["sub-add", localURL.path, "auto", spec.title, spec.language ?? ""])

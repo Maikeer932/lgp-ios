@@ -29,11 +29,21 @@ enum LgSampleBufferEnginePolicy {
             }
         }
 
-        // 若存在默认开启的内封复杂特效字幕（ASS/PGS），继续交由 MPVKit (libass) 渲染
-        let defaultComplexSub = source.mediaStreams.contains { stream in
-            guard stream.type.caseInsensitiveCompare("Subtitle") == .orderedSame,
-                  !stream.isExternal,
-                  stream.isDefault else { return false }
+        // 若存在默认开启的内封复杂特效字幕（ASS/PGS），或仅含图形字幕（PGS/DVDSub）且无文本字幕，交由 MPVKit 渲染
+        let bitmapSubCodecs: Set<String> = ["pgs", "pgssub", "hdmv_pgs_subtitle", "dvdsub", "dvd_subtitle", "dvbsub"]
+        let allSubs = source.mediaStreams.filter { $0.type.caseInsensitiveCompare("Subtitle") == .orderedSame }
+        let hasTextSub = allSubs.contains { s in
+            let c = (s.codec ?? "").lowercased()
+            return s.isExternal || (!bitmapSubCodecs.contains(c) && !c.contains("pgs") && !c.contains("dvd_sub"))
+        }
+        let hasBitmapSub = allSubs.contains { s in
+            let c = (s.codec ?? "").lowercased()
+            return !s.isExternal && (bitmapSubCodecs.contains(c) || c.contains("pgs") || c.contains("dvd_sub"))
+        }
+        if hasBitmapSub && !hasTextSub { return false }
+
+        let defaultComplexSub = allSubs.contains { stream in
+            guard !stream.isExternal, stream.isDefault else { return false }
             let c = (stream.codec ?? "").lowercased()
             return complexSubtitleCodecs.contains(c) || c.contains("pgs") || c.contains("ass")
         }
@@ -595,6 +605,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                    ) {
                     var shouldStartClock = false
                     var rateToStart: Float = 1.0
+                    var startPtsSec: Double = outPkt.pts_sec
                     let pktBytes = Int(outPkt.size)
                     stateLock.lock()
                     videoBufferQueue.append((sb, pktBytes))
@@ -602,21 +613,35 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                     if outPkt.pts_sec > lastQueuedVideoPtsSec {
                         lastQueuedVideoPtsSec = outPkt.pts_sec
                     }
-                    if !startedClock && videoBufferQueue.count >= 1 {
+                    let hasAudioTrack = info.audio_track_count > 0
+                    let audioReady = !hasAudioTrack || audioBufferQueue.count >= 2 || videoBufferQueue.count >= 18
+                    if !startedClock && videoBufferQueue.count >= 10 && audioReady {
                         startedClock = true
                         shouldStartClock = true
                         rateToStart = isPaused ? 0.0 : playbackRate
+                        // 取初始队列里最小的 PTS 启动时钟，避免 B 帧重排导致起播前几帧因迟到被丢弃
+                        let minVideoPts = videoBufferQueue
+                            .map { CMSampleBufferGetPresentationTimeStamp($0.sb).seconds }
+                            .filter { $0.isFinite && $0 >= 0 }
+                            .min()
+                        startPtsSec = minVideoPts ?? max(0, outPkt.pts_sec)
                     }
+                    let clockRunningNow = startedClock
                     stateLock.unlock()
 
                     if shouldStartClock {
-                        let startCMTime = CMTime(seconds: max(0, outPkt.pts_sec), preferredTimescale: 90_000)
-                        DispatchQueue.main.async { [weak self] in
-                            self?.synchronizer.setRate(rateToStart, time: startCMTime)
+                        let startCMTime = CMTime(seconds: max(0, startPtsSec), preferredTimescale: 90_000)
+                        // 先将预缓冲的前 10 帧喂入硬件管线预热，再启动主时钟，起播零掉帧
+                        feedQueue.async { [weak self] in
+                            self?.drainQueuesToRenderers()
+                            DispatchQueue.main.async { [weak self] in
+                                self?.synchronizer.setRate(rateToStart, time: startCMTime)
+                            }
                         }
                         notifyBuffering(false)
+                    } else if clockRunningNow {
+                        kickRenderersIfNeeded()
                     }
-                    kickRenderersIfNeeded()
                 }
             } else if ret == 2 {
                 if let ptr = outPkt.data, outPkt.size > 0, outPkt.sample_count > 0, let aDesc = audioFormatDesc,
@@ -631,8 +656,11 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                     stateLock.lock()
                     audioBufferQueue.append((sb, pktBytes))
                     queuedBytes += pktBytes
+                    let clockRunningNow = startedClock
                     stateLock.unlock()
-                    kickRenderersIfNeeded()
+                    if clockRunningNow {
+                        kickRenderersIfNeeded()
+                    }
                 }
             } else if ret == 3 {
                 if let ptr = outPkt.data, outPkt.size > 0 {
