@@ -36,8 +36,6 @@ final class MpvPlayerController: ObservableObject {
     @Published var aspectMode: VideoAspectMode = .fit
     @Published var errorMessage: String? = nil
     @Published var e2eDiagDump: String = ""
-    @Published var isUsingNativeAVPlayer: Bool = false
-    @Published var nativeSubtitleText: String = ""
 
     // M1-P5 诊断浮层扩展字段（仅浮层开启时采样）
     @Published var diagEstVfFps: String = "-"
@@ -94,18 +92,6 @@ final class MpvPlayerController: ObservableObject {
     private let mpvCommandQueue = DispatchQueue(label: "com.liuguang.player.mpv.commands", qos: .userInitiated)
     private var isShuttingDown = false
     private var attachedLayer: CAMetalLayer?
-    private weak var avPlayerLayer: AVPlayerLayer?
-    private var avPlayer: AVPlayer?
-    private var avTimeObserver: Any?
-    private var avItemStatusObs: NSKeyValueObservation?
-    private var avTimeControlObs: NSKeyValueObservation?
-    private var avPresentationSizeObs: NSKeyValueObservation?
-    private var avEndObserver: NSObjectProtocol?
-    private var avPlaybackSpeed: Float = 1.0
-    private var avSubtitleCuesById: [Int: [SimpleSubtitleCue]] = [:]
-    private var avSelectedSubtitleId: Int? = nil
-    private var avNextSubId: Int = 100
-    private var avFallbackMpvParams: (url: String, startSec: Double, readahead: String, authHeader: String, shouldSetAuth: Bool)? = nil
 
     private var activeMediaSourceId: String = ""
     private var activePlaySessionId: String = ""
@@ -241,16 +227,6 @@ final class MpvPlayerController: ObservableObject {
         #endif
     }
 
-    func attachAVPlayerLayer(_ layer: AVPlayerLayer) {
-        avPlayerLayer = layer
-        layer.videoGravity = aspectMode.avVideoGravity
-        if let avPlayer, isUsingNativeAVPlayer {
-            layer.player = avPlayer
-            layer.isHidden = false
-            attachedLayer?.isHidden = true
-        }
-    }
-
     func attachLayerAndStart(_ layer: CAMetalLayer) {
         guard attachedLayer == nil, !isShuttingDown else { return }
         attachedLayer = layer
@@ -325,19 +301,7 @@ final class MpvPlayerController: ObservableObject {
     }
 
     func setPaused(_ paused: Bool) {
-        guard !isShuttingDown else { return }
-        if isUsingNativeAVPlayer, let player = avPlayer {
-            isPaused = paused
-            updateIdleTimer()
-            if paused {
-                player.pause()
-            } else {
-                player.playImmediately(atRate: avPlaybackSpeed)
-            }
-            reportProgressIfAllowed(isEvent: true)
-            return
-        }
-        guard let handle = mpv else { return }
+        guard let handle = mpv, !isShuttingDown else { return }
         isPaused = paused
         updateIdleTimer()
         setMpvFlagAsync(handle: handle, name: "pause", value: paused)
@@ -358,16 +322,6 @@ final class MpvPlayerController: ObservableObject {
                 self.transcodeStartOffsetSec = clamped
                 let nextUrl = PlaybackStreamResolver.applyStartTimeTicks(url: baseUrl, startTimeTicks: ticks)
                 self.loadUrlIntoMpv(url: nextUrl, startSec: 0)
-                self.reportProgressIfAllowed(isEvent: true)
-            }
-        } else if isUsingNativeAVPlayer, let player = avPlayer {
-            let target = CMTime(seconds: clamped, preferredTimescale: 600)
-            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
-            updateNativeSubtitleForPosition(clamped)
-            seekProgressReportTask?.cancel()
-            seekProgressReportTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                guard !Task.isCancelled, let self, !self.isShuttingDown else { return }
                 self.reportProgressIfAllowed(isEvent: true)
             }
         } else {
@@ -423,30 +377,7 @@ final class MpvPlayerController: ObservableObject {
     }
 
     func selectSubtitleTrack(id: Int?) {
-        guard !isShuttingDown else { return }
-        if isUsingNativeAVPlayer {
-            avSelectedSubtitleId = id
-            activeSubtitleId = id.map(String.init) ?? "no"
-            if id == nil {
-                isChineseSubtitleSelected = false
-                nativeSubtitleText = ""
-                subtitleTracks = subtitleTracks.map { t in
-                    var copy = t
-                    copy.isSelected = false
-                    return copy
-                }
-            } else if let targetId = id {
-                subtitleTracks = subtitleTracks.map { t in
-                    var copy = t
-                    copy.isSelected = (t.id == targetId)
-                    return copy
-                }
-                updateNativeSubtitleForPosition(positionSeconds)
-            }
-            reportProgressIfAllowed(isEvent: true)
-            return
-        }
-        guard let handle = mpv else { return }
+        guard let handle = mpv, !isShuttingDown else { return }
         let val = id.map(String.init) ?? "no"
         activeSubtitleId = val
         if id == nil {
@@ -475,8 +406,6 @@ final class MpvPlayerController: ObservableObject {
         if persist {
             sessionStore.videoAspectModeId = mode.rawValue
         }
-        avPlayerLayer?.videoGravity = mode.avVideoGravity
-        if isUsingNativeAVPlayer { return }
         guard let handle = mpv, !isShuttingDown else { return }
         let props = mode.mpvProperties
         let resetZoom = !isPictureInPictureActive
@@ -521,30 +450,10 @@ final class MpvPlayerController: ObservableObject {
     }
 
     func setPlaybackSpeed(_ speed: Double) {
-        guard !isShuttingDown else { return }
+        guard let handle = mpv, !isShuttingDown else { return }
         let clamped = min(max(speed, 0.5), 3.0)
-        avPlaybackSpeed = Float(clamped)
-        if isUsingNativeAVPlayer, let player = avPlayer {
-            player.defaultRate = avPlaybackSpeed
-            if !isPaused {
-                player.rate = avPlaybackSpeed
-            }
-            return
-        }
-        guard let handle = mpv else { return }
         let speedStr = String(format: "%.2f", clamped)
-        mpvCommandQueue.async {
-            Self.assertNotMainThread("set_playback_speed")
-            var srcFps: Double = 0
-            mpv_get_property(handle, "container-fps", MPV_FORMAT_DOUBLE, &srcFps)
-            let effectiveFps = srcFps > 1.0 ? (srcFps * clamped) : 0
-            let needsDecoderDrop = clamped > 1.25 && effectiveFps > 70.0
-            // 仅当目标帧率超屏幕刷新率（如 4K60×2=120fps）时开启 decoder+vo + display-desync 均匀丢帧保流畅与松手零滞后；
-            // 普通 24/30fps（含 4K30×2=60fps）保持 framedrop=vo + video-sync=audio 满帧零抽帧。
-            Self.setStringAsyncOnQueue(handle: handle, name: "framedrop", value: needsDecoderDrop ? "decoder+vo" : "vo")
-            Self.setStringAsyncOnQueue(handle: handle, name: "video-sync", value: needsDecoderDrop ? "display-desync" : "audio")
-            Self.setStringAsyncOnQueue(handle: handle, name: "speed", value: speedStr)
-        }
+        setMpvStringAsync(handle: handle, name: "speed", value: speedStr)
     }
 
     func seekRelative(by deltaSec: Double) {
@@ -731,7 +640,6 @@ final class MpvPlayerController: ObservableObject {
     func shutdown() {
         guard !isShuttingDown else { return }
         isShuttingDown = true
-        teardownNativeAVPlayer()
         cancelStartup()
         UIApplication.shared.isIdleTimerDisabled = false
         LocalStreamProxy.shared.abortActiveUpstreams(clearSessions: true)
@@ -1039,45 +947,10 @@ final class MpvPlayerController: ObservableObject {
             }
             startNoFirstFrameWatchdog()
 
-            let canUseNative = NativeAVPlayerPolicy.canUseNativeAVPlayer(
-                source: source,
-                isTranscoding: resolved.isTranscoding,
-                decodeMode: sessionStore.decodeMode
-            )
-            let mpvStartSec = resolved.isTranscoding ? 0 : startSec
-            let shouldSetMpvAuthHeader = !usingProxy
-
-            let nativeDirectURL: URL? = {
-                if !resolved.isTranscoding,
-                   let cached = PlaybackPrewarmer.shared.redirectCache.get(key: resolved.url) {
-                    return cached.finalURL
-                }
-                return URL(string: resolved.url)
-            }()
-
-            if canUseNative, let mediaURL = nativeDirectURL {
-                // 原生 AVPlayer 直连上游（使用系统 NSURLSession HTTP/2 长连接，避免 LocalStreamProxy 短连接在 4K60 2x 下抽干缓冲）
-                proxyFirstByteWatchdogTask?.cancel()
-                proxyFirstByteWatchdogTask = nil
-                isUsingProxyForCurrentLoad = false
-                avFallbackMpvParams = (
-                    url: finalPlayURL,
-                    startSec: mpvStartSec,
-                    readahead: initialReadahead,
-                    authHeader: authHeader,
-                    shouldSetAuth: shouldSetMpvAuthHeader
-                )
-                startNativeAVPlayback(
-                    url: mediaURL,
-                    startSec: mpvStartSec,
-                    authHeader: authHeader,
-                    source: source
-                )
-            } else if let handle = mpv {
-                let cTag = source.container ?? (source.path as NSString?)?.pathExtension ?? "unknown"
-                diagLastError = "MPVKit(container=\(cTag))"
-                teardownNativeAVPlayer()
+            if let handle = mpv {
+                let mpvStartSec = resolved.isTranscoding ? 0 : startSec
                 let playSeq = e2ePlaySeq
+                let shouldSetMpvAuthHeader = !usingProxy
                 let aspectProps = aspectMode.mpvProperties
                 if stageLoadfileSentMs < 0 {
                     stageLoadfileSentMs = elapsedMsSinceStartup()
@@ -1148,281 +1021,12 @@ final class MpvPlayerController: ObservableObject {
                 guard !Task.isCancelled, !self.isShuttingDown else { return }
                 let fileName = "\(self.itemId)_sub_\(idx).srt"
                 if let localURL = await self.apiClient.downloadExternalSubtitle(urlString: spec.url, localFileName: fileName) {
-                    guard !Task.isCancelled, !self.isShuttingDown else { return }
-                    if self.isUsingNativeAVPlayer {
-                        if let raw = try? String(contentsOf: localURL, encoding: .utf8)
-                            ?? (try? String(contentsOf: localURL, encoding: .utf16)) {
-                            let cues = SimpleSubtitleParser.parse(content: raw)
-                            if !cues.isEmpty {
-                                self.registerNativeExternalSubtitle(spec: spec, cues: cues)
-                            }
-                        }
-                    } else if let handle = self.mpv {
-                        self.executeMpvCommandAsync(handle: handle, args: ["sub-add", localURL.path, "auto", spec.title, spec.language ?? ""])
-                        self.reloadTrackListAsync(handle: handle)
-                    }
+                    guard !Task.isCancelled, !self.isShuttingDown, let handle = self.mpv else { return }
+                    self.executeMpvCommandAsync(handle: handle, args: ["sub-add", localURL.path, "auto", spec.title, spec.language ?? ""])
+                    self.reloadTrackListAsync(handle: handle)
                 }
             }
         }
-    }
-
-    // MARK: - Apple 原生 AVPlayer 直出管线（零 MoltenVK，对齐 Cuvee / Swiftfin 流畅度）
-
-    private func startNativeAVPlayback(
-        url: URL,
-        startSec: Double,
-        authHeader: String?,
-        source: MediaSource
-    ) {
-        teardownNativeAVPlayer()
-        isUsingNativeAVPlayer = true
-        nativeSubtitleText = ""
-        avSubtitleCuesById.removeAll()
-        avSelectedSubtitleId = nil
-        avNextSubId = 100
-        subtitleTracks = []
-        audioTracks = []
-
-        if stageLoadfileSentMs < 0 {
-            stageLoadfileSentMs = elapsedMsSinceStartup()
-        }
-
-        var options: [String: Any] = [:]
-        if let authHeader, !authHeader.isEmpty {
-            options["AVURLAssetHTTPHeaderFieldsKey"] = ["X-Emby-Authorization": authHeader]
-        }
-        let asset = AVURLAsset(url: url, options: options)
-        let item = AVPlayerItem(asset: asset)
-        item.audioTimePitchAlgorithm = .spectral
-        // 交由系统原生自适应缓冲管理（与 Safari / Cuvee 一致，避免 4K60 2x 下抽干缓冲变成一帧一卡）
-        item.preferredForwardBufferDuration = 0
-
-        let player = AVPlayer(playerItem: item)
-        player.automaticallyWaitsToMinimizeStalling = true
-        player.defaultRate = avPlaybackSpeed
-        avPlayer = player
-
-        avPlayerLayer?.player = player
-        avPlayerLayer?.videoGravity = aspectMode.avVideoGravity
-        avPlayerLayer?.isHidden = false
-        attachedLayer?.isHidden = true
-
-        if let vStream = source.mediaStreams.first(where: { $0.type.caseInsensitiveCompare("Video") == .orderedSame }) {
-            videoCodec = (vStream.codec ?? "-").uppercased()
-            if let fps = vStream.averageFrameRate ?? vStream.realFrameRate, fps > 0 {
-                diagContainerFps = String(format: "%.2f", fps)
-            }
-        }
-        hwdecCurrent = "videotoolbox (AVPlayer)"
-        diagCurrentVo = "avfoundation"
-        diagGpuApi = "native"
-        diagVideoSync = "avfoundation"
-
-        avItemStatusObs = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.isUsingNativeAVPlayer, !self.isShuttingDown else { return }
-                switch observedItem.status {
-                case .readyToPlay:
-                    self.noFirstFrameWatchdogTask?.cancel()
-                    self.noFirstFrameWatchdogTask = nil
-                    let dur = observedItem.duration.seconds
-                    if dur.isFinite && dur > 0 {
-                        self.durationSeconds = dur
-                    }
-                    if !self.firstFrameReported {
-                        self.firstFrameReported = true
-                        self.stageFirstFrameMs = self.elapsedMsSinceStartup()
-                        self.startupElapsedSeconds = Double(self.stageFirstFrameMs) / 1000.0
-                    }
-                    self.isLoading = false
-                    self.isBuffering = false
-                    self.playbackRestarted = true
-                    self.errorMessage = nil
-                    if !self.isPaused, let p = self.avPlayer, p.rate == 0 {
-                        p.playImmediately(atRate: self.avPlaybackSpeed)
-                    }
-                    if !self.didReportPlaying {
-                        self.didReportPlaying = true
-                        self.reportProgressIfAllowed(isEvent: true)
-                    }
-                case .failed:
-                    let msg = observedItem.error?.localizedDescription ?? "unknown"
-                    self.diagLastError = "AVPlayer回退: \(msg)"
-                    NSLog("[Player] Native AVPlayer failed (%@), falling back to MPVKit", msg)
-                    self.fallbackFromNativeAVPlayerToMpv()
-                default:
-                    break
-                }
-            }
-        }
-
-        avTimeControlObs = player.observe(\.timeControlStatus, options: [.new]) { [weak self] observedPlayer, _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.isUsingNativeAVPlayer, !self.isShuttingDown else { return }
-                switch observedPlayer.timeControlStatus {
-                case .waitingToPlayAtSpecifiedRate:
-                    self.isBuffering = true
-                case .playing:
-                    self.isBuffering = false
-                    self.isPaused = false
-                    self.isLoading = false
-                    self.updateIdleTimer()
-                case .paused:
-                    self.isPaused = true
-                    self.updateIdleTimer()
-                @unknown default:
-                    break
-                }
-            }
-        }
-
-        avPresentationSizeObs = item.observe(\.presentationSize, options: [.new]) { [weak self] observedItem, _ in
-            let size = observedItem.presentationSize
-            guard size.width > 0 && size.height > 0 else { return }
-            Task { @MainActor [weak self] in
-                guard let self, self.isUsingNativeAVPlayer else { return }
-                self.videoWidth = Int(size.width)
-                self.videoHeight = Int(size.height)
-            }
-        }
-
-        avEndObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime,
-            object: item,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.isUsingNativeAVPlayer else { return }
-                self.isPaused = true
-                self.updateIdleTimer()
-                self.reportProgressIfAllowed(isEvent: true)
-            }
-        }
-
-        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
-        avTimeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            Task { @MainActor [weak self] in
-                guard let self, self.isUsingNativeAVPlayer, !self.isShuttingDown else { return }
-                let pos = time.seconds
-                if pos.isFinite && pos >= 0 {
-                    self.positionSeconds = pos
-                    self.latestRawPositionSeconds = pos
-                    self.updateNativeSubtitleForPosition(pos)
-                }
-                if let range = player.currentItem?.loadedTimeRanges.first?.timeRangeValue {
-                    let end = (range.start + range.duration).seconds
-                    if end.isFinite && end > 0 {
-                        self.bufferEndSeconds = end
-                        self.bufferAheadSeconds = max(0, end - max(0, pos))
-                    }
-                }
-                self.reportProgressIfAllowed(isEvent: false)
-            }
-        }
-
-        if startSec > 1.0 {
-            let seekTime = CMTime(seconds: startSec, preferredTimescale: 600)
-            player.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self, self.isUsingNativeAVPlayer, !self.isShuttingDown else { return }
-                    if !self.isPaused {
-                        player.playImmediately(atRate: self.avPlaybackSpeed)
-                    }
-                }
-            }
-        } else {
-            player.playImmediately(atRate: avPlaybackSpeed)
-        }
-    }
-
-    private func registerNativeExternalSubtitle(spec: ExternalSubtitleSpec, cues: [SimpleSubtitleCue]) {
-        let id = avNextSubId
-        avNextSubId += 1
-        avSubtitleCuesById[id] = cues
-
-        let langLower = (spec.language ?? "").lowercased()
-        let titleLower = spec.title.lowercased()
-        let isZh = langLower.contains("zh") || langLower.contains("chi") || langLower.contains("chs") || langLower.contains("cht")
-            || titleLower.contains("中") || titleLower.contains("简体") || titleLower.contains("繁体")
-
-        let shouldSelect = (avSelectedSubtitleId == nil && isZh)
-        if shouldSelect {
-            avSelectedSubtitleId = id
-            activeSubtitleId = String(id)
-            isChineseSubtitleSelected = true
-        }
-        let option = TrackOption(
-            id: id,
-            title: spec.title,
-            language: spec.language,
-            isExternal: true,
-            isSelected: shouldSelect,
-            codec: "srt"
-        )
-        subtitleTracks.append(option)
-        if shouldSelect {
-            updateNativeSubtitleForPosition(positionSeconds)
-        }
-    }
-
-    private func updateNativeSubtitleForPosition(_ seconds: Double) {
-        guard isUsingNativeAVPlayer, let sid = avSelectedSubtitleId, let cues = avSubtitleCuesById[sid] else {
-            if !nativeSubtitleText.isEmpty { nativeSubtitleText = "" }
-            return
-        }
-        let text = SimpleSubtitleParser.activeText(in: cues, at: seconds)
-        if text != nativeSubtitleText {
-            nativeSubtitleText = text
-        }
-    }
-
-    private func fallbackFromNativeAVPlayerToMpv() {
-        let params = avFallbackMpvParams
-        avFallbackMpvParams = nil
-        teardownNativeAVPlayer()
-        guard let params, let handle = mpv, !isShuttingDown else { return }
-        let aspectProps = aspectMode.mpvProperties
-        mpvCommandQueue.async {
-            Self.assertNotMainThread("fallback_to_mpv")
-            Self.setStringAsyncOnQueue(handle: handle, name: "demuxer-readahead-secs", value: params.readahead)
-            Self.setStringAsyncOnQueue(handle: handle, name: "keepaspect", value: aspectProps.keepaspect)
-            Self.setStringAsyncOnQueue(handle: handle, name: "panscan", value: aspectProps.panscan)
-            Self.setStringAsyncOnQueue(handle: handle, name: "video-aspect-override", value: aspectProps.aspectOverride)
-            Self.setStringAsyncOnQueue(handle: handle, name: "video-unscaled", value: aspectProps.unscaled)
-            if params.shouldSetAuth {
-                MpvHeaderPropertyHelper.setSingleHttpHeader(handle, headerLine: "X-Emby-Authorization: \(params.authHeader)")
-            }
-            let startStr = params.startSec > 1.0 ? "+\(Int64(params.startSec))" : "none"
-            Self.setStringAsyncOnQueue(handle: handle, name: "start", value: startStr)
-            Self.executeCommandAsyncOnQueue(handle: handle, args: ["loadfile", params.url, "replace"])
-        }
-    }
-
-    private func teardownNativeAVPlayer() {
-        if let obs = avTimeObserver, let player = avPlayer {
-            player.removeTimeObserver(obs)
-        }
-        avTimeObserver = nil
-        avItemStatusObs?.invalidate()
-        avItemStatusObs = nil
-        avTimeControlObs?.invalidate()
-        avTimeControlObs = nil
-        avPresentationSizeObs?.invalidate()
-        avPresentationSizeObs = nil
-        if let endObs = avEndObserver {
-            NotificationCenter.default.removeObserver(endObs)
-            avEndObserver = nil
-        }
-        avPlayer?.pause()
-        avPlayer?.replaceCurrentItem(with: nil)
-        avPlayer = nil
-        avPlayerLayer?.player = nil
-        avPlayerLayer?.isHidden = true
-        attachedLayer?.isHidden = false
-        isUsingNativeAVPlayer = false
-        nativeSubtitleText = ""
-        avSubtitleCuesById.removeAll()
-        avSelectedSubtitleId = nil
     }
 
     // MARK: - libmpv 后台初始化与事件循环（§6.3 & 问题 A/C/D）
@@ -1533,9 +1137,6 @@ final class MpvPlayerController: ObservableObject {
             mpv_set_option_string(handle, "vo", "gpu-next")
             mpv_set_option_string(handle, "gpu-api", "vulkan")
             mpv_set_option_string(handle, "gpu-context", "moltenvk")
-            // mailbox 非阻塞三缓冲 + 压低 swapchain-depth=2，避免 4K60 倍速被 60Hz FIFO VSync 堵死导致松手滞后 1-2 秒
-            mpv_set_option_string(handle, "vulkan-swap-mode", "mailbox")
-            mpv_set_option_string(handle, "swapchain-depth", "2")
             LgVideoToolboxProbe.prepareOnce()
             #if targetEnvironment(simulator)
             let hwdec = "no"
