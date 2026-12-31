@@ -1,0 +1,39 @@
+run_id=52967378184 sha=d8417003e1af399b75e208f3d41bf9cfa6ee4d66 e2e_outcome=failure
+=== RELEASE BUILD ERRORS ===
+1112:                                    if self.vdHwdecHint.isEmpty || lower.contains("vp9") || lower.contains("using hardware") || lower.contains("not found") || lower.contains("failed") {
+=== UNIT TEST ERRORS ===
+719:                                    if self.vdHwdecHint.isEmpty || lower.contains("vp9") || lower.contains("using hardware") || lower.contains("not found") || lower.contains("failed") {
+1712:                                    if self.vdHwdecHint.isEmpty || lower.contains("vp9") || lower.contains("using hardware") || lower.contains("not found") || lower.contains("failed") {
+4285:2026-12-31 13:00:26.273822+0000 LiuguangPlayer[17280:53092] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+4287:2026-12-31 13:00:27.457268+0000 LiuguangPlayer[17280:53162] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+4358:2026-12-31 13:00:29.324069+0000 LiuguangPlayer[17280:53176] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+4359:2026-12-31 13:00:29.328355+0000 LiuguangPlayer[17280:53176] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+4365:2026-12-31 13:00:30.183994+0000 LiuguangPlayer[17280:53178] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+4366:2026-12-31 13:00:30.184564+0000 LiuguangPlayer[17280:53176] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+4370:2026-12-31 13:00:30.224576+0000 LiuguangPlayer[17280:53178] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+4375:2026-12-31 13:00:30.285187+0000 LiuguangPlayer[17280:53178] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+4376:2026-12-31 13:00:30.288571+0000 LiuguangPlayer[17280:53179] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+4380:2026-12-31 13:00:30.303749+0000 LiuguangPlayer[17280:53179] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+4381:2026-12-31 13:00:30.307216+0000 LiuguangPlayer[17280:53179] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+4385:2026-12-31 13:00:30.328577+0000 LiuguangPlayer[17280:53178] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+4387:2026-12-31 13:00:30.332254+0000 LiuguangPlayer[17280:53178] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+4390:2026-12-31 13:00:30.346424+0000 LiuguangPlayer[17280:53180] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+4391:2026-12-31 13:00:30.348006+0000 LiuguangPlayer[17280:53179] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+4397:2026-12-31 13:00:30.370727+0000 LiuguangPlayer[17280:53178] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+4398:2026-12-31 13:00:30.386078+0000 LiuguangPlayer[17280:53180] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+4402:2026-12-31 13:00:30.635389+0000 LiuguangPlayer[17280:53181] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+4403:2026-12-31 13:00:30.636307+0000 LiuguangPlayer[17280:53163] [] nw_listener_socket_inbox_create_socket setsockopt SO_NECP_LISTENUUID failed [2: No such file or directory]
+=== E2E RESULT ===
+/Users/runner/work/lgp-ios/lgp-ios/UITests/E2ESmokeTests.swift:373: error: -[LiuguangPlayerUITests.E2ESmokeTests testGalleryColdStartBrowseAndBackZeroRefetch] : failed - [E2E] 登录后首页未在超时内加载出媒体库或继续观看
+2026-12-31 13:02:26.878831+0000 LiuguangPlayerUITests-Runner[18079:55129] [E2E] RESULT FAIL cold=-1 detail=-1 backCategoryDelta=-1 backHomeDelta=-1 max1m=-1 latestDistinct=-1 play5mDelta=-1 path=none
+2026-12-31 13:03:18.693971+0000 LiuguangPlayerUITests-Runner[18079:55129] [E2E] NEXTDETAIL seq=1 shownItemId=missing playExists=0 playHittable=0 waitedMs=25467
+2026-12-31 13:03:19.461497+0000 LiuguangPlayerUITests-Runner[18079:55129] [E2E] PLAY id=93715 startup=-1 advanced=-1 downloadedMB=-1 hwdec=none activeMpvAfterExit=-1 result=FAIL err=detail_play_button_missing
+/Users/runner/work/lgp-ios/lgp-ios/UITests/E2ESmokeTests.swift:663: error: -[LiuguangPlayerUITests.E2ESmokeTests testPlaybackStartsForFixedItems] : failed - [E2E] PLAY id=93715 (seq=1) 详情页未显示播放按钮 (detail_play_button)
+=== E2E SUMMARY ===
+/Users/runner/work/lgp-ios/lgp-ios/UITests/E2ESmokeTests.swift:373: error: -[LiuguangPlayerUITests.E2ESmokeTests testGalleryColdStartBrowseAndBackZeroRefetch] : failed - [E2E] 登录后首页未在超时内加载出媒体库或继续观看
+2026-12-31 13:02:26.878831+0000 LiuguangPlayerUITests-Runner[18079:55129] [E2E] RESULT FAIL cold=-1 detail=-1 backCategoryDelta=-1 backHomeDelta=-1 max1m=-1 latestDistinct=-1 play5mDelta=-1 path=none
+Test Case '-[LiuguangPlayerUITests.E2ESmokeTests testGalleryColdStartBrowseAndBackZeroRefetch]' failed (84.791 seconds).
+2026-12-31 13:03:18.693971+0000 LiuguangPlayerUITests-Runner[18079:55129] [E2E] NEXTDETAIL seq=1 shownItemId=missing playExists=0 playHittable=0 waitedMs=25467
+2026-12-31 13:03:19.461497+0000 LiuguangPlayerUITests-Runner[18079:55129] [E2E] PLAY id=93715 startup=-1 advanced=-1 downloadedMB=-1 hwdec=none activeMpvAfterExit=-1 result=FAIL err=detail_play_button_missing
+/Users/runner/work/lgp-ios/lgp-ios/UITests/E2ESmokeTests.swift:663: error: -[LiuguangPlayerUITests.E2ESmokeTests testPlaybackStartsForFixedItems] : failed - [E2E] PLAY id=93715 (seq=1) 详情页未显示播放按钮 (detail_play_button)
+Test Case '-[LiuguangPlayerUITests.E2ESmokeTests testPlaybackStartsForFixedItems]' failed (66.679 seconds).
