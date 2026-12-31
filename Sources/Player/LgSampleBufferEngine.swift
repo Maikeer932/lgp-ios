@@ -86,9 +86,11 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     private let audioRenderer = AVSampleBufferAudioRenderer()
     private let synchronizer = AVSampleBufferRenderSynchronizer()
 
-    private let demuxQueue = DispatchQueue(label: "com.liuguang.sbengine.demux", qos: .userInitiated)
-    private let feedQueue = DispatchQueue(label: "com.liuguang.sbengine.feed", qos: .userInteractive)
+    private let demuxQueue = DispatchQueue(label: "com.liuguang.sbengine.demux", qos: .utility)
+    private let feedQueue = DispatchQueue(label: "com.liuguang.sbengine.feed", qos: .default)
     private let stateLock = NSLock()
+    private let demuxWakeSemaphore = DispatchSemaphore(value: 0)
+    private var demuxSleeping = false
 
     private var demuxerHandle: OpaquePointer? = nil
     private var callbacks = Callbacks()
@@ -107,12 +109,14 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     private var currentPlaybackPosSec: Double = 0
     private var isBufferingState = true
 
-    // Bounded sample queues guarded by stateLock (moderate budget avoids CPU/thermal spikes)
-    private var videoBufferQueue: [(sb: CMSampleBuffer, bytes: Int)] = []
-    private var audioBufferQueue: [(sb: CMSampleBuffer, bytes: Int)] = []
+    // O(1) head-cursor bounded sample queues guarded by stateLock (zero O(N) memmove, immediate ARC release)
+    private var videoBufferQueue: [(sb: CMSampleBuffer, bytes: Int)?] = []
+    private var videoQueueHead: Int = 0
+    private var audioBufferQueue: [(sb: CMSampleBuffer, bytes: Int)?] = []
+    private var audioQueueHead: Int = 0
     private var queuedBytes: Int = 0
     private let maxBufferBytes: Int
-    private let maxBufferAheadSec: Double = 40.0
+    private let maxBufferAheadSec: Double = 30.0
     private var bufferFullPaused = false
 
     private var progressTimer: DispatchSourceTimer?
@@ -120,9 +124,9 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     private var notificationObservers: [NSObjectProtocol] = []
     private var wasPlayingBeforeInterruption = false
 
-    init(displayLayer: AVSampleBufferDisplayLayer, maxBufferBytes: Int = 32 * 1024 * 1024, callbacks: Callbacks) {
+    init(displayLayer: AVSampleBufferDisplayLayer, maxBufferBytes: Int = 24 * 1024 * 1024, callbacks: Callbacks) {
         self.displayLayer = displayLayer
-        self.maxBufferBytes = max(16 * 1024 * 1024, min(maxBufferBytes, 64 * 1024 * 1024))
+        self.maxBufferBytes = max(16 * 1024 * 1024, min(maxBufferBytes, 48 * 1024 * 1024))
         self.callbacks = callbacks
         self.audioFormatDesc = Self.makeFloat32Stereo48kFormatDesc()
         audioRenderer.audioTimePitchAlgorithm = .timeDomain
@@ -130,6 +134,48 @@ final class LgSampleBufferEngine: @unchecked Sendable {
         synchronizer.addRenderer(audioRenderer)
         synchronizer.setRate(0.0, time: .zero)
         installSystemObservers()
+    }
+
+    // MARK: - O(1) Queue Helpers (must hold stateLock)
+
+    private var videoQueueCountLocked: Int { videoBufferQueue.count - videoQueueHead }
+    private var audioQueueCountLocked: Int { audioBufferQueue.count - audioQueueHead }
+
+    private func popVideoLocked() -> (sb: CMSampleBuffer, bytes: Int)? {
+        guard videoQueueHead < videoBufferQueue.count else { return nil }
+        let item = videoBufferQueue[videoQueueHead]
+        videoBufferQueue[videoQueueHead] = nil
+        videoQueueHead += 1
+        if videoQueueHead == videoBufferQueue.count {
+            videoBufferQueue.removeAll(keepingCapacity: true)
+            videoQueueHead = 0
+        } else if videoQueueHead >= 256 && videoQueueHead * 2 >= videoBufferQueue.count {
+            videoBufferQueue.removeFirst(videoQueueHead)
+            videoQueueHead = 0
+        }
+        return item
+    }
+
+    private func popAudioLocked() -> (sb: CMSampleBuffer, bytes: Int)? {
+        guard audioQueueHead < audioBufferQueue.count else { return nil }
+        let item = audioBufferQueue[audioQueueHead]
+        audioBufferQueue[audioQueueHead] = nil
+        audioQueueHead += 1
+        if audioQueueHead == audioBufferQueue.count {
+            audioBufferQueue.removeAll(keepingCapacity: true)
+            audioQueueHead = 0
+        } else if audioQueueHead >= 256 && audioQueueHead * 2 >= audioBufferQueue.count {
+            audioBufferQueue.removeFirst(audioQueueHead)
+            audioQueueHead = 0
+        }
+        return item
+    }
+
+    private func wakeDemuxerLocked() {
+        if demuxSleeping {
+            demuxSleeping = false
+            demuxWakeSemaphore.signal()
+        }
     }
 
     private func installSystemObservers() {
@@ -260,9 +306,13 @@ final class LgSampleBufferEngine: @unchecked Sendable {
         stateLock.lock()
         seekRequestedSec = clamped
         videoBufferQueue.removeAll(keepingCapacity: true)
+        videoQueueHead = 0
         audioBufferQueue.removeAll(keepingCapacity: true)
+        audioQueueHead = 0
         queuedBytes = 0
+        bufferFullPaused = false
         currentPlaybackPosSec = clamped
+        wakeDemuxerLocked()
         stateLock.unlock()
 
         callbacks.onSeekReset?()
@@ -278,10 +328,14 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     func selectAudioTrack(streamIndex: Int) {
         stateLock.lock()
         audioTrackSwitchStreamIdx = Int32(streamIndex)
-        for item in audioBufferQueue {
-            queuedBytes = max(0, queuedBytes - item.bytes)
+        for i in audioQueueHead..<audioBufferQueue.count {
+            if let item = audioBufferQueue[i] {
+                queuedBytes = max(0, queuedBytes - item.bytes)
+            }
         }
         audioBufferQueue.removeAll(keepingCapacity: true)
+        audioQueueHead = 0
+        wakeDemuxerLocked()
         stateLock.unlock()
 
         DispatchQueue.main.async { [weak self] in
@@ -293,6 +347,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
         stateLock.lock()
         subtitleTrackSwitchStreamIdx = streamIndex.map { Int32($0) } ?? -1
         subtitleTrackSwitchRequested = true
+        wakeDemuxerLocked()
         stateLock.unlock()
     }
 
@@ -305,8 +360,11 @@ final class LgSampleBufferEngine: @unchecked Sendable {
         isStopped = true
         let handle = demuxerHandle
         videoBufferQueue.removeAll()
+        videoQueueHead = 0
         audioBufferQueue.removeAll()
+        audioQueueHead = 0
         queuedBytes = 0
+        wakeDemuxerLocked()
         stateLock.unlock()
 
         if let handle {
@@ -387,14 +445,24 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     }
 
     private func drainQueuesToRenderers() {
+        let lowBytes = Int(Double(maxBufferBytes) * 0.50)
+        let lowAhead = maxBufferAheadSec * 0.50
+
         while let dl = displayLayer, dl.isReadyForMoreMediaData {
             stateLock.lock()
-            if isStopped || videoBufferQueue.isEmpty {
+            if isStopped {
                 stateLock.unlock()
                 break
             }
-            let item = videoBufferQueue.removeFirst()
+            guard let item = popVideoLocked() else {
+                stateLock.unlock()
+                break
+            }
             queuedBytes = max(0, queuedBytes - item.bytes)
+            if bufferFullPaused && queuedBytes <= lowBytes && (lastQueuedVideoPtsSec - currentPlaybackPosSec) <= lowAhead {
+                bufferFullPaused = false
+                wakeDemuxerLocked()
+            }
             let sb = item.sb
             let shouldNotifyFirst = !firstFrameNotified
             if shouldNotifyFirst { firstFrameNotified = true }
@@ -409,12 +477,19 @@ final class LgSampleBufferEngine: @unchecked Sendable {
 
         while audioRenderer.isReadyForMoreMediaData {
             stateLock.lock()
-            if isStopped || audioBufferQueue.isEmpty {
+            if isStopped {
                 stateLock.unlock()
                 break
             }
-            let item = audioBufferQueue.removeFirst()
+            guard let item = popAudioLocked() else {
+                stateLock.unlock()
+                break
+            }
             queuedBytes = max(0, queuedBytes - item.bytes)
+            if bufferFullPaused && queuedBytes <= lowBytes && (lastQueuedVideoPtsSec - currentPlaybackPosSec) <= lowAhead {
+                bufferFullPaused = false
+                wakeDemuxerLocked()
+            }
             let sb = item.sb
             stateLock.unlock()
 
@@ -551,8 +626,6 @@ final class LgSampleBufferEngine: @unchecked Sendable {
             if pendingAudio != nil { audioTrackSwitchStreamIdx = nil }
             let pendingSub: Int32? = subtitleTrackSwitchRequested ? subtitleTrackSwitchStreamIdx : nil
             subtitleTrackSwitchRequested = false
-            let curBytes = queuedBytes
-            let aheadSec = lastQueuedVideoPtsSec - currentPlaybackPosSec
             stateLock.unlock()
 
             if stopped { break }
@@ -574,19 +647,31 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                 notifyBuffering(true)
             }
 
-            if bufferFullPaused {
-                let lowBytes = Int(Double(maxBufferBytes) * 0.80)
-                let lowAhead = maxBufferAheadSec * 0.80
-                if curBytes > lowBytes || aheadSec > lowAhead {
-                    kickRenderersIfNeeded()
-                    Thread.sleep(forTimeInterval: 0.05)
-                    continue
+            let lowBytes = Int(Double(maxBufferBytes) * 0.50)
+            let lowAhead = maxBufferAheadSec * 0.50
+            var shouldSleep = false
+            stateLock.lock()
+            if !isStopped && seekRequestedSec == nil && audioTrackSwitchStreamIdx == nil && !subtitleTrackSwitchRequested {
+                let liveAhead = lastQueuedVideoPtsSec - currentPlaybackPosSec
+                if bufferFullPaused {
+                    if queuedBytes > lowBytes || liveAhead > lowAhead {
+                        demuxSleeping = true
+                        shouldSleep = true
+                    } else {
+                        bufferFullPaused = false
+                    }
+                } else if queuedBytes >= maxBufferBytes || liveAhead >= maxBufferAheadSec {
+                    bufferFullPaused = true
+                    demuxSleeping = true
+                    shouldSleep = true
                 }
-                bufferFullPaused = false
-            } else if curBytes >= maxBufferBytes || aheadSec >= maxBufferAheadSec {
-                bufferFullPaused = true
-                kickRenderersIfNeeded()
-                Thread.sleep(forTimeInterval: 0.05)
+            }
+            stateLock.unlock()
+            if shouldSleep {
+                _ = demuxWakeSemaphore.wait(timeout: .now() + 1.0)
+                stateLock.lock()
+                demuxSleeping = false
+                stateLock.unlock()
                 continue
             }
 
@@ -608,23 +693,28 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                     var startPtsSec: Double = outPkt.pts_sec
                     let pktBytes = Int(outPkt.size)
                     stateLock.lock()
-                    let wasEmpty = videoBufferQueue.isEmpty
+                    let wasEmpty = (videoQueueCountLocked == 0)
                     videoBufferQueue.append((sb, pktBytes))
                     queuedBytes += pktBytes
                     if outPkt.pts_sec > lastQueuedVideoPtsSec {
                         lastQueuedVideoPtsSec = outPkt.pts_sec
                     }
                     let hasAudioTrack = info.audio_track_count > 0
-                    let audioReady = !hasAudioTrack || audioBufferQueue.count >= 2 || videoBufferQueue.count >= 18
-                    if !startedClock && videoBufferQueue.count >= 10 && audioReady {
+                    let audioReady = !hasAudioTrack || audioQueueCountLocked >= 2 || videoQueueCountLocked >= 18
+                    if !startedClock && videoQueueCountLocked >= 10 && audioReady {
                         startedClock = true
                         shouldStartClock = true
                         rateToStart = isPaused ? 0.0 : playbackRate
                         // 取初始队列里最小的 PTS 启动时钟，避免 B 帧重排导致起播前几帧因迟到被丢弃
-                        let minVideoPts = videoBufferQueue
-                            .map { CMSampleBufferGetPresentationTimeStamp($0.sb).seconds }
-                            .filter { $0.isFinite && $0 >= 0 }
-                            .min()
+                        var minVideoPts: Double? = nil
+                        for idx in videoQueueHead..<videoBufferQueue.count {
+                            if let entry = videoBufferQueue[idx] {
+                                let pts = CMSampleBufferGetPresentationTimeStamp(entry.sb).seconds
+                                if pts.isFinite && pts >= 0 {
+                                    minVideoPts = minVideoPts.map { min($0, pts) } ?? pts
+                                }
+                            }
+                        }
                         startPtsSec = minVideoPts ?? max(0, outPkt.pts_sec)
                     }
                     let clockRunningNow = startedClock
@@ -655,7 +745,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                    ) {
                     let pktBytes = Int(outPkt.size)
                     stateLock.lock()
-                    let wasAudioEmpty = audioBufferQueue.isEmpty
+                    let wasAudioEmpty = (audioQueueCountLocked == 0)
                     audioBufferQueue.append((sb, pktBytes))
                     queuedBytes += pktBytes
                     let clockRunningNow = startedClock
@@ -681,12 +771,12 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                 // EOF: drain queues then notify ended
                 while true {
                     stateLock.lock()
-                    let rem = videoBufferQueue.count + audioBufferQueue.count
+                    let rem = videoQueueCountLocked + audioQueueCountLocked
                     let s = isStopped
                     stateLock.unlock()
                     if s || rem == 0 { break }
                     kickRenderersIfNeeded()
-                    Thread.sleep(forTimeInterval: 0.02)
+                    Thread.sleep(forTimeInterval: 0.05)
                 }
                 callbacks.onEnded?()
                 break

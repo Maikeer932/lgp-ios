@@ -634,6 +634,12 @@ struct PlayerCoreScreen: View {
                 evaluateMemberSync()
             }
         }
+        .onChange(of: showOverlay) { visible in
+            controller.isControlsOverlayVisible = visible
+            if visible {
+                controller.syncPlaybackPositionNow()
+            }
+        }
         .onChange(of: showDiagOverlay) { visible in
             controller.isDiagOverlayVisible = visible
             if visible {

@@ -62,6 +62,9 @@ final class MpvPlayerController: ObservableObject {
     @Published var diagLastError: String = ""
 
     var isDiagOverlayVisible: Bool = false
+    var isControlsOverlayVisible: Bool = true
+    private var sbLastUiPosPublishTime: TimeInterval = 0
+    private var sbLatestBufferedEndSec: Double = 0
     let activeRenderPreset: PlayerRenderPreset
     private let swapchainCounter = ThreadSafeIntCounter()
     private let vdLogLock = NSLock()
@@ -348,8 +351,21 @@ final class MpvPlayerController: ObservableObject {
         diagScaleText = String(format: "%.2f/%.2f", scale, nativeScale)
     }
 
+    func syncPlaybackPositionNow() {
+        guard isUsingSampleBufferEngine else { return }
+        positionSeconds = latestRawPositionSeconds
+        bufferEndSeconds = max(latestRawPositionSeconds, sbLatestBufferedEndSec)
+        bufferAheadSeconds = max(0, bufferEndSeconds - latestRawPositionSeconds)
+        sbLastUiPosPublishTime = ProcessInfo.processInfo.systemUptime
+    }
+
     func refreshDiagOverlayNow() {
         diagSwapchainRebuildCount = swapchainCounter.value
+        if isUsingSampleBufferEngine {
+            syncPlaybackPositionNow()
+            diagMemoryMB = LgMemoryMetrics.currentPhysFootprintMB()
+            return
+        }
         sampleDownloadStatsAsync()
     }
 
@@ -1210,9 +1226,9 @@ final class MpvPlayerController: ObservableObject {
                 let mb = LgNetworkMonitor.shared.isWiFiOrWired
                     ? sessionStore.playerMaxCacheWifiMb
                     : sessionStore.playerMaxCacheMobileMb
-                return max(24, min(mb, 64)) * 1024 * 1024
+                return max(20, min(mb, 48)) * 1024 * 1024
             }
-            return 32 * 1024 * 1024
+            return 24 * 1024 * 1024
         }()
 
         layer.videoGravity = aspectMode.sbVideoGravity
@@ -1296,36 +1312,51 @@ final class MpvPlayerController: ObservableObject {
             onProgress: { [weak self] pos, bufEnd in
                 Task { @MainActor [weak self] in
                     guard let self, self.isUsingSampleBufferEngine, !self.isShuttingDown else { return }
-                    self.positionSeconds = pos
                     self.latestRawPositionSeconds = pos
-                    self.bufferEndSeconds = bufEnd
-                    self.bufferAheadSeconds = max(0, bufEnd - pos)
+                    self.sbLatestBufferedEndSec = bufEnd
+                    // 字幕保持 0.25s 精度查表（仅文案真正变更时才改 @Published nativeSubtitleText）
                     self.updateNativeSubtitleForPosition(pos)
 
-                    // 从 LocalStreamProxy 以 1s 窗口 + EMA 平滑采样下载网速，消除瞬时 0/非0 反复跳动
+                    // 降低全屏无控制栏时的 SwiftUI 重绘频率：控制栏隐藏且无诊断浮层时每 2s 同步一次进度，
+                    // 控制栏或诊断浮层展开时保持 0.5s 丝滑刷新，彻底消除 4Hz 全屏视图树重建发热
                     let now = ProcessInfo.processInfo.systemUptime
+                    let uiInterval: TimeInterval = (self.isControlsOverlayVisible || self.isDiagOverlayVisible) ? 0.5 : 2.0
+                    if now - self.sbLastUiPosPublishTime >= uiInterval {
+                        self.sbLastUiPosPublishTime = now
+                        self.positionSeconds = pos
+                        self.bufferEndSeconds = bufEnd
+                        self.bufferAheadSeconds = max(0, bufEnd - pos)
+                    }
+
+                    // 从 LocalStreamProxy 以 1.5s 窗口 + EMA 平滑采样下载网速，仅变化显著时才触发 UI 更新
                     let dt = now - self.sbLastProxySampleTime
-                    if dt >= 1.0 {
+                    if dt >= 1.5 {
                         let snap = LocalStreamProxy.shared.diagnosticsSnapshot(itemId: self.itemId)
                         let deltaBytes = max(0, snap.bytesTotal - self.sbLastProxyBytesTotal)
                         let instantBps = Double(deltaBytes) / dt
+                        let nextSpeed: Int64
                         if deltaBytes == 0 {
                             self.sbZeroSpeedTicks += 1
                             if self.sbZeroSpeedTicks >= 3 {
-                                self.cacheSpeedBytesPerSec = 0
+                                nextSpeed = 0
                             } else {
-                                self.cacheSpeedBytesPerSec = Int64(Double(self.cacheSpeedBytesPerSec) * 0.5)
+                                nextSpeed = Int64(Double(self.cacheSpeedBytesPerSec) * 0.5)
                             }
                         } else {
                             self.sbZeroSpeedTicks = 0
                             let prev = Double(self.cacheSpeedBytesPerSec)
                             let smoothed = prev > 0 ? (prev * 0.55 + instantBps * 0.45) : instantBps
-                            self.cacheSpeedBytesPerSec = Int64(smoothed)
+                            nextSpeed = Int64(smoothed)
                         }
-                        self.downloadedMB = Double(snap.bytesTotal) / (1024.0 * 1024.0)
+                        if abs(nextSpeed - self.cacheSpeedBytesPerSec) >= 65_536 || (nextSpeed == 0 && self.cacheSpeedBytesPerSec != 0) {
+                            self.cacheSpeedBytesPerSec = nextSpeed
+                        }
                         self.sbLastProxyBytesTotal = snap.bytesTotal
                         self.sbLastProxySampleTime = now
-                        self.diagMemoryMB = LgMemoryMetrics.currentPhysFootprintMB()
+                        if self.isDiagOverlayVisible {
+                            self.downloadedMB = Double(snap.bytesTotal) / (1024.0 * 1024.0)
+                            self.diagMemoryMB = LgMemoryMetrics.currentPhysFootprintMB()
+                        }
                     }
                     self.reportProgressIfAllowed(isEvent: false)
                 }

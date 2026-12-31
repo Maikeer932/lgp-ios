@@ -2825,6 +2825,8 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                 var inFlightSends = 0
                 var readPending = false
                 var readSeq: UInt64 = 0
+                var lastReadUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+                var stallTimer: DispatchSourceTimer? = nil
                 var upstreamEOF = false
                 var upstreamErrored = false
                 var downstreamFailed = false
@@ -2846,14 +2848,18 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
             func finishIfNeeded() {
                 var result: (Int64, TimeInterval?, Bool, Bool)? = nil
                 var flushed: Int64 = 0
+                var timerToCancel: DispatchSourceTimer? = nil
                 state.lock.lock()
                 if !state.finished && (state.stopped || (state.upstreamEOF && state.inFlightSends == 0)) {
                     state.finished = true
                     flushed = state.pendingReportBytes
                     state.pendingReportBytes = 0
+                    timerToCancel = state.stallTimer
+                    state.stallTimer = nil
                     result = (state.sentBytes, state.firstByteUptime, state.downstreamFailed, state.upstreamErrored)
                 }
                 state.lock.unlock()
+                timerToCancel?.cancel()
                 if flushed > 0 {
                     onBytesRead?(flushed)
                 }
@@ -2861,6 +2867,29 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                     cont.resume(returning: result)
                 }
             }
+
+            // 单定时器看门狗（每 2 秒检查一次 8 秒停滞），彻底替代每包 asyncAfter 避免高码率下数千定时闭包风暴
+            let watchdog = DispatchSource.makeTimerSource(queue: pumpQueue)
+            watchdog.schedule(deadline: .now() + 2.0, repeating: 2.0)
+            watchdog.setEventHandler {
+                let now = ProcessInfo.processInfo.systemUptime
+                state.lock.lock()
+                let stalled = !state.finished && !state.stopped && state.readPending && (now - state.lastReadUptime >= 8.0)
+                if stalled {
+                    state.readPending = false
+                    state.upstreamErrored = true
+                    state.upstreamEOF = true
+                }
+                state.lock.unlock()
+                if stalled {
+                    upstream.cancel()
+                    finishIfNeeded()
+                }
+            }
+            state.lock.lock()
+            state.stallTimer = watchdog
+            state.lock.unlock()
+            watchdog.resume()
 
             func scheduleReadIfNeeded() {
                 state.lock.lock()
@@ -2878,26 +2907,11 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                 }
                 state.readPending = true
                 state.readSeq &+= 1
+                state.lastReadUptime = ProcessInfo.processInfo.systemUptime
                 let myReadSeq = state.readSeq
                 state.lock.unlock()
 
-                // 8 秒上游读停滞看门狗：仅当下游有空位在等数据且上游完全卡死时触发，绝不误杀正常背压
-                pumpQueue.asyncAfter(deadline: .now() + 8.0) {
-                    state.lock.lock()
-                    let stalled = !state.finished && !state.stopped && state.readPending && state.readSeq == myReadSeq
-                    if stalled {
-                        state.readPending = false
-                        state.upstreamErrored = true
-                        state.upstreamEOF = true
-                    }
-                    state.lock.unlock()
-                    if stalled {
-                        upstream.cancel()
-                        finishIfNeeded()
-                    }
-                }
-
-                upstream.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, err in
+                upstream.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { data, _, isComplete, err in
                     var chunkToSend: Data? = nil
                     var flushed: Int64 = 0
                     var notifyFB = false
@@ -2910,6 +2924,7 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
                         return
                     }
                     state.readPending = false
+                    state.lastReadUptime = ProcessInfo.processInfo.systemUptime
                     if state.stopped {
                         state.lock.unlock()
                         finishIfNeeded()

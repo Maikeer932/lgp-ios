@@ -265,6 +265,7 @@ LgFFDemuxer *lg_ff_open(const char *url, const char *auth_header, double start_s
         av_dict_set(&opts, "reconnect_delay_max", "3", 0);
     }
     av_dict_set(&opts, "rw_timeout", "15000000", 0);
+    av_dict_set(&opts, "recv_buffer_size", "262144", 0);
     if (auth_header && auth_header[0] != '\0') {
         size_t hlen = strlen(auth_header) + 48;
         char *hbuf = (char *)malloc(hlen);

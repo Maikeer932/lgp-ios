@@ -68,6 +68,7 @@ final class MpvMetalLayerView: UIView {
         layer.addSublayer(metalLayer)
 
         sampleBufferLayer.backgroundColor = UIColor.black.cgColor
+        sampleBufferLayer.isOpaque = true
         sampleBufferLayer.videoGravity = .resizeAspect
         sampleBufferLayer.frame = bounds
         sampleBufferLayer.isHidden = true
@@ -93,7 +94,7 @@ final class MpvMetalLayerView: UIView {
             metalLayer.contentsScale = scale
             metalLayer.frame = bounds
             sampleBufferLayer.frame = bounds
-            if metalLayer.drawableSize != targetDrawable {
+            if !metalLayer.isHidden && metalLayer.drawableSize != targetDrawable {
                 metalLayer.drawableSize = targetDrawable
             }
             CATransaction.commit()
