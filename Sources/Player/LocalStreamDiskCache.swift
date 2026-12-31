@@ -494,7 +494,7 @@ final class DiskCachePrefetcher: @unchecked Sendable {
                         }
                         writeOffset += Int64(slice.count)
                         batchReported += Int64(slice.count)
-                        if batchReported >= 1 * 1024 * 1024 {
+                        if batchReported >= 256 * 1024 {
                             onBytesRead?(batchReported)
                             batchReported = 0
                         }

@@ -139,13 +139,13 @@ final class LgSampleBufferEngine: @unchecked Sendable {
 
     init(
         displayLayer: AVSampleBufferDisplayLayer,
-        maxBufferBytes: Int = 24 * 1024 * 1024,
+        maxBufferBytes: Int = 64 * 1024 * 1024,
         maxBufferAheadSec: Double = 25.0,
         callbacks: Callbacks
     ) {
         self.displayLayer = displayLayer
-        // 内存队列固定保持轻量冰凉（16–32 MiB / 20–30s），大缓存统一由 LocalStreamDiskCache 落盘承担，彻底告别发热
-        self.maxBufferBytes = max(16 * 1024 * 1024, min(maxBufferBytes, 32 * 1024 * 1024))
+        // 内存队列保持 64 MiB / 25s（足够覆盖 4K60 双击快进 10s 热缓冲直切，同时保持 0.5.19 冰凉温度；大缓存由磁盘承担）
+        self.maxBufferBytes = max(16 * 1024 * 1024, min(maxBufferBytes, 64 * 1024 * 1024))
         self.maxBufferAheadSec = max(15.0, min(maxBufferAheadSec, 30.0))
         self.callbacks = callbacks
         self.audioFormatDesc = Self.makeFloat32Stereo48kFormatDesc()

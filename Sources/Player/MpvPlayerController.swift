@@ -1239,8 +1239,9 @@ final class MpvPlayerController: ObservableObject {
         sbLastProxySampleTime = ProcessInfo.processInfo.systemUptime
         sbZeroSpeedTicks = 0
 
-        // 原生直出内核内存队列固定保持轻量冰凉（24 MiB / 25s），大缓存（Wi-Fi 1G / 移动 150M）由 LocalStreamDiskCache 落盘承担
-        let maxCacheBytes = 24 * 1024 * 1024
+        // 原生直出内核内存队列保持 64 MiB / 25s（稳妥覆盖 4K60 双击快进 10s 热队列瞬切，同时不发热）；
+        // 150M / 1G 大缓存由 LocalStreamDiskCache 落盘承担
+        let maxCacheBytes = 64 * 1024 * 1024
         let maxAheadSec: Double = 25.0
 
         layer.videoGravity = aspectMode.sbVideoGravity
@@ -1348,9 +1349,9 @@ final class MpvPlayerController: ObservableObject {
                         self.bufferAheadSeconds = max(0, effectiveBufEnd - pos)
                     }
 
-                    // 从 LocalStreamProxy 以 1.5s 窗口 + EMA 平滑采样下载网速，仅变化显著时才触发 UI 更新
+                    // 从 LocalStreamProxy 以 1.0s 窗口 + EMA 平滑采样下载网速（配合 256KB 上报粒度，起播立刻有数且不跳动）
                     let dt = now - self.sbLastProxySampleTime
-                    if dt >= 1.5 {
+                    if dt >= 1.0 {
                         let snap = LocalStreamProxy.shared.diagnosticsSnapshot(itemId: self.itemId)
                         let deltaBytes = max(0, snap.bytesTotal - self.sbLastProxyBytesTotal)
                         let instantBps = Double(deltaBytes) / dt
@@ -1360,15 +1361,15 @@ final class MpvPlayerController: ObservableObject {
                             if self.sbZeroSpeedTicks >= 3 {
                                 nextSpeed = 0
                             } else {
-                                nextSpeed = Int64(Double(self.cacheSpeedBytesPerSec) * 0.5)
+                                nextSpeed = Int64(Double(self.cacheSpeedBytesPerSec) * 0.6)
                             }
                         } else {
                             self.sbZeroSpeedTicks = 0
                             let prev = Double(self.cacheSpeedBytesPerSec)
-                            let smoothed = prev > 0 ? (prev * 0.55 + instantBps * 0.45) : instantBps
+                            let smoothed = prev > 0 ? (prev * 0.60 + instantBps * 0.40) : instantBps
                             nextSpeed = Int64(smoothed)
                         }
-                        if abs(nextSpeed - self.cacheSpeedBytesPerSec) >= 65_536 || (nextSpeed == 0 && self.cacheSpeedBytesPerSec != 0) {
+                        if abs(nextSpeed - self.cacheSpeedBytesPerSec) >= 32_768 || (nextSpeed == 0 && self.cacheSpeedBytesPerSec != 0) {
                             self.cacheSpeedBytesPerSec = nextSpeed
                         }
                         self.sbLastProxyBytesTotal = snap.bytesTotal

@@ -626,7 +626,14 @@ final class LocalStreamProxy: @unchecked Sendable {
         }
         let clampedFrac = min(max(approxFraction, 0.0), 1.0)
         let probeOffset = Int64(Double(total) * clampedFrac)
-        let cachedEnd = dc.contiguousCachedEnd(from: probeOffset)
+        var cachedEnd = dc.contiguousCachedEnd(from: probeOffset)
+        // 若起播头部由 rangeCache 命中导致前 2MB 尚未落盘，容错探测 2MB 后的主连续缓存段
+        if cachedEnd <= probeOffset && probeOffset < 4 * 1024 * 1024 {
+            let headSkipEnd = dc.contiguousCachedEnd(from: 2 * 1024 * 1024)
+            if headSkipEnd > 2 * 1024 * 1024 {
+                cachedEnd = headSkipEnd
+            }
+        }
         guard cachedEnd > probeOffset else { return nil }
         return min(1.0, Double(cachedEnd) / Double(total))
     }
@@ -1094,6 +1101,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                                 else { data = await inflight.readChunk(from: Int(cursor), maxLength: want) }
                                 guard let chunk = data, !chunk.isEmpty else { break }
                                 guard isConnectionActive(conn), await sendChunk(chunk, on: conn) else { return -1 }
+                                session.diskCache?.write(offset: cursor, data: chunk)
                                 if firstByteMs < 0 {
                                     firstByteMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - reqStartTime) * 1000).rounded()))
                                     recordFirstByteSuccess(session: session)
@@ -1264,6 +1272,7 @@ final class LocalStreamProxy: @unchecked Sendable {
                 var firstByteMs = -1
                 for slice in cachedChunks {
                     guard isConnectionActive(conn), await sendChunk(slice, on: conn) else { return -1 }
+                    session.diskCache?.write(offset: reqStart + sent, data: slice)
                     if firstByteMs < 0 {
                         firstByteMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - reqStartTime) * 1000).rounded()))
                         recordFirstByteSuccess(session: session, reqStart: reqStart)
@@ -1323,7 +1332,8 @@ final class LocalStreamProxy: @unchecked Sendable {
         let sessShort = String(session.sessionId.prefix(6))
         let itemId = session.itemId
         if reqEnd == nil, let dc = session.diskCache, !dc.isFull() {
-            session.diskPrefetcher?.start(fromOffset: reqStart, delaySec: 2.5)
+            // 延迟 4 秒再启动后台磁盘预拉，避免与起播主连接抢带宽；起始偏移自动跳过主连接已落盘部分
+            session.diskPrefetcher?.start(fromOffset: reqStart, delaySec: 4.0)
         }
         let streamer = Http11DirectStreamRelay(
             queue: queue,
@@ -2968,7 +2978,7 @@ private final class Http11DirectStreamRelay: @unchecked Sendable {
 
             let state = PumpState()
             let maxInFlight = 2
-            let reportBatchThreshold: Int64 = 1 * 1024 * 1024
+            let reportBatchThreshold: Int64 = 256 * 1024
             let onBytesRead = self.onBytesRead
             let pumpQueue = self.queue
 
