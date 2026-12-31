@@ -252,10 +252,10 @@ LgFFDemuxer *lg_ff_open(const char *url, const char *auth_header, double start_s
     }
     ctx->interrupt_callback.callback = lg_interrupt_cb;
     ctx->interrupt_callback.opaque = d;
-    // 512 KiB / 0.5s 探针：100% 命中详情页 2MiB 本地预热缓存，零额外网络等待秒开
+    // 512 KiB / 0.5s 探针：100% 命中详情页 1.5MiB 本地预热缓存，零额外网络等待秒开；
+    // 严禁设置 AVFMT_FLAG_FAST_SEEK：会导致 MKV 跳过文件尾 Cues 索引改用粗略估算跳转并顺序扫描数百 MB 卡死续播
     ctx->probesize = 512 * 1024;
     ctx->max_analyze_duration = 500000;
-    ctx->flags |= AVFMT_FLAG_FAST_SEEK;
 
     AVDictionary *opts = NULL;
     int is_loopback = (url && (strncmp(url, "http://127.0.0.1", 16) == 0 || strncmp(url, "http://localhost", 16) == 0));
@@ -338,8 +338,17 @@ LgFFDemuxer *lg_ff_open(const char *url, const char *auth_header, double start_s
     }
 
     if (start_sec > 1.0) {
-        int64_t ts = (int64_t)(start_sec * (double)AV_TIME_BASE);
-        if (av_seek_frame(ctx, -1, ts, AVSEEK_FLAG_BACKWARD) >= 0) {
+        double vtb = lg_q2d(vst->time_base);
+        int seek_ret = -1;
+        if (vtb > 0.0) {
+            int64_t vts = (int64_t)(start_sec / vtb);
+            seek_ret = avformat_seek_file(ctx, v_idx, INT64_MIN, vts, vts, AVSEEK_FLAG_BACKWARD);
+        }
+        if (seek_ret < 0) {
+            int64_t ts = (int64_t)(start_sec * (double)AV_TIME_BASE);
+            seek_ret = av_seek_frame(ctx, -1, ts, AVSEEK_FLAG_BACKWARD);
+        }
+        if (seek_ret >= 0) {
             d->waiting_keyframe = 1;
             d->last_video_pts = start_sec;
             d->last_audio_pts = start_sec;
@@ -474,8 +483,19 @@ int32_t lg_ff_select_subtitle(LgFFDemuxer *d, int32_t stream_idx) {
 
 int32_t lg_ff_seek(LgFFDemuxer *d, double target_sec) {
     if (!d || !d->fmt_ctx) return -1;
-    int64_t ts = (int64_t)(target_sec * (double)AV_TIME_BASE);
-    int ret = av_seek_frame(d->fmt_ctx, -1, ts, AVSEEK_FLAG_BACKWARD);
+    int ret = -1;
+    if (d->video_stream_idx >= 0 && d->video_stream_idx < (int32_t)d->fmt_ctx->nb_streams) {
+        AVStream *vst = d->fmt_ctx->streams[d->video_stream_idx];
+        double vtb = lg_q2d(vst->time_base);
+        if (vtb > 0.0) {
+            int64_t vts = (int64_t)(target_sec / vtb);
+            ret = avformat_seek_file(d->fmt_ctx, d->video_stream_idx, INT64_MIN, vts, vts, AVSEEK_FLAG_BACKWARD);
+        }
+    }
+    if (ret < 0) {
+        int64_t ts = (int64_t)(target_sec * (double)AV_TIME_BASE);
+        ret = av_seek_frame(d->fmt_ctx, -1, ts, AVSEEK_FLAG_BACKWARD);
+    }
     if (d->audio_ctx) avcodec_flush_buffers(d->audio_ctx);
     d->pending_audio_frames = 0;
     d->waiting_keyframe = 1;
