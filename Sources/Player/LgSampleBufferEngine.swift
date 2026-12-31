@@ -438,8 +438,8 @@ final class LgSampleBufferEngine: @unchecked Sendable {
         }
 
         let durSec = openCtx.pointee.duration > 0 ? Double(openCtx.pointee.duration) / Double(AV_TIME_BASE) : 0
-        let avgFps = av_q2d(vStream.pointee.avg_frame_rate)
-        let rFps = av_q2d(vStream.pointee.r_frame_rate)
+        let avgFps = Self.q2d(vStream.pointee.avg_frame_rate)
+        let rFps = Self.q2d(vStream.pointee.r_frame_rate)
         let fps = (avgFps.isFinite && avgFps > 1.0 && avgFps < 240.0) ? avgFps : ((rFps.isFinite && rFps > 1.0 && rFps < 240.0) ? rFps : 30.0)
         let vCodecName = (vCodecId == AV_CODEC_ID_HEVC) ? "HEVC" : "H.264"
 
@@ -563,10 +563,10 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                 }
 
                 let rawPts = pkt.pointee.pts != Int64.min ? pkt.pointee.pts : pkt.pointee.dts
-                let ptsSec = rawPts != Int64.min ? Double(rawPts) * av_q2d(vTimeBase) : lastGoodVideoPtsSec
+                let ptsSec = rawPts != Int64.min ? Double(rawPts) * Self.q2d(vTimeBase) : lastGoodVideoPtsSec
                 lastGoodVideoPtsSec = max(0, ptsSec)
-                let dtsSec = pkt.pointee.dts != Int64.min ? Double(pkt.pointee.dts) * av_q2d(vTimeBase) : ptsSec
-                let durPacketSec = pkt.pointee.duration > 0 ? Double(pkt.pointee.duration) * av_q2d(vTimeBase) : (1.0 / fps)
+                let dtsSec = pkt.pointee.dts != Int64.min ? Double(pkt.pointee.dts) * Self.q2d(vTimeBase) : ptsSec
+                let durPacketSec = pkt.pointee.duration > 0 ? Double(pkt.pointee.duration) * Self.q2d(vTimeBase) : (1.0 / fps)
 
                 if let sb = Self.createVideoSampleBuffer(
                     packet: pkt,
@@ -870,6 +870,10 @@ final class LgSampleBufferEngine: @unchecked Sendable {
         return sb
     }
 
+    private static func q2d(_ r: AVRational) -> Double {
+        r.den != 0 ? Double(r.num) / Double(r.den) : 0.0
+    }
+
     private static func readDictString(_ dict: OpaquePointer?, key: String) -> String? {
         guard let dict, let entry = av_dict_get(dict, key, nil, 0), let val = entry.pointee.value else {
             return nil
@@ -1031,7 +1035,8 @@ private final class AudioDecodePipe {
 
             let ptsSec: Double
             if frm.pointee.best_effort_timestamp != Int64.min {
-                ptsSec = Double(frm.pointee.best_effort_timestamp) * av_q2d(timeBase)
+                let tbScale = timeBase.den != 0 ? Double(timeBase.num) / Double(timeBase.den) : 0.0
+                ptsSec = Double(frm.pointee.best_effort_timestamp) * tbScale
             } else {
                 ptsSec = lastPtsSec
             }

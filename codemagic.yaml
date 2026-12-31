@@ -14,7 +14,7 @@ workflows:
 
       - name: Build unsigned Release app (arm64)
         script: |
-          set -euo pipefail
+          set -o pipefail
           xcodebuild build \
             -project LiuguangPlayer.xcodeproj \
             -scheme LiuguangPlayer \
@@ -24,7 +24,11 @@ workflows:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            ARCHS=arm64
+            ARCHS=arm64 > "$CM_BUILD_DIR/xcodebuild.log" 2>&1 || {
+              echo "=== XCODEBUILD ERRORS ==="
+              grep -nE "error:|BUILD FAILED" "$CM_BUILD_DIR/xcodebuild.log" | tail -n 45
+              exit 65
+            }
 
       - name: Package unsigned IPA
         script: |
