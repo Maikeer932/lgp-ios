@@ -55,12 +55,16 @@ final class LgSampleBufferEngine: @unchecked Sendable {
         let fps: Double
         let audioTracks: [TrackOption]
         let selectedAudioTrackId: Int?
+        let subtitleTracks: [TrackOption]
+        let selectedSubtitleTrackId: Int?
     }
 
     struct Callbacks {
         var onMetadataReady: (@Sendable (Metadata) -> Void)?
         var onFirstFrame: (@Sendable () -> Void)?
         var onProgress: (@Sendable (_ positionSec: Double, _ bufferedEndSec: Double) -> Void)?
+        var onEmbeddedSubtitleCue: (@Sendable (_ cue: SimpleSubtitleCue) -> Void)?
+        var onSeekReset: (@Sendable () -> Void)?
         var onBufferingChanged: (@Sendable (_ isBuffering: Bool) -> Void)?
         var onEnded: (@Sendable () -> Void)?
         var onFailure: (@Sendable (_ reason: String) -> Void)?
@@ -83,22 +87,27 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     private var playbackRate: Float = 1.0
     private var seekRequestedSec: Double? = nil
     private var audioTrackSwitchStreamIdx: Int32? = nil
+    private var subtitleTrackSwitchStreamIdx: Int32? = nil
+    private var subtitleTrackSwitchRequested = false
     private var startedClock = false
     private var firstFrameNotified = false
     private var lastQueuedVideoPtsSec: Double = 0
+    private var currentPlaybackPosSec: Double = 0
     private var isBufferingState = true
 
-    // Bounded sample queues guarded by stateLock
-    private var videoBufferQueue: [CMSampleBuffer] = []
-    private var audioBufferQueue: [CMSampleBuffer] = []
-    private let maxVideoQueueCount = 90
-    private let maxAudioQueueCount = 90
+    // Bounded sample queues guarded by stateLock (byte-budgeted so high-speed buffering reaches 30-90s ahead)
+    private var videoBufferQueue: [(sb: CMSampleBuffer, bytes: Int)] = []
+    private var audioBufferQueue: [(sb: CMSampleBuffer, bytes: Int)] = []
+    private var queuedBytes: Int = 0
+    private let maxBufferBytes: Int
+    private let maxBufferAheadSec: Double = 90.0
 
     private var progressTimer: DispatchSourceTimer?
     private let audioFormatDesc: CMAudioFormatDescription?
 
-    init(displayLayer: AVSampleBufferDisplayLayer, callbacks: Callbacks) {
+    init(displayLayer: AVSampleBufferDisplayLayer, maxBufferBytes: Int = 48 * 1024 * 1024, callbacks: Callbacks) {
         self.displayLayer = displayLayer
+        self.maxBufferBytes = max(24 * 1024 * 1024, min(maxBufferBytes, 160 * 1024 * 1024))
         self.callbacks = callbacks
         self.audioFormatDesc = Self.makeFloat32Stereo48kFormatDesc()
         audioRenderer.audioTimePitchAlgorithm = .timeDomain
@@ -149,7 +158,11 @@ final class LgSampleBufferEngine: @unchecked Sendable {
         seekRequestedSec = clamped
         videoBufferQueue.removeAll(keepingCapacity: true)
         audioBufferQueue.removeAll(keepingCapacity: true)
+        queuedBytes = 0
+        currentPlaybackPosSec = clamped
         stateLock.unlock()
+
+        callbacks.onSeekReset?()
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -162,12 +175,22 @@ final class LgSampleBufferEngine: @unchecked Sendable {
     func selectAudioTrack(streamIndex: Int) {
         stateLock.lock()
         audioTrackSwitchStreamIdx = Int32(streamIndex)
+        for item in audioBufferQueue {
+            queuedBytes = max(0, queuedBytes - item.bytes)
+        }
         audioBufferQueue.removeAll(keepingCapacity: true)
         stateLock.unlock()
 
         DispatchQueue.main.async { [weak self] in
             self?.audioRenderer.flush()
         }
+    }
+
+    func selectSubtitleTrack(streamIndex: Int?) {
+        stateLock.lock()
+        subtitleTrackSwitchStreamIdx = streamIndex.map { Int32($0) } ?? -1
+        subtitleTrackSwitchRequested = true
+        stateLock.unlock()
     }
 
     func stop() {
@@ -180,6 +203,7 @@ final class LgSampleBufferEngine: @unchecked Sendable {
         let handle = demuxerHandle
         videoBufferQueue.removeAll()
         audioBufferQueue.removeAll()
+        queuedBytes = 0
         stateLock.unlock()
 
         if let handle {
@@ -224,6 +248,9 @@ final class LgSampleBufferEngine: @unchecked Sendable {
 
             let cur = self.synchronizer.currentTime().seconds
             if cur.isFinite && cur >= 0 {
+                self.stateLock.lock()
+                self.currentPlaybackPosSec = cur
+                self.stateLock.unlock()
                 self.callbacks.onProgress?(cur, max(cur, bufEnd))
             }
             if !paused && self.synchronizer.rate == 0.0 && bufEnd > cur + 0.2 {
@@ -259,7 +286,9 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                 stateLock.unlock()
                 break
             }
-            let sb = videoBufferQueue.removeFirst()
+            let item = videoBufferQueue.removeFirst()
+            queuedBytes = max(0, queuedBytes - item.bytes)
+            let sb = item.sb
             let shouldNotifyFirst = !firstFrameNotified
             if shouldNotifyFirst { firstFrameNotified = true }
             stateLock.unlock()
@@ -277,7 +306,9 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                 stateLock.unlock()
                 break
             }
-            let sb = audioBufferQueue.removeFirst()
+            let item = audioBufferQueue.removeFirst()
+            queuedBytes = max(0, queuedBytes - item.bytes)
+            let sb = item.sb
             stateLock.unlock()
 
             if audioRenderer.status == .failed { audioRenderer.flush() }
@@ -360,6 +391,31 @@ final class LgSampleBufferEngine: @unchecked Sendable {
             }
         }
 
+        var subtitleTracks: [TrackOption] = []
+        for i in 0..<info.subtitle_track_count {
+            var sIdx: Int32 = -1
+            var sel: Int32 = 0
+            if lg_ff_get_subtitle_track(handle, i, &sIdx, &tBuf, 128, &lBuf, 32, &cBuf, 32, &sel) == 0 {
+                let title = String(cString: tBuf)
+                let lang = String(cString: lBuf)
+                let codec = String(cString: cBuf)
+                let display = !title.isEmpty
+                    ? title
+                    : ([lang.isEmpty ? nil : lang.uppercased(), codec.isEmpty ? nil : codec.uppercased()]
+                        .compactMap { $0 }.joined(separator: " · "))
+                subtitleTracks.append(
+                    TrackOption(
+                        id: Int(sIdx),
+                        title: display.isEmpty ? "内封字幕 #\(sIdx)" : display,
+                        language: lang.isEmpty ? nil : lang,
+                        isExternal: false,
+                        isSelected: sel != 0,
+                        codec: codec.isEmpty ? nil : codec
+                    )
+                )
+            }
+        }
+
         callbacks.onMetadataReady?(
             Metadata(
                 durationSec: info.duration_sec,
@@ -368,7 +424,9 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                 videoCodec: info.video_codec_kind == 2 ? "HEVC" : "H.264",
                 fps: info.fps,
                 audioTracks: audioTracks,
-                selectedAudioTrackId: info.active_audio_stream_idx >= 0 ? Int(info.active_audio_stream_idx) : nil
+                selectedAudioTrackId: info.active_audio_stream_idx >= 0 ? Int(info.active_audio_stream_idx) : nil,
+                subtitleTracks: subtitleTracks,
+                selectedSubtitleTrackId: info.active_subtitle_stream_idx >= 0 ? Int(info.active_subtitle_stream_idx) : nil
             )
         )
 
@@ -384,8 +442,10 @@ final class LgSampleBufferEngine: @unchecked Sendable {
             if pendingSeek != nil { seekRequestedSec = nil }
             let pendingAudio = audioTrackSwitchStreamIdx
             if pendingAudio != nil { audioTrackSwitchStreamIdx = nil }
-            let vCount = videoBufferQueue.count
-            let aCount = audioBufferQueue.count
+            let pendingSub: Int32? = subtitleTrackSwitchRequested ? subtitleTrackSwitchStreamIdx : nil
+            subtitleTrackSwitchRequested = false
+            let curBytes = queuedBytes
+            let aheadSec = lastQueuedVideoPtsSec - currentPlaybackPosSec
             stateLock.unlock()
 
             if stopped { break }
@@ -393,19 +453,23 @@ final class LgSampleBufferEngine: @unchecked Sendable {
             if let newAudioIdx = pendingAudio {
                 _ = lg_ff_select_audio(handle, newAudioIdx)
             }
+            if let newSubIdx = pendingSub {
+                _ = lg_ff_select_subtitle(handle, newSubIdx)
+            }
 
             if let targetSec = pendingSeek {
                 _ = lg_ff_seek(handle, targetSec)
                 stateLock.lock()
                 startedClock = false
                 lastQueuedVideoPtsSec = targetSec
+                currentPlaybackPosSec = targetSec
                 stateLock.unlock()
                 notifyBuffering(true)
             }
 
-            if vCount >= maxVideoQueueCount || (info.audio_track_count > 0 && aCount >= maxAudioQueueCount) {
+            if curBytes >= maxBufferBytes || aheadSec >= maxBufferAheadSec {
                 kickRenderersIfNeeded()
-                Thread.sleep(forTimeInterval: 0.005)
+                Thread.sleep(forTimeInterval: 0.01)
                 continue
             }
 
@@ -424,8 +488,10 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                    ) {
                     var shouldStartClock = false
                     var rateToStart: Float = 1.0
+                    let pktBytes = Int(outPkt.size)
                     stateLock.lock()
-                    videoBufferQueue.append(sb)
+                    videoBufferQueue.append((sb, pktBytes))
+                    queuedBytes += pktBytes
                     if outPkt.pts_sec > lastQueuedVideoPtsSec {
                         lastQueuedVideoPtsSec = outPkt.pts_sec
                     }
@@ -454,10 +520,25 @@ final class LgSampleBufferEngine: @unchecked Sendable {
                        ptsSec: outPkt.pts_sec,
                        formatDesc: aDesc
                    ) {
+                    let pktBytes = Int(outPkt.size)
                     stateLock.lock()
-                    audioBufferQueue.append(sb)
+                    audioBufferQueue.append((sb, pktBytes))
+                    queuedBytes += pktBytes
                     stateLock.unlock()
                     kickRenderersIfNeeded()
+                }
+            } else if ret == 3 {
+                if let ptr = outPkt.data, outPkt.size > 0 {
+                    let rawData = Data(bytes: ptr, count: Int(outPkt.size))
+                    if let text = String(data: rawData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !text.isEmpty {
+                        let cue = SimpleSubtitleCue(
+                            startSec: outPkt.pts_sec,
+                            endSec: outPkt.pts_sec + max(0.5, outPkt.duration_sec),
+                            text: text
+                        )
+                        callbacks.onEmbeddedSubtitleCue?(cue)
+                    }
                 }
             } else if ret == 0 {
                 // EOF: drain queues then notify ended

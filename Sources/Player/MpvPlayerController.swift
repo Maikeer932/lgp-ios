@@ -98,8 +98,9 @@ final class MpvPlayerController: ObservableObject {
     private var sbEngine: LgSampleBufferEngine?
     private var sbFallbackMpvParams: (url: String, startSec: Double, readahead: String, authHeader: String, shouldSetAuth: Bool)? = nil
     private var sbSubtitleCuesById: [Int: [SimpleSubtitleCue]] = [:]
+    private var sbEmbeddedCues: [SimpleSubtitleCue] = []
     private var sbSelectedSubtitleId: Int? = nil
-    private var sbNextSubId: Int = 100
+    private var sbNextSubId: Int = 1000
     private var sbLastProxyBytesTotal: Int64 = 0
     private var sbLastProxySampleTime: TimeInterval = 0
 
@@ -420,12 +421,23 @@ final class MpvPlayerController: ObservableObject {
             if id == nil {
                 isChineseSubtitleSelected = false
                 nativeSubtitleText = ""
+                sbEngine?.selectSubtitleTrack(streamIndex: nil)
+                sbEmbeddedCues.removeAll(keepingCapacity: true)
                 subtitleTracks = subtitleTracks.map { t in
                     var copy = t
                     copy.isSelected = false
                     return copy
                 }
             } else if let targetId = id {
+                if sbSubtitleCuesById[targetId] != nil {
+                    // External SRT/VTT track selected -> disable embedded demux stream
+                    sbEngine?.selectSubtitleTrack(streamIndex: nil)
+                    sbEmbeddedCues.removeAll(keepingCapacity: true)
+                } else {
+                    // Embedded subtitle track selected
+                    sbEmbeddedCues.removeAll(keepingCapacity: true)
+                    sbEngine?.selectSubtitleTrack(streamIndex: targetId)
+                }
                 subtitleTracks = subtitleTracks.map { t in
                     var copy = t
                     copy.isSelected = (t.id == targetId)
@@ -1150,12 +1162,23 @@ final class MpvPlayerController: ObservableObject {
         isUsingSampleBufferEngine = true
         nativeSubtitleText = ""
         sbSubtitleCuesById.removeAll()
+        sbEmbeddedCues.removeAll()
         sbSelectedSubtitleId = nil
-        sbNextSubId = 100
+        sbNextSubId = 1000
         subtitleTracks = []
         audioTracks = []
         sbLastProxyBytesTotal = LocalStreamProxy.shared.diagnosticsSnapshot(itemId: itemId).bytesTotal
         sbLastProxySampleTime = ProcessInfo.processInfo.systemUptime
+
+        let maxCacheBytes: Int = {
+            if sessionStore.isPlayerMaxCacheEnabled {
+                let mb = LgNetworkMonitor.shared.isWiFiOrWired
+                    ? sessionStore.playerMaxCacheWifiMb
+                    : sessionStore.playerMaxCacheMobileMb
+                return max(48, min(mb, 160)) * 1024 * 1024
+            }
+            return 48 * 1024 * 1024
+        }()
 
         layer.videoGravity = aspectMode.sbVideoGravity
         layer.isHidden = false
@@ -1182,6 +1205,37 @@ final class MpvPlayerController: ObservableObject {
                     self.diagContainerFps = String(format: "%.2f", meta.fps)
                     self.diagEstVfFps = String(format: "%.2f", meta.fps)
                     self.audioTracks = meta.audioTracks
+                    if !meta.subtitleTracks.isEmpty {
+                        // Merge embedded subtitle tracks with any already-downloaded external tracks
+                        let existingExt = self.subtitleTracks.filter { $0.isExternal }
+                        var merged = meta.subtitleTracks + existingExt
+                        if self.sbSelectedSubtitleId == nil {
+                            let pref = self.sessionStore.subtitlePreference
+                            let chosenId: Int? = {
+                                switch pref {
+                                case .off:
+                                    return nil
+                                case .chinese:
+                                    return merged.first(where: { Self.isChineseTrack($0) })?.id ?? merged.first?.id
+                                case .original:
+                                    return merged.first?.id
+                                }
+                            }()
+                            self.sbSelectedSubtitleId = chosenId
+                            self.activeSubtitleId = chosenId.map(String.init) ?? "no"
+                            if let cid = chosenId, self.sbSubtitleCuesById[cid] == nil {
+                                self.sbEngine?.selectSubtitleTrack(streamIndex: cid)
+                            } else {
+                                self.sbEngine?.selectSubtitleTrack(streamIndex: nil)
+                            }
+                        }
+                        merged = merged.map { t in
+                            var copy = t
+                            copy.isSelected = (t.id == self.sbSelectedSubtitleId)
+                            return copy
+                        }
+                        self.subtitleTracks = merged
+                    }
                 }
             },
             onFirstFrame: { [weak self] in
@@ -1228,6 +1282,23 @@ final class MpvPlayerController: ObservableObject {
                     self.reportProgressIfAllowed(isEvent: false)
                 }
             },
+            onEmbeddedSubtitleCue: { [weak self] cue in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isUsingSampleBufferEngine, !self.isShuttingDown else { return }
+                    self.sbEmbeddedCues.append(cue)
+                    if self.sbEmbeddedCues.count > 240 {
+                        self.sbEmbeddedCues.removeFirst(self.sbEmbeddedCues.count - 200)
+                    }
+                    self.updateNativeSubtitleForPosition(self.positionSeconds)
+                }
+            },
+            onSeekReset: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isUsingSampleBufferEngine else { return }
+                    self.sbEmbeddedCues.removeAll(keepingCapacity: true)
+                    self.nativeSubtitleText = ""
+                }
+            },
             onBufferingChanged: { [weak self] buffering in
                 Task { @MainActor [weak self] in
                     guard let self, self.isUsingSampleBufferEngine, !self.isShuttingDown else { return }
@@ -1252,9 +1323,16 @@ final class MpvPlayerController: ObservableObject {
             }
         )
 
-        let engine = LgSampleBufferEngine(displayLayer: layer, callbacks: callbacks)
+        let engine = LgSampleBufferEngine(displayLayer: layer, maxBufferBytes: maxCacheBytes, callbacks: callbacks)
         sbEngine = engine
         engine.start(url: url, startSec: startSec, authHeader: authHeader)
+    }
+
+    private static func isChineseTrack(_ track: TrackOption) -> Bool {
+        let lang = (track.language ?? "").lowercased()
+        let title = track.title.lowercased()
+        return lang.contains("zh") || lang.contains("chi") || lang.contains("chs") || lang.contains("cht")
+            || title.contains("中") || title.contains("简体") || title.contains("繁体")
     }
 
     private func registerNativeExternalSubtitle(spec: ExternalSubtitleSpec, cues: [SimpleSubtitleCue]) {
@@ -1288,11 +1366,17 @@ final class MpvPlayerController: ObservableObject {
     }
 
     private func updateNativeSubtitleForPosition(_ seconds: Double) {
-        guard isUsingSampleBufferEngine, let sid = sbSelectedSubtitleId, let cues = sbSubtitleCuesById[sid] else {
+        guard isUsingSampleBufferEngine, let sid = sbSelectedSubtitleId else {
             if !nativeSubtitleText.isEmpty { nativeSubtitleText = "" }
             return
         }
-        let text = SimpleSubtitleParser.activeText(in: cues, at: seconds)
+        let text: String
+        if let extCues = sbSubtitleCuesById[sid] {
+            text = SimpleSubtitleParser.activeText(in: extCues, at: seconds)
+        } else {
+            let active = sbEmbeddedCues.filter { seconds >= $0.startSec && seconds <= $0.endSec }
+            text = active.map(\.text).joined(separator: "\n")
+        }
         if text != nativeSubtitleText {
             nativeSubtitleText = text
         }
@@ -1328,6 +1412,7 @@ final class MpvPlayerController: ObservableObject {
         isUsingSampleBufferEngine = false
         nativeSubtitleText = ""
         sbSubtitleCuesById.removeAll()
+        sbEmbeddedCues.removeAll()
         sbSelectedSubtitleId = nil
     }
 

@@ -35,6 +35,10 @@ struct LgFFDemuxer {
     int32_t audio_streams[32];
     int32_t audio_stream_count;
 
+    int32_t subtitle_stream_idx;
+    int32_t subtitle_streams[32];
+    int32_t subtitle_stream_count;
+
     AVCodecContext *audio_ctx;
     struct SwrContext *swr_ctx;
     AVFrame *audio_frame;
@@ -43,10 +47,14 @@ struct LgFFDemuxer {
     uint8_t *pcm_buf;
     int32_t pcm_buf_cap;
 
+    char sub_text_buf[4096];
+
     int32_t waiting_keyframe;
     double fps;
     double last_video_pts;
     double last_audio_pts;
+    int64_t audio_sample_cursor;
+    int32_t audio_cursor_initialized;
     int32_t pending_audio_frames;
 
     atomic_int aborted;
@@ -59,6 +67,101 @@ static int lg_interrupt_cb(void *opaque) {
 
 static double lg_q2d(AVRational r) {
     return (r.den != 0) ? ((double)r.num / (double)r.den) : 0.0;
+}
+
+static int lg_is_text_subtitle_codec(enum AVCodecID cid) {
+    switch (cid) {
+        case AV_CODEC_ID_SUBRIP:
+        case AV_CODEC_ID_SRT:
+        case AV_CODEC_ID_ASS:
+        case AV_CODEC_ID_SSA:
+        case AV_CODEC_ID_WEBVTT:
+        case AV_CODEC_ID_MOV_TEXT:
+        case AV_CODEC_ID_TEXT:
+        case AV_CODEC_ID_UTF8:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+/// Extract clean UTF-8 text from an embedded SRT / ASS / SSA / WebVTT / mov_text packet.
+static int32_t lg_extract_subtitle_text(
+    enum AVCodecID cid,
+    const uint8_t *data,
+    int32_t size,
+    char *out_buf,
+    int32_t out_cap
+) {
+    if (!data || size <= 0 || !out_buf || out_cap <= 1) return 0;
+
+    const uint8_t *src = data;
+    int32_t len = size;
+
+    // mov_text packets start with a 2-byte big-endian text length prefix
+    if (cid == AV_CODEC_ID_MOV_TEXT && len >= 2) {
+        int32_t txt_len = ((int32_t)src[0] << 8) | (int32_t)src[1];
+        if (txt_len > 0 && txt_len + 2 <= len) {
+            src += 2;
+            len = txt_len;
+        }
+    }
+
+    // Matroska ASS/SSA packet format: ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text (8 commas before text)
+    if (cid == AV_CODEC_ID_ASS || cid == AV_CODEC_ID_SSA) {
+        int commas = 0;
+        int32_t i = 0;
+        while (i < len && commas < 8) {
+            if (src[i] == ',') commas++;
+            i++;
+        }
+        if (commas == 8 && i < len) {
+            src += i;
+            len -= i;
+        }
+    }
+
+    int32_t w = 0;
+    int in_brace = 0;
+    int in_angle = 0;
+    for (int32_t i = 0; i < len && w < out_cap - 1; i++) {
+        uint8_t c = src[i];
+        if (c == '\r') continue;
+        if (c == '{' && i + 1 < len && src[i + 1] == '\\') {
+            in_brace = 1;
+            continue;
+        }
+        if (in_brace) {
+            if (c == '}') in_brace = 0;
+            continue;
+        }
+        if (c == '<') {
+            in_angle = 1;
+            continue;
+        }
+        if (in_angle) {
+            if (c == '>') in_angle = 0;
+            continue;
+        }
+        if (c == '\\' && i + 1 < len && (src[i + 1] == 'N' || src[i + 1] == 'n')) {
+            out_buf[w++] = '\n';
+            i++;
+            continue;
+        }
+        if (c == '\\' && i + 1 < len && src[i + 1] == 'h') {
+            out_buf[w++] = ' ';
+            i++;
+            continue;
+        }
+        out_buf[w++] = (char)c;
+    }
+
+    // Trim trailing whitespace/newlines
+    while (w > 0 && (out_buf[w - 1] == '\n' || out_buf[w - 1] == ' ' || out_buf[w - 1] == '\t')) {
+        w--;
+    }
+    out_buf[w] = '\0';
+    return w;
 }
 
 static void lg_close_audio_decoder(LgFFDemuxer *d) {
@@ -130,6 +233,7 @@ static int lg_open_audio_decoder(LgFFDemuxer *d, int32_t stream_idx) {
     d->swr_ctx = swr;
     d->audio_frame = frm;
     d->audio_stream_idx = stream_idx;
+    d->audio_cursor_initialized = 0;
     return 0;
 }
 
@@ -139,6 +243,7 @@ LgFFDemuxer *lg_ff_open(const char *url, const char *auth_header, double start_s
     atomic_init(&d->aborted, 0);
     d->video_stream_idx = -1;
     d->audio_stream_idx = -1;
+    d->subtitle_stream_idx = -1;
 
     AVFormatContext *ctx = avformat_alloc_context();
     if (!ctx) {
@@ -202,14 +307,23 @@ LgFFDemuxer *lg_ff_open(const char *url, const char *auth_header, double start_s
     double rfps = lg_q2d(vst->r_frame_rate);
     d->fps = (afps > 1.0 && afps < 240.0) ? afps : ((rfps > 1.0 && rfps < 240.0) ? rfps : 30.0);
 
-    for (unsigned int i = 0; i < ctx->nb_streams && d->audio_stream_count < 32; i++) {
-        if (ctx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+    for (unsigned int i = 0; i < ctx->nb_streams; i++) {
+        AVCodecParameters *cp = ctx->streams[i]->codecpar;
+        if (cp->codec_type == AVMEDIA_TYPE_AUDIO && d->audio_stream_count < 32) {
             d->audio_streams[d->audio_stream_count++] = (int32_t)i;
+        } else if (cp->codec_type == AVMEDIA_TYPE_SUBTITLE &&
+                   lg_is_text_subtitle_codec(cp->codec_id) &&
+                   d->subtitle_stream_count < 32) {
+            d->subtitle_streams[d->subtitle_stream_count++] = (int32_t)i;
         }
     }
     int a_idx = av_find_best_stream(ctx, AVMEDIA_TYPE_AUDIO, -1, v_idx, NULL, 0);
     if (a_idx >= 0) {
         lg_open_audio_decoder(d, a_idx);
+    }
+
+    if (d->subtitle_stream_count > 0) {
+        d->subtitle_stream_idx = d->subtitle_streams[0];
     }
 
     d->pkt = av_packet_alloc();
@@ -262,6 +376,34 @@ int32_t lg_ff_get_info(LgFFDemuxer *d, LgFFStreamInfo *out_info) {
     out_info->full_range = (cp->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
     out_info->audio_track_count = d->audio_stream_count;
     out_info->active_audio_stream_idx = d->audio_stream_idx;
+    out_info->subtitle_track_count = d->subtitle_stream_count;
+    out_info->active_subtitle_stream_idx = d->subtitle_stream_idx;
+    return 0;
+}
+
+static int32_t lg_fill_track_meta(
+    AVStream *st,
+    int32_t sidx,
+    int32_t active_idx,
+    int32_t *out_stream_idx,
+    char *title_buf,
+    int32_t title_len,
+    char *lang_buf,
+    int32_t lang_len,
+    char *codec_buf,
+    int32_t codec_len,
+    int32_t *out_selected
+) {
+    if (out_stream_idx) *out_stream_idx = sidx;
+    if (out_selected) *out_selected = (sidx == active_idx) ? 1 : 0;
+
+    AVDictionaryEntry *t = av_dict_get(st->metadata, "title", NULL, 0);
+    AVDictionaryEntry *l = av_dict_get(st->metadata, "language", NULL, 0);
+    const char *cname = avcodec_get_name(st->codecpar->codec_id);
+
+    if (title_buf && title_len > 0) snprintf(title_buf, (size_t)title_len, "%s", (t && t->value) ? t->value : "");
+    if (lang_buf && lang_len > 0) snprintf(lang_buf, (size_t)lang_len, "%s", (l && l->value) ? l->value : "");
+    if (codec_buf && codec_len > 0) snprintf(codec_buf, (size_t)codec_len, "%s", cname ? cname : "");
     return 0;
 }
 
@@ -279,23 +421,50 @@ int32_t lg_ff_get_audio_track(
 ) {
     if (!d || !d->fmt_ctx || index < 0 || index >= d->audio_stream_count) return -1;
     int32_t sidx = d->audio_streams[index];
-    AVStream *st = d->fmt_ctx->streams[sidx];
-    if (out_stream_idx) *out_stream_idx = sidx;
-    if (out_selected) *out_selected = (sidx == d->audio_stream_idx) ? 1 : 0;
+    return lg_fill_track_meta(
+        d->fmt_ctx->streams[sidx], sidx, d->audio_stream_idx,
+        out_stream_idx, title_buf, title_len, lang_buf, lang_len, codec_buf, codec_len, out_selected
+    );
+}
 
-    AVDictionaryEntry *t = av_dict_get(st->metadata, "title", NULL, 0);
-    AVDictionaryEntry *l = av_dict_get(st->metadata, "language", NULL, 0);
-    const char *cname = avcodec_get_name(st->codecpar->codec_id);
-
-    if (title_buf && title_len > 0) snprintf(title_buf, (size_t)title_len, "%s", (t && t->value) ? t->value : "");
-    if (lang_buf && lang_len > 0) snprintf(lang_buf, (size_t)lang_len, "%s", (l && l->value) ? l->value : "");
-    if (codec_buf && codec_len > 0) snprintf(codec_buf, (size_t)codec_len, "%s", cname ? cname : "");
-    return 0;
+int32_t lg_ff_get_subtitle_track(
+    LgFFDemuxer *d,
+    int32_t index,
+    int32_t *out_stream_idx,
+    char *title_buf,
+    int32_t title_len,
+    char *lang_buf,
+    int32_t lang_len,
+    char *codec_buf,
+    int32_t codec_len,
+    int32_t *out_selected
+) {
+    if (!d || !d->fmt_ctx || index < 0 || index >= d->subtitle_stream_count) return -1;
+    int32_t sidx = d->subtitle_streams[index];
+    return lg_fill_track_meta(
+        d->fmt_ctx->streams[sidx], sidx, d->subtitle_stream_idx,
+        out_stream_idx, title_buf, title_len, lang_buf, lang_len, codec_buf, codec_len, out_selected
+    );
 }
 
 int32_t lg_ff_select_audio(LgFFDemuxer *d, int32_t stream_idx) {
     if (!d) return -1;
     return lg_open_audio_decoder(d, stream_idx);
+}
+
+int32_t lg_ff_select_subtitle(LgFFDemuxer *d, int32_t stream_idx) {
+    if (!d) return -1;
+    if (stream_idx < 0) {
+        d->subtitle_stream_idx = -1;
+        return 0;
+    }
+    for (int32_t i = 0; i < d->subtitle_stream_count; i++) {
+        if (d->subtitle_streams[i] == stream_idx) {
+            d->subtitle_stream_idx = stream_idx;
+            return 0;
+        }
+    }
+    return -1;
 }
 
 int32_t lg_ff_seek(LgFFDemuxer *d, double target_sec) {
@@ -307,6 +476,7 @@ int32_t lg_ff_seek(LgFFDemuxer *d, double target_sec) {
     d->waiting_keyframe = 1;
     d->last_video_pts = target_sec;
     d->last_audio_pts = target_sec;
+    d->audio_cursor_initialized = 0;
     return ret;
 }
 
@@ -348,14 +518,33 @@ static int32_t lg_pop_decoded_audio_frame(LgFFDemuxer *d, LgFFOutputPacket *out_
         av_frame_unref(frm);
 
         if (converted > 0) {
-            d->last_audio_pts = pts + ((double)converted / (double)LG_AUDIO_OUT_RATE);
+            // Clamp Float32 PCM samples to [-1.0, 1.0] to prevent digital clipping noise
+            float *samples = (float *)d->pcm_buf;
+            int total_floats = converted * LG_AUDIO_OUT_CHANNELS;
+            for (int i = 0; i < total_floats; i++) {
+                float v = samples[i];
+                if (v > 1.0f) samples[i] = 1.0f;
+                else if (v < -1.0f) samples[i] = -1.0f;
+            }
+
+            // Sample-accurate monotonic audio clock: eliminates ±0.5ms MKV millisecond PTS jitter crackling
+            int64_t raw_sample_pts = (int64_t)(pts * (double)LG_AUDIO_OUT_RATE + 0.5);
+            if (!d->audio_cursor_initialized ||
+                llabs(raw_sample_pts - d->audio_sample_cursor) > (LG_AUDIO_OUT_RATE / 12)) {
+                d->audio_sample_cursor = raw_sample_pts > 0 ? raw_sample_pts : 0;
+                d->audio_cursor_initialized = 1;
+            }
+            double smooth_pts = (double)d->audio_sample_cursor / (double)LG_AUDIO_OUT_RATE;
+            d->audio_sample_cursor += converted;
+            d->last_audio_pts = (double)d->audio_sample_cursor / (double)LG_AUDIO_OUT_RATE;
+
             memset(out_pkt, 0, sizeof(*out_pkt));
             out_pkt->kind = 2;
             out_pkt->data = d->pcm_buf;
             out_pkt->size = converted * LG_AUDIO_OUT_CHANNELS * (int32_t)sizeof(float);
             out_pkt->sample_count = converted;
-            out_pkt->pts_sec = pts;
-            out_pkt->dts_sec = pts;
+            out_pkt->pts_sec = smooth_pts;
+            out_pkt->dts_sec = smooth_pts;
             out_pkt->duration_sec = (double)converted / (double)LG_AUDIO_OUT_RATE;
             out_pkt->is_keyframe = 1;
             d->pending_audio_frames = 1;
@@ -412,6 +601,32 @@ int32_t lg_ff_read_next(LgFFDemuxer *d, LgFFOutputPacket *out_pkt) {
             if (avcodec_send_packet(d->audio_ctx, d->pkt) == 0) {
                 int32_t got = lg_pop_decoded_audio_frame(d, out_pkt);
                 if (got == 2) return 2;
+            }
+        } else if (d->subtitle_stream_idx >= 0 && d->pkt->stream_index == d->subtitle_stream_idx) {
+            if (d->waiting_keyframe) continue;
+            AVStream *sst = d->fmt_ctx->streams[d->subtitle_stream_idx];
+            int32_t txt_len = lg_extract_subtitle_text(
+                sst->codecpar->codec_id,
+                d->pkt->data,
+                d->pkt->size,
+                d->sub_text_buf,
+                (int32_t)sizeof(d->sub_text_buf)
+            );
+            if (txt_len > 0) {
+                double tb = lg_q2d(sst->time_base);
+                double pts = (d->pkt->pts != AV_NOPTS_VALUE) ? ((double)d->pkt->pts * tb) : d->last_video_pts;
+                double dur = (d->pkt->duration > 0) ? ((double)d->pkt->duration * tb) : 4.0;
+                if (dur < 0.5) dur = 2.0;
+                if (dur > 15.0) dur = 15.0;
+                memset(out_pkt, 0, sizeof(*out_pkt));
+                out_pkt->kind = 3;
+                out_pkt->data = (const uint8_t *)d->sub_text_buf;
+                out_pkt->size = txt_len;
+                out_pkt->pts_sec = pts > 0 ? pts : 0;
+                out_pkt->dts_sec = out_pkt->pts_sec;
+                out_pkt->duration_sec = dur;
+                out_pkt->is_keyframe = 1;
+                return 3;
             }
         }
     }
